@@ -262,16 +262,15 @@ fn guidance_is_scoped_and_pinned_across_session_history() {
     h.prompt("first");
     let first = h.end();
     let guidance = first["instructions"].as_str().unwrap();
-    let mut rest = guidance;
+    let (_, project) = guidance.split_once("personal defaults").unwrap();
+    assert!(project.contains("local rules"));
     for text in [
-        "personal defaults",
+        "outside repo",
         "repo conventions",
         "source rules",
-        "local rules",
+        "below cwd",
+        "changed rules",
     ] {
-        rest = rest.split_once(text).unwrap().1;
-    }
-    for text in ["outside repo", "below cwd", "changed rules"] {
         assert!(!guidance.contains(text));
     }
     assert!(guidance.contains(cwd.join("AGENTS.md").to_str().unwrap()));
@@ -300,6 +299,15 @@ fn guidance_is_scoped_and_pinned_across_session_history() {
     let instructions = updated["instructions"].as_str().unwrap();
     assert!(instructions.contains("changed rules"));
     assert!(!instructions.contains("personal defaults"));
+
+    // A missing local file must not cause fallback to a parent in the same repo.
+    fs::remove_file(cwd.join("AGENTS.md")).unwrap();
+    h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
+    h.prompt("no local guidance");
+    let body = h.end();
+    let instructions = body["instructions"].as_str().unwrap();
+    assert!(!instructions.contains("repo conventions"));
+    assert!(!instructions.contains("source rules"));
 }
 
 #[test]

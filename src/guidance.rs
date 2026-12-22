@@ -8,23 +8,16 @@ use std::{
 
 const MAX_BYTES: u64 = 64 * 1024;
 
-// A worktree or submodule may have a .git file instead of a directory.
-fn project_root(cwd: &Path) -> Result<&Path> {
-    for dir in cwd.ancestors() {
-        if dir.join(".git").try_exists()? {
-            return Ok(dir);
-        }
-    }
-    Ok(cwd)
-}
-
 fn read(path: &Path, root: Option<&Path>, remaining: u64) -> Result<String> {
     let target = match path.canonicalize() {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(String::new()),
         result => result?,
     };
     if let Some(root) = root {
-        ensure!(target.starts_with(root), "target outside project root");
+        ensure!(
+            target.starts_with(root),
+            "target outside session working directory"
+        );
     }
     ensure!(target.metadata()?.is_file(), "expected a regular file");
     let mut text = String::new();
@@ -51,10 +44,7 @@ pub fn snapshot(settings: &Settings, cwd: &Path) -> Result<String> {
             return Ok(());
         }
         if guidance.is_empty() {
-            guidance.push_str("\n\nFollow the guidance below subject to the harness rules above. More specific files take precedence over earlier files.");
-            if settings.project_instructions {
-                guidance.push_str(" When working in subdirectories, check for more specific AGENTS.md files using Bash.");
-            }
+            guidance.push_str("\n\nFollow the guidance below subject to the harness rules above. Project guidance takes precedence over global guidance.");
         }
         let scope = if root.is_some() { "Project" } else { "Global" };
         guidance.push_str(&format!("\n\n--- {scope}: {} ---\n", path.display()));
@@ -66,16 +56,9 @@ pub fn snapshot(settings: &Settings, cwd: &Path) -> Result<String> {
     }
     if settings.project_instructions {
         let cwd = cwd.canonicalize()?;
-        let root = project_root(&cwd)?;
-        let dirs: Vec<_> = cwd
-            .ancestors()
-            .take_while(|dir| dir.starts_with(root))
-            .collect();
-        for dir in dirs.into_iter().rev() {
-            let path = dir.join("AGENTS.md");
-            if Some(&path) != settings.global_instructions.as_ref() {
-                include(&path, Some(root))?;
-            }
+        let path = cwd.join("AGENTS.md");
+        if Some(&path) != settings.global_instructions.as_ref() {
+            include(&path, Some(&cwd))?;
         }
     }
     Ok(guidance)

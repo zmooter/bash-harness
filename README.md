@@ -43,13 +43,13 @@ HTTPS uses the operating system's trusted roots. Use separate `AGENT_STATE_DIR` 
 At `session/new`, the harness reads these files in order and adds their contents and source paths to the model's instructions:
 
 1. **Global:** `$XDG_CONFIG_HOME/bash-harness/AGENTS.md`, defaulting to `~/.config/bash-harness/AGENTS.md`.
-2. **Project:** `AGENTS.md` at the nearest Git root (a `.git` directory or file), then in each directory down to and including the session `cwd`. Outside Git, only `cwd/AGENTS.md` is considered for project guidance.
+2. **Project:** `AGENTS.md` directly in the session working directory (`cwd`).
 
-More specific guidance takes precedence. For example, starting in `repo/backend` loads the global file, `repo/AGENTS.md`, then `repo/backend/AGENTS.md`. Changing directories in Bash does not trigger discovery. The model can read deeper files using Bash.
+Project guidance takes precedence over global guidance. For example, starting in `repo/backend` loads the global file and `repo/backend/AGENTS.md`, never `repo/AGENTS.md`. The harness does not inspect Git metadata or search parent directories or subdirectories. Changing directories in Bash does not trigger discovery.
 
 **Start a new session to pick up edits.** The ledger stores a snapshot. Resume, rewind, fork (even with a different `cwd`) and full compaction preserve it. Sessions created without guidance stay that way.
 
-Only open trusted projects: the harness sends guidance to the model and Bash runs without a sandbox. Keep secrets out of these files. Missing files are skipped. Files must be regular UTF-8 files totaling at most 64 KiB, and project symlinks must resolve within the project. Invalid guidance fails session creation rather than silently dropping instructions.
+Only open trusted projects: the harness sends guidance to the model and Bash runs without a sandbox. Keep secrets out of these files. Missing files are skipped. Files must be regular UTF-8 files totaling at most 64 KiB, and project symlinks must resolve within the session working directory. Invalid guidance fails session creation rather than silently dropping instructions.
 
 ### Optional workflows
 
