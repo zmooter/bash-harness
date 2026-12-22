@@ -57,8 +57,12 @@ fn validate(ext: &str, mime: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn store(settings: &Settings, model: &Model, ext: &str, bytes: &[u8]) -> Result<[Value; 2]> {
-    let (ext, mime) = format(ext)?;
+fn store(
+    settings: &Settings,
+    model: &Model,
+    (ext, mime): (&str, &str),
+    bytes: &[u8],
+) -> Result<[Value; 2]> {
     let kind = mime.split_once('/').unwrap().0;
     ensure!(
         model.supports(kind),
@@ -98,14 +102,28 @@ pub fn prompt(settings: &Settings, model: &Model, blocks: &[Value]) -> Result<Va
     let mut parts = Vec::new();
     for b in blocks {
         match b["type"].as_str().context("missing content type")? {
-            "text" => parts.push(json!({"type":"input_text","text":b["text"].as_str().context("missing text")?})),
-            "resource_link" => parts.push(json!({"type":"input_text","text":format!("[{}: {}]",b["name"].as_str().context("missing name")?,b["uri"].as_str().context("missing URI")?)})),
+            "text" => {
+                let text = b["text"].as_str().context("missing text")?;
+                parts.push(json!({"type":"input_text","text":text}));
+            }
+            "resource_link" => {
+                let name = b["name"].as_str().context("missing name")?;
+                let uri = b["uri"].as_str().context("missing URI")?;
+                parts.push(json!({"type":"input_text","text":format!("[{name}: {uri}]")}));
+            }
             kind @ ("image" | "audio" | "video") => {
                 let mime = b["mimeType"].as_str().context("missing mimeType")?;
-                let (ext, _) = FORMATS.iter().find(|f| f.1 == mime && mime.starts_with(kind)).context("unsupported or mismatched mimeType")?;
+                let format = FORMATS
+                    .iter()
+                    .copied()
+                    .find(|(_, ty)| *ty == mime && mime.starts_with(kind))
+                    .context("unsupported or mismatched mimeType")?;
                 let data = b["data"].as_str().context("missing base64 data")?;
-                ensure!(data.len() <= settings.media_bytes.div_ceil(3).saturating_mul(4), "media too large");
-                parts.extend(store(settings, model, ext, &B64.decode(data)?)?);
+                ensure!(
+                    data.len() <= settings.media_bytes.div_ceil(3).saturating_mul(4),
+                    "media too large"
+                );
+                parts.extend(store(settings, model, format, &B64.decode(data)?)?);
             }
             kind => bail!("unsupported block: {kind}; render documents to images or use bash"),
         }
@@ -138,13 +156,13 @@ pub fn collect(
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            format(&ext)?;
+            let format = format(&ext)?;
             ensure!(
                 meta.len() <= settings.media_bytes as u64,
                 "reduce file to {} bytes or less",
                 settings.media_bytes
             );
-            store(settings, model, &ext, &fs::read(&path)?)
+            store(settings, model, format, &fs::read(&path)?)
         };
         match ingest() {
             Ok(data) => parts.extend(data),
@@ -154,15 +172,22 @@ pub fn collect(
     Ok(parts)
 }
 
-fn reference(part: &Value) -> Option<&str> {
-    match part["type"].as_str()? {
-        "input_image" => &part["image_url"],
-        "input_audio" => &part["input_audio"]["data"],
-        "input_video" => &part["video_url"],
+fn reference(part: &Value) -> Option<(&'static str, &str)> {
+    let (kind, uri) = match part["type"].as_str()? {
+        "input_image" => ("image", &part["image_url"]),
+        "input_audio" => ("audio", &part["input_audio"]["data"]),
+        "input_video" => ("video", &part["video_url"]),
         _ => return None,
-    }
-    .as_str()?
-    .strip_prefix("media://")
+    };
+    Some((kind, uri.as_str()?.strip_prefix("media://")?))
+}
+
+pub fn references(item: &Value) -> impl Iterator<Item = (&'static str, &str)> {
+    ["content", "output"]
+        .into_iter()
+        .filter_map(|field| item[field].as_array())
+        .flatten()
+        .filter_map(reference)
 }
 
 fn load(settings: &Settings, name: &str) -> Result<(&'static str, String)> {
@@ -172,23 +197,17 @@ fn load(settings: &Settings, name: &str) -> Result<(&'static str, String)> {
         "invalid media hash"
     );
     let (_, mime) = format(ext)?;
-    let bytes = fs::read(settings.root.join("media").join(name))?;
+    let bytes = fs::read(settings.root.join("media").join(name))
+        .with_context(|| format!("reading attachment {name}"))?;
     Ok((mime, B64.encode(bytes)))
 }
 
 pub fn check_model(model: &Model, item: &Value) -> Result<()> {
-    for field in ["content", "output"] {
-        for part in item[field].as_array().into_iter().flatten() {
-            if let Some(name) = reference(part) {
-                let (_, ext) = name.split_once('.').context("invalid media reference")?;
-                let (_, mime) = format(ext)?;
-                let kind = mime.split_once('/').unwrap().0;
-                ensure!(
-                    model.supports(kind),
-                    "model does not support retained {kind}"
-                );
-            }
-        }
+    for (kind, _) in references(item) {
+        ensure!(
+            model.supports(kind),
+            "model does not support retained {kind}"
+        );
     }
     Ok(())
 }
@@ -198,9 +217,8 @@ pub fn hydrate(settings: &Settings, model: &Model, mut item: Value) -> Result<Va
     for field in ["content", "output"] {
         if let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) {
             for part in parts {
-                if let Some(name) = reference(part) {
+                if let Some((kind, name)) = reference(part) {
                     let (mime, data) = load(settings, name)?;
-                    let kind = mime.split_once('/').unwrap().0;
                     match kind {
                         "audio" => part["input_audio"]["data"] = data.into(),
                         "image" => part["image_url"] = format!("data:{mime};base64,{data}").into(),
@@ -213,13 +231,16 @@ pub fn hydrate(settings: &Settings, model: &Model, mut item: Value) -> Result<Va
     Ok(item)
 }
 
-pub fn replay(settings: &Settings, parts: &[Value]) -> Result<Vec<Value>> {
+pub fn replay(settings: &Settings, item: &Value) -> Result<Vec<Value>> {
+    let parts = item["content"]
+        .as_array()
+        .context("invalid user message in ledger")?;
+    // Each native attachment is preceded by a model-only path label.
     let mut blocks = Vec::new();
     for (i, part) in parts.iter().enumerate() {
-        if let Some(name) = reference(part) {
+        if let Some((kind, name)) = reference(part) {
             let (mime, data) = load(settings, name)?;
-            blocks
-                .push(json!({"type":mime.split_once('/').unwrap().0,"mimeType":mime,"data":data}));
+            blocks.push(json!({"type":kind,"mimeType":mime,"data":data}));
         } else if parts.get(i + 1).and_then(reference).is_none() {
             blocks.push(json!({"type":"text","text":part["text"]}));
         }

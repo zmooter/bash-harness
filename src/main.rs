@@ -4,15 +4,17 @@ mod ledger;
 mod mcp;
 mod media;
 mod responses;
+mod session;
 mod shell;
 mod turn;
 mod wire;
 
 use acp::v2;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use config::Settings;
-use ledger::{Ledger, Record, Submission};
+use ledger::{Ledger, Record};
 use serde_json::{Value, json};
+use session::Session;
 use std::{
     cell::RefCell,
     io::{self, BufRead},
@@ -23,7 +25,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::mpsc,
 };
-use turn::{SharedLog, Worker};
+use turn::SharedLog;
 use wire::{Events, send};
 
 fn id() -> String {
@@ -35,9 +37,7 @@ struct Server {
     initialized: bool,
     cursors: bool,
     rewind: bool,
-    session: Option<SharedLog>,
-    broker: Option<mcp_cli::Broker>,
-    worker: Option<Worker>,
+    session: Option<Session>,
 }
 
 fn string<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
@@ -64,16 +64,34 @@ impl Server {
         }
     }
 
-    fn active(&self, p: &Value) -> Result<SharedLog> {
+    fn active(&mut self, p: &Value) -> Result<&mut Session> {
         let sid = string(p, "sessionId")?;
         self.session
-            .clone()
-            .filter(|s| s.borrow().id == sid)
+            .as_mut()
+            .filter(|s| s.events.sid == sid)
             .ok_or_else(|| v2::Error::session_not_found(sid).into())
     }
 
+    // Reuse the active ledger rather than trying to lock the same file twice.
+    fn load(&self, sid: &str) -> Result<SharedLog> {
+        if let Some(session) = &self.session
+            && session.events.sid == sid
+        {
+            return Ok(session.log.clone());
+        }
+        let mut log = Ledger::open(&self.settings, sid)?;
+        let events = self.events(&log);
+        for notice in log.notices.drain(..) {
+            events.notice(&notice);
+        }
+        Ok(Rc::new(RefCell::new(log)))
+    }
+
     async fn open(&mut self, method: &str, p: &Value) -> Result<Value> {
-        ensure!(self.worker.is_none(), "session busy");
+        ensure!(
+            self.session.as_ref().is_none_or(|s| s.worker.is_none()),
+            "session busy"
+        );
         let servers = mcp::servers(&p["mcpServers"])?;
         ensure!(
             ["additionalDirectories", "configOptions"]
@@ -83,159 +101,131 @@ impl Server {
             "unsupported session options"
         );
         let settings = &self.settings;
-        let mut log = match method {
-            "session/new" => Ledger::create(settings, directory(p)?, None)?,
+        let log = match method {
+            "session/new" => Rc::new(RefCell::new(Ledger::create(settings, directory(p)?, None)?)),
             "session/resume" => {
                 ensure!(
                     p["replayFrom"].is_null() || p["replayFrom"]["type"] == "start",
                     "unsupported replayFrom"
                 );
-                let log = Ledger::open(settings, string(p, "sessionId")?)?;
+                let log = self.load(string(p, "sessionId")?)?;
                 if !p["cwd"].is_null() {
                     ensure!(
-                        directory(p)? == log.cwd,
+                        directory(p)? == log.borrow().cwd,
                         "resume cwd must match saved session"
                     );
                 }
                 log
             }
             "session/fork" => {
-                let sid = string(p, "sessionId")?;
-                let source = match self.session.as_ref().filter(|l| l.borrow().id == sid) {
-                    Some(l) => l.clone(),
-                    None => Rc::new(RefCell::new(Ledger::open(settings, sid)?)),
-                };
+                let source = self.load(string(p, "sessionId")?)?;
                 let source = source.borrow();
                 let cwd = if p["cwd"].is_null() {
                     source.cwd.clone()
                 } else {
                     directory(p)?
                 };
-                let cursor = if p["cursorId"].is_null() {
-                    None
-                } else {
-                    Some(string(p, "cursorId")?)
-                };
-                for warning in &source.notices {
-                    self.events(&source).notice(warning);
-                }
-                Ledger::create(settings, cwd, Some((&source, cursor)))?
+                let cursor: Option<&str> = serde::Deserialize::deserialize(&p["cursorId"])?;
+                Rc::new(RefCell::new(Ledger::create(
+                    settings,
+                    cwd,
+                    Some((&source, cursor)),
+                )?))
             }
             _ => unreachable!(),
         };
+        let events = self.events(&log.borrow());
         let broker = if servers.is_empty() {
             None
         } else {
             Some(mcp_cli::Broker::start(
                 servers,
-                &log.cwd,
+                &log.borrow().cwd,
                 &std::env::current_exe()?,
             )?)
         };
-        let events = self.events(&log);
-        for notice in log.notices.drain(..) {
-            events.notice(&notice);
-        }
         if method == "session/resume" && !p["replayFrom"].is_null() {
-            events.replay(settings, &log)?;
+            events.replay(settings, &log.borrow())?;
         }
-        let mut result = json!({"configOptions":settings.options(&log.config)});
+        let mut result = json!({"configOptions":settings.options(&log.borrow().config)});
         if method != "session/resume" {
-            result["sessionId"] = log.id.clone().into();
+            result["sessionId"] = events.sid.clone().into();
         }
+        let mut session = Session {
+            settings: settings.clone(),
+            log,
+            events,
+            broker,
+            worker: None,
+        };
         self.close().await?;
-        self.broker = broker;
-        self.session = Some(Rc::new(RefCell::new(log)));
-        Ok(result)
-    }
-
-    fn start(&mut self, log: SharedLog, prompt: Submission) -> Result<()> {
-        let events = {
-            let mut log = log.borrow_mut();
-            let model = self.settings.model(&log.config)?;
-            let context = responses::prompt_usage(&self.settings, model, &log, &prompt.item);
-            log.insert(prompt, context)?;
-            let events = self.events(&log);
-            if let Some(Record::Item { data, .. }) = log.records.last() {
-                events.message(&self.settings, data, true)?;
-            }
-            events
-        };
-        let mcp = self.broker.as_ref().map(mcp_cli::Broker::environment);
-        self.worker = Some(Worker::start(self.settings.clone(), log, events, mcp));
-        Ok(())
-    }
-
-    fn dequeue(&mut self) -> Result<()> {
-        if self.worker.is_none()
-            && let Some(log) = self.session.clone()
-        {
-            let pending = log.borrow().queue.front().cloned();
-            if let Some(prompt) = pending {
-                self.start(log, prompt)?;
+        if method == "session/resume" {
+            session.dequeue();
+            if session.worker.is_none() {
+                session
+                    .events
+                    .update(json!({"sessionUpdate":"state_update","state":"idle"}));
             }
         }
-        Ok(())
-    }
-
-    fn prompt(&mut self, log: SharedLog, p: &Value) -> Result<Value> {
-        let key: Option<v2::IdempotencyKey> = serde_json::from_value(p["idempotencyKey"].clone())?;
-        if let Some(k) = &key
-            && let Some(mid) = log.borrow().duplicate(k.as_ref())
-        {
-            return Ok(json!({"messageId":mid}));
-        }
-        let model = self.settings.model(&log.borrow().config)?;
-        let item = media::prompt(
-            &self.settings,
-            model,
-            p["prompt"].as_array().context("expected prompt blocks")?,
-        )?;
-        let prompt = Submission {
-            message_id: id(),
-            cursor_id: id(),
-            idempotency_key: key.map(|k| k.as_ref().to_owned()),
-            item,
-        };
-        let result = json!({"messageId":prompt.message_id});
-        if self.worker.is_some() {
-            log.borrow_mut().append(Record::Queued { prompt })?;
-        } else {
-            self.start(log, prompt)?;
-        }
+        self.session = Some(session);
         Ok(result)
     }
 
     async fn close(&mut self) -> Result<()> {
-        if let Some(worker) = self.worker.take() {
-            worker.control.cancel.cancel();
-            worker.done.await?;
+        if let Some(session) = self.session.take() {
+            session.close().await?;
         }
-        if let Some(broker) = self.broker.take() {
-            broker.shutdown().await;
-        }
-        self.session = None;
         Ok(())
+    }
+
+    async fn run_turn(&mut self) -> Result<()> {
+        // The worker stays in the session when an incoming request wins select!.
+        if let Some(session) = &mut self.session
+            && let Some(worker) = &mut session.worker
+        {
+            let result = (&mut worker.done).await;
+            session.worker = None;
+            result?;
+            session.dequeue();
+            Ok(())
+        } else {
+            std::future::pending().await
+        }
+    }
+
+    fn initialize(&mut self, p: &Value) -> Result<Value> {
+        let version: acp::ProtocolVersion = serde::Deserialize::deserialize(&p["protocolVersion"])?;
+        if version != acp::ProtocolVersion::V2 {
+            return Err(v2::Error::unsupported_protocol_version(
+                version,
+                &[acp::ProtocolVersion::V2],
+            )
+            .into());
+        }
+        ensure!(!self.initialized, "already initialized");
+        let session = &p["capabilities"]["session"];
+        self.rewind = session["rewind"].is_object();
+        self.cursors = self.rewind || session["cursors"].is_object();
+        self.initialized = true;
+        let mut prompt = json!({});
+        for model in &self.settings.models {
+            for kind in &model.modalities {
+                prompt[kind] = json!({});
+            }
+        }
+        Ok(json!({
+            "protocolVersion": 2,
+            "info": {"name":"bash-harness", "version":env!("CARGO_PKG_VERSION")},
+            "capabilities": {"session": {
+                "prompt":prompt, "delete":{}, "fork":{}, "title":{},
+                "mcp":{"stdio":{}, "http":{}}
+            }}
+        }))
     }
 
     async fn dispatch(&mut self, method: &str, p: &Value) -> Result<Value> {
         if method == "initialize" {
-            ensure!(!self.initialized, "already initialized");
-            let session = &p["capabilities"]["session"];
-            self.rewind = session["rewind"].is_object();
-            self.cursors = self.rewind || session["cursors"].is_object();
-            self.initialized = true;
-            let mut caps = json!({});
-            for kind in ["image", "audio", "video"] {
-                if self.settings.models.iter().any(|m| m.supports(kind)) {
-                    caps[kind] = json!({});
-                }
-            }
-            return Ok(
-                json!({"protocolVersion":2,"info":{"name":"bash-harness","version":env!("CARGO_PKG_VERSION")},
-                "capabilities":{"session":{"prompt":caps,"delete":{},"fork":{},"title":{},
-                    "mcp":{"stdio":{},"http":{}}}}}),
-            );
+            return self.initialize(p);
         }
         ensure!(self.initialized, "initialize ACP v2 first");
         match method {
@@ -247,104 +237,44 @@ impl Server {
                     filter.cwd.as_ref().map(|d| d.0.as_path()),
                 );
             }
-            "session/delete" => {
+            "session/delete" | "session/close" => {
                 let sid = string(p, "sessionId")?;
-                if self.active(p).is_ok() {
+                if self.session.as_ref().is_some_and(|s| s.events.sid == sid) {
                     self.close().await?;
                 }
-                Ledger::delete(&self.settings.root, sid)?;
-                return Ok(json!({}));
-            }
-            "session/close" => {
-                string(p, "sessionId")?;
-                if self.active(p).is_ok() {
-                    self.close().await?;
+                if method == "session/delete" {
+                    Ledger::delete(&self.settings.root, sid)?;
                 }
-                return Ok(json!({}));
             }
             "session/set_title" => {
-                let sid = string(p, "sessionId")?;
-                let title = string(p, "title")?.trim().to_owned();
+                let title = string(p, "title")?.trim();
                 ensure!(!title.is_empty(), "empty session title");
-                let record = Record::Title {
-                    title: title.clone(),
-                };
+                self.load(string(p, "sessionId")?)?
+                    .borrow_mut()
+                    .append(Record::Title {
+                        title: title.into(),
+                    })?;
                 if let Ok(session) = self.active(p) {
-                    let mut log = session.borrow_mut();
-                    log.append(record)?;
-                    self.events(&log)
+                    session
+                        .events
                         .update(json!({"sessionUpdate":"session_info_update","title":title}));
-                } else {
-                    let mut log = Ledger::open(&self.settings, sid)?;
-                    for notice in &log.notices {
-                        self.events(&log).notice(notice);
-                    }
-                    log.append(record)?;
                 }
                 return Ok(json!({"title":title}));
             }
-            "session/prompt"
-            | "session/cancel"
-            | "tool_call/cancel"
-            | "terminal/cancel"
-            | "session/set_config_option"
-            | "session/rewind" => {}
-            _ => return Err(v2::Error::method_not_found().into()),
-        }
-        let session = self.active(p)?;
-        if method == "session/prompt" {
-            return self.prompt(session, p);
-        }
-        let mut log = session.borrow_mut();
-        let events = self.events(&log);
-        match method {
-            "session/cancel" => {
-                if let Some(worker) = &self.worker {
-                    worker.control.cancel.cancel();
-                }
-            }
+            "session/prompt" => return self.active(p)?.prompt(p),
+            "session/set_config_option" => return self.active(p)?.configure(p),
+            "session/rewind" => self.active(p)?.rewind(string(p, "cursorId")?)?,
             "tool_call/cancel" | "terminal/cancel" => {
                 let terminal = method == "terminal/cancel";
                 let target = string(p, if terminal { "terminalId" } else { "toolCallId" })?;
-                self.worker
+                self.active(p)?
+                    .worker
                     .as_ref()
                     .context("no foreground turn")?
                     .control
                     .cancel_call(target, terminal)?;
             }
-            "session/set_config_option" => {
-                ensure!(self.worker.is_none(), "session busy");
-                let req: v2::SetSessionConfigOptionRequest = serde_json::from_value(p.clone())?;
-                let v2::SessionConfigOptionValue::Id { value } = req.value else {
-                    bail!("expected id value")
-                };
-                let mut config = log.config.clone();
-                self.settings.set(&mut config, &req.config_id.0, &value.0)?;
-                if config.model != log.config.model {
-                    let model = self.settings.model(&config)?;
-                    for &i in &log.active {
-                        media::check_model(model, log.records[i].input())?;
-                    }
-                }
-                log.append(Record::Config { config })?;
-                let options = self.settings.options(&log.config);
-                events.update(
-                    json!({"sessionUpdate":"config_option_update","configOptions":options}),
-                );
-                return Ok(json!({"configOptions":options}));
-            }
-            "session/rewind" => {
-                ensure!(self.rewind, "client did not advertise rewind support");
-                ensure!(self.worker.is_none(), "session busy");
-                let cursor_id = string(p, "cursorId")?.to_owned();
-                let turn = log.records[log.cursor(&cursor_id)?].turn().unwrap();
-                log.append(Record::Rewind {
-                    turn,
-                    cursor_id: cursor_id.clone(),
-                })?;
-                events.update(json!({"sessionUpdate":"session_rewound","cursorId":cursor_id}));
-            }
-            _ => unreachable!(),
+            _ => return Err(v2::Error::method_not_found().into()),
         }
         Ok(json!({}))
     }
@@ -353,53 +283,42 @@ impl Server {
         let Ok(msg) = serde_json::from_str::<Value>(line) else {
             return error(Value::Null, v2::Error::parse_error());
         };
-        let rid = msg["id"].clone();
         let method = msg["method"].as_str().unwrap_or_default();
-        if msg["jsonrpc"] != "2.0"
-            || method.is_empty()
-            || !(rid.is_null() || rid.is_i64() || rid.is_string())
-        {
+        if msg["jsonrpc"] != "2.0" || method.is_empty() {
             return error(Value::Null, v2::Error::invalid_request());
-        }
-        let notify = msg.get("id").is_none();
-        if notify && method != "session/cancel" {
-            return;
         }
         let empty = json!({});
         let p = msg.get("params").unwrap_or(&empty);
-        if !p.is_object() {
-            if !notify {
-                error(rid, v2::Error::invalid_params());
+        let Some(rid) = msg.get("id") else {
+            if method == "session/cancel"
+                && let Ok(session) = self.active(p)
+                && let Some(worker) = &session.worker
+            {
+                worker.control.cancel.cancel();
             }
             return;
+        };
+        if !rid.is_i64() && !rid.is_string() {
+            return error(Value::Null, v2::Error::invalid_request());
         }
-        if method == "initialize" && p["protocolVersion"] != 2 {
-            let Ok(version) = serde_json::from_value(p["protocolVersion"].clone()) else {
-                return error(rid, v2::Error::invalid_params());
-            };
-            return error(
-                rid,
-                v2::Error::unsupported_protocol_version(version, &[acp::ProtocolVersion::V2]),
-            );
+        if !p.is_object() {
+            return error(rid.clone(), v2::Error::invalid_params());
         }
         match self.dispatch(method, p).await {
-            _ if notify => {}
             Ok(result) => send(json!({"jsonrpc":"2.0","id":rid,"result":result})),
-            Err(e) => {
-                let failure = if let Some(rpc) = e.downcast_ref::<v2::Error>() {
-                    rpc.clone()
-                } else if let Some(io) = e.downcast_ref::<io::Error>() {
-                    if io.kind() == io::ErrorKind::NotFound {
-                        v2::Error::resource_not_found()
-                    } else {
-                        v2::Error::new(-32603, format!("{e:#}"))
-                    }
-                } else {
-                    v2::Error::new(-32602, format!("{e:#}"))
-                };
-                error(rid, failure);
-            }
+            Err(e) => error(rid.clone(), rpc_error(e)),
         }
+    }
+}
+
+fn rpc_error(e: anyhow::Error) -> v2::Error {
+    if let Some(rpc) = e.downcast_ref::<v2::Error>() {
+        return rpc.clone();
+    }
+    match e.downcast_ref::<io::Error>().map(io::Error::kind) {
+        Some(io::ErrorKind::NotFound) => v2::Error::resource_not_found(),
+        Some(_) => v2::Error::new(-32603, format!("{e:#}")),
+        None => v2::Error::new(-32602, format!("{e:#}")),
     }
 }
 
@@ -425,8 +344,6 @@ async fn serve() -> Result<()> {
         cursors: false,
         rewind: false,
         session: None,
-        broker: None,
-        worker: None,
     };
     let (tx, mut rx) = mpsc::channel(32);
     std::thread::spawn(move || {
@@ -440,14 +357,16 @@ async fn serve() -> Result<()> {
     loop {
         tokio::select! {
             line = rx.recv() => match line { Some(line)=>server.receive(&line).await, None=>break },
-            result = async { (&mut server.worker.as_mut().unwrap().done).await }, if server.worker.is_some() => {
-                server.worker = None;
-                result?;
+            result = server.run_turn() => {
+                if let Err(e) = result {
+                    // A failed ledger write requires recovery before accepting more work.
+                    eprintln!("Closing session: {e:#}");
+                    server.close().await?;
+                }
             }
             _ = tokio::signal::ctrl_c() => break,
             _ = term.recv() => break,
         }
-        server.dequeue()?;
     }
     server.close().await
 }

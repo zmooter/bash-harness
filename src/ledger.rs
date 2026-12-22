@@ -6,9 +6,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     fs::{self, File},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
@@ -60,6 +60,14 @@ pub struct Item {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub struct Handoff {
+    pub compact_after: u64,
+    pub compaction_id: String,
+    pub seed: Value,
+    pub context: StepUsage,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Record {
     Meta {
@@ -87,11 +95,8 @@ pub enum Record {
     Compact {
         turn: u64,
         step: u64,
-        context: StepUsage,
-        keep: usize,
-        compact_after: u64,
-        compaction_id: String,
-        seed: Value,
+        #[serde(flatten)]
+        handoff: Handoff,
     },
     Rewind {
         turn: u64,
@@ -124,7 +129,7 @@ impl Record {
     pub fn context(&self) -> Option<&StepUsage> {
         match self {
             Self::Item { data, .. } => data.context.as_ref(),
-            Self::Compact { context, .. } => Some(context),
+            Self::Compact { handoff, .. } => Some(&handoff.context),
             _ => None,
         }
     }
@@ -132,7 +137,7 @@ impl Record {
     pub fn input(&self) -> &Value {
         match self {
             Self::Item { data, .. } => &data.item,
-            Self::Compact { seed, .. } => seed,
+            Self::Compact { handoff, .. } => &handoff.seed,
             _ => unreachable!("only items and seeds are active"),
         }
     }
@@ -145,7 +150,6 @@ pub struct Ledger {
     file: File,
     pub cwd: PathBuf,
     pub config: Config,
-    pub title: Option<String>,
     pub turn: u64,
     pub step: u64,
     pub queue: VecDeque<Submission>,
@@ -171,9 +175,13 @@ fn publish(path: &Path, records: &[Record]) -> Result<File> {
     let dir = path.parent().unwrap();
     let mut tmp = NamedTempFile::new_in(dir)?;
     tmp.as_file().try_lock()?;
-    for rec in records {
-        serde_json::to_writer(&mut tmp, rec)?;
-        tmp.write_all(b"\n")?;
+    {
+        let mut writer = BufWriter::new(&mut tmp);
+        for rec in records {
+            serde_json::to_writer(&mut writer, rec)?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()?;
     }
     tmp.as_file().sync_all()?;
     let file = tmp.persist(path)?;
@@ -221,7 +229,6 @@ impl Ledger {
         let mut notices = vec![];
         let mut line = Vec::new();
         let mut offset = 0;
-        let mut pending = HashSet::new();
         let mut safe_end = 0;
         let mut unfinished = None;
         while reader.read_until(b'\n', &mut line)? != 0 {
@@ -242,30 +249,12 @@ impl Ledger {
                 file.sync_data()?;
                 notices.push("Restored the missing ledger line terminator".into());
             }
+            // A context snapshot marks a completed step (or committed handoff).
+            if rec.context().is_some() {
+                safe_end = records.len() + 1;
+            }
             match &rec {
-                Record::Item { turn, data, .. } => {
-                    unfinished = Some(*turn);
-                    if data.cursor_id.is_some() {
-                        safe_end = records.len() + 1;
-                    }
-                    let call = data.item["call_id"].as_str().unwrap_or_default().to_owned();
-                    match data.item["type"].as_str() {
-                        Some("function_call") => {
-                            pending.insert(call);
-                        }
-                        Some("function_call_output") => {
-                            pending.remove(&call);
-                            if pending.is_empty() {
-                                safe_end = records.len() + 1;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Record::Compact { .. } => {
-                    pending.clear();
-                    safe_end = records.len() + 1;
-                }
+                Record::Item { turn, .. } => unfinished = Some(*turn),
                 Record::TurnEnd { .. } => unfinished = None,
                 _ => {}
             }
@@ -274,16 +263,15 @@ impl Ledger {
             line.clear();
         }
         if let Some(turn) = unfinished {
-            if !pending.is_empty() {
-                // Do not undo an already committed compaction or lose queued prompts during recovery.
-                let tail = records.split_off(safe_end);
-                records.extend(tail.into_iter().filter(|r| r.turn() != Some(turn)));
-                notices.push(format!(
-                    "Trimmed unanswered tool work from turn {turn}; workspace changes may remain"
-                ));
+            // Drop the incomplete step but keep queue and title records written during it.
+            let original_len = records.len();
+            let tail = records.split_off(safe_end);
+            records.extend(tail.into_iter().filter(|r| r.turn() != Some(turn)));
+            notices.push(if records.len() < original_len {
+                format!("Trimmed unfinished step from turn {turn}; workspace changes may remain")
             } else {
-                notices.push(format!("Marked interrupted turn {turn} as cancelled"));
-            }
+                format!("Marked interrupted turn {turn} as cancelled")
+            });
             records.push(Record::TurnEnd {
                 turn,
                 stop_reason: "cancelled".into(),
@@ -318,7 +306,6 @@ impl Ledger {
             scratch,
             cwd: cwd.clone(),
             config: config.clone(),
-            title: None,
             turn: 0,
             step: 0,
             queue: VecDeque::new(),
@@ -350,9 +337,8 @@ impl Ledger {
             self.history.push(i);
         }
         match &rec {
-            Record::Meta { .. } => {}
+            Record::Meta { .. } | Record::Title { .. } => {}
             Record::Config { config } => self.config = config.clone(),
-            Record::Title { title } => self.title = Some(title.clone()),
             Record::Queued { prompt } => self.queue.push_back(prompt.clone()),
             Record::Item { data, .. } => {
                 if data.cursor_id.is_some()
@@ -365,8 +351,9 @@ impl Ledger {
                 }
                 self.active.push(i);
             }
-            Record::Compact { keep, .. } => {
-                self.active.truncate(*keep);
+            Record::Compact { handoff, .. } => {
+                self.active
+                    .truncate(self.through(handoff.compact_after).len());
                 self.active.push(i);
             }
             Record::Rewind { turn, .. } => {
@@ -426,15 +413,25 @@ impl Ledger {
             })
     }
 
-    pub fn cursors(&self) -> impl Iterator<Item = (usize, &str)> {
-        self.active.iter().filter_map(|&i| match &self.records[i] {
-            Record::Item { data, .. } => Some((i, data.cursor_id.as_deref()?)),
-            _ => None,
-        })
+    // Active step numbers are monotonic, but not necessarily contiguous.
+    pub fn through(&self, step: u64) -> &[usize] {
+        let end = self
+            .active
+            .partition_point(|&i| self.records[i].step().unwrap() <= step);
+        &self.active[..end]
+    }
+
+    pub fn cursors_from(&self, start: usize) -> impl Iterator<Item = (usize, &str)> {
+        self.active[start..]
+            .iter()
+            .filter_map(|&i| match &self.records[i] {
+                Record::Item { data, .. } => Some((i, data.cursor_id.as_deref()?)),
+                _ => None,
+            })
     }
 
     pub fn cursor(&self, cid: &str) -> Result<usize> {
-        self.cursors()
+        self.cursors_from(0)
             .find(|(_, c)| *c == cid)
             .map(|(i, _)| i)
             .context("unknown or expired cursor")

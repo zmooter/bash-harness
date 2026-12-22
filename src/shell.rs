@@ -33,6 +33,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_INLINE_BYTES: usize = 32 * 1024;
 pub const SPILL_LIMIT_MIB: usize = 32;
 const SPILL_LIMIT: usize = SPILL_LIMIT_MIB * 1024 * 1024;
+const SIGTERM_GRACE: Duration = Duration::from_millis(150);
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Deserialize)]
 struct Args {
@@ -94,6 +96,43 @@ fn model_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace('\0', "\\0")
 }
 
+fn is_utf8_cont(b: u8) -> bool {
+    b & 0xc0 == 0x80
+}
+
+fn trim_head(bytes: &[u8], limit: usize) -> usize {
+    let mut head = limit;
+    let mut backed = 0;
+    while head > 0 && backed < 3 && is_utf8_cont(bytes[head]) {
+        head -= 1;
+        backed += 1;
+    }
+    if let Some(i) = bytes[..head].iter().rposition(|&b| b == b'\n')
+        && i + 1 >= head / 2
+    {
+        head = i + 1;
+    }
+    head
+}
+
+fn trim_tail(end: &[u8]) -> &[u8] {
+    let Some((&prev, mut tail)) = end.split_first() else {
+        return &[];
+    };
+    if prev != b'\n'
+        && let Some(i) = tail.iter().position(|&b| b == b'\n')
+        && i < tail.len() / 2
+    {
+        tail = &tail[i + 1..];
+    }
+    let mut skipped = 0;
+    while skipped < 3 && tail.first().is_some_and(|&b| is_utf8_cont(b)) {
+        tail = &tail[1..];
+        skipped += 1;
+    }
+    tail
+}
+
 #[derive(Default)]
 struct Capture {
     bytes: VecDeque<u8>,
@@ -123,15 +162,7 @@ impl Capture {
             let bytes = self.bytes.make_contiguous();
             file.write_all(&bytes[..self.total.min(SPILL_LIMIT)])?;
             self.spill = Some((file, path));
-            let mut head = cap / 4;
-            while head > 0 && bytes[head] & 0xc0 == 0x80 {
-                head -= 1;
-            }
-            if let Some(i) = bytes[..head].iter().rposition(|&b| b == b'\n')
-                && i + 1 >= head / 2
-            {
-                head = i + 1;
-            }
+            let head = trim_head(bytes, cap / 4);
             self.head.extend_from_slice(&bytes[..head]);
         }
         // The real tail may be beyond the spill limit. Keep one extra byte for line alignment.
@@ -142,17 +173,7 @@ impl Capture {
 
     fn finish(mut self, cap: usize, out: &mut Output) {
         if let Some((_, path)) = self.spill {
-            let end = self.bytes.make_contiguous();
-            let mut tail = &end[1..];
-            if end[0] != b'\n'
-                && let Some(i) = tail.iter().position(|&b| b == b'\n')
-                && i < tail.len() / 2
-            {
-                tail = &tail[i + 1..];
-            }
-            while tail.first().is_some_and(|b| b & 0xc0 == 0x80) {
-                tail = &tail[1..];
-            }
+            let tail = trim_tail(self.bytes.make_contiguous());
             let saved = if self.total > SPILL_LIMIT {
                 format!("partial log (first {SPILL_LIMIT} bytes)")
             } else {
@@ -244,42 +265,40 @@ impl Invocation {
         };
         let mut diagnostic = String::new();
         {
-            tokio::pin!(read);
-            let mut drained = false;
-            let deadline = sleep(limit);
-            tokio::pin!(deadline);
-            loop {
+            let wait = async {
                 tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => {
                         result.cancelled = true;
                         diagnostic.push_str("\nCommand cancelled");
-                        break;
                     }
-                    _ = &mut deadline => {
+                    _ = sleep(limit) => {
                         diagnostic.push_str(&format!("\nCommand timed out after {}s", limit.as_secs_f64()));
-                        break;
                     }
                     status = child.wait() => {
                         let status = status?;
-                        group.0 = None;
+                        group.0.take();
                         result.code = status.code().or_else(|| status.signal().map(|s| 128 + s));
-                        break;
+                        return Ok::<_, anyhow::Error>(());
                     }
-                    outcome = &mut read, if !drained => { outcome?; drained = true; }
                 }
-            }
-            if group.0.is_some() {
                 let _ = killpg(pid, Signal::SIGTERM);
-                sleep(Duration::from_millis(150)).await;
-                drop(group);
+                sleep(SIGTERM_GRACE).await;
+                drop(group); // SIGKILL the group before reaping its leader.
                 child.wait().await?;
-            }
-            // A background job can inherit the pipe. Never compact a partial read.
-            if !drained {
-                match timeout(Duration::from_millis(200), read).await {
-                    Ok(done) => done?,
-                    Err(_) => result.incomplete = true,
+                Ok(())
+            };
+            // Drain even during SIGTERM cleanup. Only bound the drain once the
+            // foreground shell has exited: background writers may keep the pipe open.
+            tokio::pin!(read, wait);
+            tokio::select! {
+                done = &mut read => { done?; wait.await?; }
+                status = &mut wait => {
+                    status?;
+                    match timeout(PIPE_DRAIN_TIMEOUT, read).await {
+                        Ok(done) => done?,
+                        Err(_) => result.incomplete = true,
+                    }
                 }
             }
         }

@@ -1,5 +1,5 @@
 use acp::v2::McpServer;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use mcp_cli::Transport;
 use serde_json::Value;
 use std::{collections::BTreeMap, env};
@@ -36,9 +36,7 @@ pub fn servers(value: &Value) -> Result<BTreeMap<String, Transport>> {
         );
     }
     if let Some(allowed) = env::var_os("AGENT_MCP_ALLOW") {
-        let allowed = allowed
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("invalid AGENT_MCP_ALLOW"))?;
+        let allowed = allowed.to_str().context("invalid AGENT_MCP_ALLOW")?;
         servers.retain(|name, _| allowed.split(',').any(|entry| entry.trim() == name));
     }
     Ok(servers)

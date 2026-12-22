@@ -1,9 +1,9 @@
 use crate::{
     config::{Model, Settings},
     id,
-    ledger::{Item, Ledger, PromptPrefix, Record, StepUsage},
+    ledger::{Handoff, Item, Ledger, PromptPrefix, Record, StepUsage},
     media,
-    shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, SPILL_LIMIT_MIB},
+    shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, Output, SPILL_LIMIT_MIB},
     wire::Events,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -104,70 +104,65 @@ fn bash_tool() -> Value {
             },"required":["command"],"additionalProperties":false}})
 }
 
-pub fn request(settings: &Settings, log: &Ledger) -> Result<Value> {
+pub fn request(settings: &Settings, model: &Model, log: &Ledger) -> Result<Value> {
     let prefix = log.prefix();
-    let model = settings.model(&log.config)?;
     let input = log
         .active
         .iter()
         .map(|&i| media::hydrate(settings, model, model_input(&log.records[i])))
         .collect::<Result<Vec<_>>>()?;
-    Ok(json!({
+    let mut body = json!({
         "model":model.id,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
         "prompt_cache_key":prefix.prompt_cache_key,"reasoning":{"effort":log.config.effort,"summary":"auto"},
-        "instructions":prefix.instructions,"input":input,
-        "tools":prefix.tools,
-    }))
+        "instructions":prefix.instructions,"tools":prefix.tools,
+    });
+    // Hydrated input can include many base64 attachments. Move it, don't
+    // recursively serialize a second copy through json!.
+    body["input"] = Value::Array(input);
+    if let Some(limit) = model.max_output_tokens {
+        body["max_output_tokens"] = limit.get().into();
+    }
+    Ok(body)
 }
 
 // Until the provider reports usage, reserve room for instructions, tool schema and native media.
 pub fn estimate(settings: &Settings, item: &Value) -> usize {
     let mut tokens = item.to_string().len().div_ceil(3) + 8;
-    for field in ["content", "output"] {
-        for part in item[field].as_array().into_iter().flatten() {
-            match part["type"].as_str() {
-                Some("input_image") => tokens += 2048,
-                Some("input_audio" | "input_video") => {
-                    let uri = part["video_url"]
-                        .as_str()
-                        .or_else(|| part["input_audio"]["data"].as_str())
-                        .unwrap_or_default();
-                    let bytes = settings
-                        .root
-                        .join("media")
-                        .join(uri.trim_start_matches("media://"))
-                        .metadata()
-                        .map_or(0, |m| m.len() as usize);
-                    tokens += 2048 + bytes.div_ceil(256);
-                }
-                _ => {}
-            }
+    for (kind, name) in media::references(item) {
+        tokens += 2048;
+        if kind != "image" {
+            let bytes = settings
+                .root
+                .join("media")
+                .join(name)
+                .metadata()
+                .map_or(0, |m| m.len() as usize);
+            tokens += bytes.div_ceil(256);
         }
     }
     tokens
 }
 
-pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<(u64, usize)> {
+pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<u64> {
     let step = after
         .as_u64()
         .context("compact_after must be a nonnegative integer")?;
     if step == 0 {
-        return Ok((0, 0));
+        return Ok(0);
     }
     ensure!(
         step < log.step,
         "compact_after must name a completed step before step {} or be 0",
         log.step
     );
-    let last = log
-        .active
-        .iter()
-        .rposition(|&i| {
+    ensure!(
+        log.through(step).last().is_some_and(|&i| {
             let record = &log.records[i];
             record.step() == Some(step) && record.context().is_some()
-        })
-        .context("compact_after must name a completed active step or be 0")?;
-    Ok((step, last + 1))
+        }),
+        "compact_after must name a completed active step or be 0"
+    );
+    Ok(step)
 }
 
 fn prefix_usage(settings: &Settings, log: &Ledger, prefix: &[usize]) -> usize {
@@ -191,27 +186,33 @@ pub fn prompt_usage(settings: &Settings, model: &Model, log: &Ledger, item: &Val
     )
 }
 
-pub fn seed(
+pub fn handoff(
     settings: &Settings,
     model: &Model,
     log: &Ledger,
-    keep: usize,
-    summary: &str,
-    attachments: &[Value],
-) -> Result<(Value, StepUsage)> {
+    compact_after: u64,
+    out: &Output,
+) -> Result<Handoff> {
+    ensure!(out.code == Some(0) && !out.cancelled, "command must exit 0");
+    let summary = out.handoff()?;
     let mut content = vec![
         json!({"type":"input_text","text":format!("Handoff from step {}:\n{summary}",log.step)}),
     ];
-    content.extend_from_slice(attachments);
+    content.extend_from_slice(&out.media);
     let seed = json!({"type":"message","role":"user","content":content});
-    let used =
-        prefix_usage(settings, log, &log.active[..keep]).saturating_add(estimate(settings, &seed));
+    let used = prefix_usage(settings, log, log.through(compact_after))
+        .saturating_add(estimate(settings, &seed));
     let context = StepUsage::with_footer(log.step, used, model.context_window);
     ensure!(
         context.used <= model.context_window - model.context_window.div_ceil(10),
         "prefix and handoff too large; use an earlier cut or shorter summary"
     );
-    Ok((seed, context))
+    Ok(Handoff {
+        compact_after,
+        compaction_id: id(),
+        seed,
+        context,
+    })
 }
 
 pub struct Response {
@@ -228,10 +229,8 @@ struct Stream {
 
 impl Stream {
     fn event(&mut self, data: &str, events: &Events) -> Result<Option<Response>> {
-        if data == "[DONE]" {
-            bail!("stream ended before response.completed");
-        }
-        let event: Value = serde_json::from_str(data)?;
+        ensure!(data != "[DONE]", "stream ended before response.completed");
+        let event: Value = serde_json::from_str(data).context("invalid Responses event")?;
         let index = event["output_index"].as_u64().unwrap_or_default() as usize;
         let kind = event["type"].as_str().unwrap_or_default();
         match kind {
@@ -243,101 +242,204 @@ impl Stream {
                     let mid = self.ids.entry(index).or_insert_with(id);
                     events.delta(mid, kind.contains("reasoning"), delta);
                 }
+                Ok(None)
             }
             "response.output_item.done" => {
                 self.done.insert(index, event["item"].clone());
+                Ok(None)
             }
             "error" | "response.failed" => bail!(
                 "Responses API: {}",
-                event["response"]["error"]["message"]
-                    .as_str()
+                error_message(&event["response"])
+                    .or_else(|| error_message(&event))
                     .or(event["message"].as_str())
                     .unwrap_or("stream failed")
             ),
-            "response.completed" | "response.incomplete" => {
-                let r = &event["response"];
-                let mut output = r["output"].as_array().cloned().unwrap_or_default();
-                if output.is_empty() {
-                    output = std::mem::take(&mut self.done).into_values().collect();
-                }
-                let mut reason = if kind == "response.incomplete" {
-                    "max_tokens"
-                } else {
-                    "end_turn"
-                };
-                ensure!(
-                    !output.is_empty() || reason == "max_tokens",
-                    "empty model response"
-                );
-                let mut items = Vec::new();
-                for (i, item) in output.into_iter().enumerate() {
-                    let mut data = Item::default();
-                    match item["type"].as_str() {
-                        Some("function_call") => {
-                            ensure!(item["call_id"].is_string(), "missing call_id");
-                            data.terminal_id = Some(id());
-                        }
-                        Some("message" | "reasoning") => {
-                            if item["content"]
-                                .as_array()
-                                .is_some_and(|a| a.iter().any(|p| p["type"] == "refusal"))
-                            {
-                                reason = "refusal";
-                            }
-                            data.message_id = Some(self.ids.remove(&i).unwrap_or_else(id));
-                        }
-                        other => bail!("unsupported Responses output: {other:?}"),
-                    }
-                    data.item = item;
-                    items.push(data);
-                }
-                return Ok(Some(Response {
-                    items,
-                    usage: r["usage"].clone(),
-                    reason,
-                }));
-            }
-            _ => {}
+            "response.completed" | "response.incomplete" => self
+                .finish(&event["response"], kind == "response.incomplete")
+                .map(Some),
+            _ => Ok(None),
         }
-        Ok(None)
     }
+
+    fn finish(&mut self, response: &Value, incomplete: bool) -> Result<Response> {
+        let mut output = response["output"].as_array().cloned().unwrap_or_default();
+        if output.is_empty() {
+            output = std::mem::take(&mut self.done).into_values().collect();
+        }
+        let mut reason = if !incomplete {
+            "end_turn"
+        } else if response["incomplete_details"]["reason"] == "content_filter" {
+            "refusal"
+        } else {
+            "max_tokens"
+        };
+        ensure!(!output.is_empty() || incomplete, "empty model response");
+        let mut items = Vec::new();
+        for (i, item) in output.into_iter().enumerate() {
+            let mut data = Item::default();
+            match item["type"].as_str() {
+                Some("function_call") => {
+                    ensure!(item["call_id"].is_string(), "missing call_id");
+                    data.terminal_id = Some(id());
+                }
+                Some("message" | "reasoning") => {
+                    if item["content"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|p| p["type"] == "refusal"))
+                    {
+                        reason = "refusal";
+                    }
+                    data.message_id = Some(self.ids.remove(&i).unwrap_or_else(id));
+                }
+                other => bail!("unsupported Responses output: {other:?}"),
+            }
+            data.item = item;
+            items.push(data);
+        }
+        Ok(Response {
+            items,
+            usage: response["usage"].clone(),
+            reason,
+        })
+    }
+}
+
+fn error_message(value: &Value) -> Option<&str> {
+    value["error"]["message"].as_str()
 }
 
 pub async fn stream(settings: &Settings, body: Value, events: &Events) -> Result<Response> {
     let mut req = settings.http.post(&settings.endpoint).json(&body);
+    drop(body);
     if let Some(key) = &settings.api_key {
         req = req.bearer_auth(key);
     }
-    let response = req.send().await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let error = response.json::<Value>().await.unwrap_or_default();
-        bail!(
-            "Responses HTTP {status}: {}",
-            error["error"]["message"]
-                .as_str()
-                .unwrap_or("request failed")
-        );
+    let response = req.send().await.context("Responses request failed")?;
+    let status = response.status();
+    if !status.is_success() {
+        let text = response.text().await.unwrap_or_default();
+        let error = serde_json::from_str::<Value>(&text).unwrap_or_default();
+        let message = match error_message(&error) {
+            Some(message) => message,
+            None if text.trim().is_empty() => "request failed",
+            None => text.trim(),
+        };
+        bail!("Responses HTTP {status}: {message}");
     }
     let reader = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
     let mut lines = BufReader::new(reader).lines();
     let mut data = String::new();
     let mut stream = Stream::default();
-    while let Some(line) = lines.next_line().await? {
-        if let Some(value) = line.strip_prefix("data:") {
-            data.push_str(value.trim_start());
-            data.push('\n');
-        } else if line.is_empty() && !data.is_empty() {
-            if let Some(done) = stream.event(data.trim_end(), events)? {
-                return Ok(done);
+    // A blank line or end of stream dispatches the buffered SSE event.
+    loop {
+        let line = lines.next_line().await?;
+        match line.as_deref() {
+            Some(line) if line.starts_with("data:") => {
+                data.push_str(line["data:".len()..].trim_start());
+                data.push('\n');
             }
-            data.clear();
+            Some("") | None if !data.is_empty() => {
+                if let Some(done) = stream.event(data.trim_end(), events)? {
+                    return Ok(done);
+                }
+                data.clear();
+            }
+            None => bail!("Responses stream disconnected before completion"),
+            Some(_) => {}
         }
     }
-    if !data.is_empty()
-        && let Some(done) = stream.event(data.trim_end(), events)?
-    {
-        return Ok(done);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn events() -> Events {
+        Events {
+            sid: "test".into(),
+            cursors: false,
+            rewind: false,
+        }
     }
-    bail!("Responses stream disconnected before completion")
+
+    fn feed(input: &[Value]) -> Result<Response> {
+        let mut stream = Stream::default();
+        let sink = events();
+        for event in input {
+            if let Some(done) = stream.event(&event.to_string(), &sink)? {
+                return Ok(done);
+            }
+        }
+        bail!("no final response")
+    }
+
+    #[test]
+    fn empty_output_falls_back_to_done_items() {
+        let item = json!({"type":"message","role":"assistant","content":[]});
+        let response = feed(&[
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"output":[]}}),
+        ])
+        .unwrap();
+        assert_eq!(response.items.len(), 1);
+        assert_eq!(response.items[0].item, item);
+    }
+
+    #[test]
+    fn stop_reasons() {
+        let reason = |event: Value| feed(&[event]).unwrap().reason;
+        assert_eq!(
+            reason(json!({"type":"response.incomplete","response":{
+                "incomplete_details":{"reason":"max_output_tokens"}}})),
+            "max_tokens"
+        );
+        assert_eq!(
+            reason(json!({"type":"response.incomplete","response":{
+                "incomplete_details":{"reason":"content_filter"}}})),
+            "refusal"
+        );
+        assert_eq!(
+            reason(json!({"type":"response.completed","response":{"output":[
+                {"type":"message","content":[{"type":"refusal","refusal":"no"}]}]}})),
+            "refusal"
+        );
+    }
+
+    #[test]
+    fn stream_errors() {
+        let error = |event: Value| feed(&[event]).err().unwrap().to_string();
+        assert_eq!(
+            error(json!({"type":"error","message":"boom"})),
+            "Responses API: boom"
+        );
+        assert_eq!(
+            error(json!({"type":"error","error":{"message":"nested"}})),
+            "Responses API: nested"
+        );
+        assert_eq!(
+            error(json!({"type":"response.failed","response":{"error":{"message":"bad"}}})),
+            "Responses API: bad"
+        );
+        assert_eq!(
+            error(json!({"type":"response.completed","response":{"output":[]}})),
+            "empty model response"
+        );
+        assert!(
+            error(json!({"type":"response.completed","response":{"output":[
+                {"type":"function_call"}]}}))
+            .contains("call_id")
+        );
+        let mut stream = Stream::default();
+        assert!(stream.event("[DONE]", &events()).is_err());
+    }
+
+    #[test]
+    fn footer_warns_near_limit() {
+        let usage = StepUsage::with_footer(3, 0, 1000);
+        assert_eq!(usage.footer.as_deref(), Some("[step=3 | ctx=32/1000 (3%)]"));
+        let usage = StepUsage::with_footer(4, 900, 1000);
+        assert!(usage.near_limit());
+        assert!(usage.footer.unwrap().starts_with(CONTEXT_WARNING));
+    }
 }

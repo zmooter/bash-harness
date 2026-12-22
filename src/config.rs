@@ -5,6 +5,7 @@ use std::{
     collections::HashSet,
     env,
     fs::{self, DirBuilder},
+    num::NonZeroUsize,
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
 };
@@ -13,6 +14,7 @@ use std::{
 pub struct Model {
     pub id: String,
     pub context_window: usize,
+    pub max_output_tokens: Option<NonZeroUsize>,
     #[serde(default)]
     pub modalities: Vec<String>,
     #[serde(default = "default_efforts")]

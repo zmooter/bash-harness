@@ -1,9 +1,9 @@
 use crate::{
     config::Settings,
-    ledger::{Item, Ledger, Record},
+    ledger::{Handoff, Item, Ledger, Record},
     media, responses,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::{
@@ -50,46 +50,44 @@ impl Events {
         );
     }
 
-    pub fn message(&self, settings: &Settings, data: &Item, cursor: bool) -> Result<()> {
-        let item = &data.item;
-        if item["role"] == "user" {
-            let parts = match &item["content"] {
-                Value::Array(parts) => media::replay(settings, parts)?,
-                Value::String(text) => vec![json!({"type":"text","text":text})],
-                _ => anyhow::bail!("invalid user message in ledger"),
-            };
+    pub fn user(&self, message_id: &str, cursor: Option<&str>, content: Vec<Value>) {
+        self.update(
+            json!({"sessionUpdate":"user_message","messageId":message_id,"content":content}),
+        );
+        if self.cursors
+            && let Some(cursor_id) = cursor
+        {
+            let mut caps = json!({"fork":{}});
+            if self.rewind {
+                caps["rewind"] = json!({});
+            }
             self.update(
-                json!({"sessionUpdate":"user_message","messageId":data.message_id,"content":parts}),
+                json!({"sessionUpdate":"cursor_update","cursorId":cursor_id,"capabilities":caps,
+                "anchor":{"type":"user_message","messageId":message_id,"position":"before"}}),
             );
-            if self.cursors && cursor {
-                let mut caps = json!({"fork":{}});
-                if self.rewind {
-                    caps["rewind"] = json!({});
-                }
-                self.update(json!({"sessionUpdate":"cursor_update","cursorId":data.cursor_id,"capabilities":caps,
-                    "anchor":{"type":"user_message","messageId":data.message_id,"position":"before"}}));
-            }
-        } else {
-            let thought = item["type"] == "reasoning";
-            let field = if thought && item["summary"].is_array() {
-                "summary"
-            } else {
-                "content"
-            };
-            let parts: Vec<_> = item[field]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| {
-                    let text = p["text"].as_str().or(p["refusal"].as_str())?;
-                    Some(json!({"type":"text","text":text}))
-                })
-                .collect();
-            if !parts.is_empty() {
-                self.update(json!({"sessionUpdate":if thought {"agent_thought"} else {"agent_message"},"messageId":data.message_id,"content":parts}));
-            }
         }
-        Ok(())
+    }
+
+    pub fn agent(&self, data: &Item) {
+        let item = &data.item;
+        let thought = item["type"] == "reasoning";
+        let field = if thought && item["summary"].as_array().is_some_and(|s| !s.is_empty()) {
+            "summary"
+        } else {
+            "content"
+        };
+        let parts: Vec<_> = item[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let text = p["text"].as_str().or(p["refusal"].as_str())?;
+                Some(json!({"type":"text","text":text}))
+            })
+            .collect();
+        if !parts.is_empty() {
+            self.update(json!({"sessionUpdate":if thought {"agent_thought"} else {"agent_message"},"messageId":data.message_id,"content":parts}));
+        }
     }
 
     pub fn tool(&self, data: &Item, cwd: &Path, args: &Value, live: bool) {
@@ -139,32 +137,34 @@ impl Events {
         Ok(())
     }
 
-    pub fn compact(&self, cid: &str, seed: &Value) {
-        self.update(
-            json!({"sessionUpdate":"compaction_update","compactionId":cid,"status":"completed",
-            "summary":[{"type":"text","text":seed["content"][0]["text"]}]}),
-        );
-    }
-
     pub fn replay(&self, settings: &Settings, log: &Ledger) -> Result<()> {
         for &i in &log.history {
             match &log.records[i] {
                 Record::Item { data, .. } => match data.item["type"].as_str() {
                     Some("function_call") => self.tool(data, &log.cwd, &arguments(data), false),
                     Some("function_call_output") => self.finished(&log.records[i])?,
-                    _ => self.message(settings, data, log.active.binary_search(&i).is_ok())?,
+                    _ if data.item["role"] == "user" => {
+                        let mid = data.message_id.as_deref().context("missing message ID")?;
+                        let cursor = data
+                            .cursor_id
+                            .as_deref()
+                            .filter(|_| log.active.binary_search(&i).is_ok());
+                        self.user(mid, cursor, media::replay(settings, &data.item)?);
+                    }
+                    _ => self.agent(data),
                 },
-                Record::Compact {
-                    compaction_id,
-                    seed,
-                    ..
-                } => self.compact(compaction_id, seed),
+                Record::Compact { handoff, .. } => self.update(compacted(handoff)),
                 _ => {}
             }
         }
         self.update(json!({"sessionUpdate":"replay_complete"}));
         Ok(())
     }
+}
+
+pub fn compacted(handoff: &Handoff) -> Value {
+    json!({"sessionUpdate":"compaction_update","compactionId":handoff.compaction_id,"status":"completed",
+        "summary":[{"type":"text","text":handoff.seed["content"][0]["text"]}]})
 }
 
 pub fn arguments(call: &Item) -> Value {

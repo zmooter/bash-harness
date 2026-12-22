@@ -33,24 +33,21 @@ enum Request {
 
 /// Run the short-lived command, without starting an agent or an MCP server.
 pub fn cli(args: &[String]) -> Result<ExitCode> {
+    if args.is_empty() || matches!(args, [cmd] if cmd == "--help" || cmd == "-h") {
+        println!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
     let request = match args {
-        [] => {
-            println!("{HELP}");
-            return Ok(ExitCode::SUCCESS);
-        }
-        [cmd] if cmd == "--help" || cmd == "-h" => {
-            println!("{HELP}");
-            return Ok(ExitCode::SUCCESS);
-        }
         [cmd] if cmd == "list" => Request::List,
         [cmd, server] if cmd == "tools" => Request::Tools(server.clone()),
         [cmd, server, tool] if cmd == "describe" => Request::Describe(server.clone(), tool.clone()),
         [cmd, server, tool, rest @ ..] if cmd == "call" && rest.len() <= 1 => {
             let params = match rest.first().map(String::as_str) {
-                None => Map::new(),
-                Some("-") => serde_json::from_reader(io::stdin().lock())?,
-                Some(value) => serde_json::from_str(value).context("expected a JSON object")?,
-            };
+                None => Ok(Map::new()),
+                Some("-") => serde_json::from_reader(io::stdin().lock()),
+                Some(value) => serde_json::from_str(value),
+            }
+            .context("expected a JSON object")?;
             Request::Call(server.clone(), tool.clone(), params)
         }
         _ => bail!("{HELP}"),

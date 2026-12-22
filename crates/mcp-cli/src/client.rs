@@ -1,19 +1,17 @@
-use crate::Request;
 use anyhow::{Context, Result, ensure};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
     RoleClient, ServiceExt,
-    model::CallToolRequestParams,
     service::RunningService,
     transport::{
         StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
-use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -104,14 +102,34 @@ impl Transport {
     }
 }
 
-struct Connection {
-    service: RunningService<RoleClient, ()>,
+pub(crate) struct Connection {
+    pub service: RunningService<RoleClient, ()>,
     child: Option<Child>,
+}
+
+impl Connection {
+    async fn close(self: Arc<Self>) {
+        let Some(mut conn) = Arc::into_inner(self) else {
+            return;
+        };
+        let _ = timeout(Duration::from_secs(2), async {
+            let _ = conn.service.close().await;
+            // Closing stdin signals EOF. Allow a short graceful exit before forcing one.
+            if let Some(mut child) = conn.child
+                && timeout(Duration::from_millis(500), child.wait())
+                    .await
+                    .is_err()
+            {
+                let _ = child.kill().await;
+            }
+        })
+        .await;
+    }
 }
 
 pub(crate) struct Server {
     transport: Transport,
-    connection: Mutex<Option<Connection>>,
+    connection: Mutex<Option<Arc<Connection>>>,
 }
 
 impl Server {
@@ -122,49 +140,77 @@ impl Server {
         }
     }
 
-    pub async fn request(&self, cwd: &Path, request: Request) -> Result<Value> {
+    // Serialize initialization, not requests. rmcp multiplexes calls on the same peer.
+    pub async fn connection(&self, cwd: &Path) -> Result<Arc<Connection>> {
         let mut slot = self.connection.lock().await;
-        if slot.as_ref().is_none_or(|c| c.service.is_closed()) {
-            *slot = None;
-            *slot = Some(
-                timeout(Duration::from_secs(30), self.transport.connect(cwd))
-                    .await
-                    .context("MCP initialization timed out")??,
-            );
+        if let Some(conn) = &*slot
+            && !conn.service.is_transport_closed()
+        {
+            return Ok(conn.clone());
         }
-        let service = &slot.as_ref().unwrap().service;
-        match request {
-            Request::Tools(_) => Ok(Value::Array(
-                service
-                    .list_all_tools()
-                    .await?
-                    .into_iter()
-                    .map(|t| json!({"name":t.name,"description":t.description}))
-                    .collect(),
-            )),
-            Request::Describe(_, tool) => {
-                let found = service
-                    .list_all_tools()
-                    .await?
-                    .into_iter()
-                    .find(|t| t.name == tool)
-                    .context("unknown MCP tool")?;
-                Ok(serde_json::to_value(found)?)
-            }
-            Request::Call(_, tool, arguments) => {
-                let params = CallToolRequestParams::new(tool).with_arguments(arguments);
-                Ok(serde_json::to_value(service.call_tool(params).await?)?)
-            }
-            Request::List => unreachable!(),
+        if let Some(stale) = slot.take() {
+            stale.close().await;
         }
+        let conn = timeout(Duration::from_secs(30), self.transport.connect(cwd))
+            .await
+            .context("MCP initialization timed out")??;
+        Ok(slot.insert(Arc::new(conn)).clone())
     }
 
-    pub async fn shutdown(&self) {
-        if let Some(mut conn) = self.connection.lock().await.take() {
-            let _ = conn.service.close().await;
-            if let Some(mut child) = conn.child {
-                let _ = child.kill().await;
-            }
+    pub async fn shutdown(self) {
+        if let Some(conn) = self.connection.into_inner() {
+            conn.close().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reconnects_after_eof_without_replaying_the_failed_request() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = r#"
+            while IFS= read -r line; do
+                [[ $line =~ \"id\":([0-9]+) ]] || continue
+                id=${BASH_REMATCH[1]}
+                case $line in
+                    *'"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"demo","version":"1"}}' ;;
+                    *'"tools/list"'*)
+                        if [[ ! -f failed ]]; then : > failed; exit 1; fi
+                        result='{"tools":[]}' ;;
+                    *) exit 2 ;;
+                esac
+                printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+            done
+            : > closed
+        "#;
+        let server = Server::new(Transport::Stdio {
+            command: "/bin/bash".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![],
+        });
+        assert!(
+            server
+                .connection(dir.path())
+                .await?
+                .service
+                .list_all_tools()
+                .await
+                .is_err()
+        );
+        assert!(
+            server
+                .connection(dir.path())
+                .await?
+                .service
+                .list_all_tools()
+                .await?
+                .is_empty()
+        );
+        server.shutdown().await;
+        assert!(dir.path().join("closed").exists());
+        Ok(())
     }
 }

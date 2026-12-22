@@ -70,14 +70,15 @@ impl Harness {
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("AGENT_PROJECT_INSTRUCTIONS")
             .env_remove("AGENT_MCP_ALLOW")
-            .envs(env.iter().copied())
             .env("AGENT_STATE_DIR", root)
             .env(
                 "OPENAI_BASE_URL",
                 format!("http://{}", listener.local_addr().unwrap()),
             )
-            .env("AGENT_MODELS", r#"[{"id":"vision","modalities":["image"],"context_window":10000},{"id":"text","context_window":10000,"efforts":["high","none"]}]"#)
+            .env("AGENT_MODELS", r#"[{"id":"vision","modalities":["image"],"context_window":10000,"max_output_tokens":8192},{"id":"text","context_window":10000,"efforts":["high","none"]}]"#)
             .env_remove("OPENAI_API_KEY")
+            .env_remove("AGENT_MEDIA_BYTES")
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -173,6 +174,12 @@ impl Harness {
         reply["result"].clone()
     }
 
+    fn cancel(&mut self) {
+        let notification =
+            json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.sid}});
+        writeln!(self.child.stdin.as_mut().unwrap(), "{notification}").unwrap();
+    }
+
     fn terminal_outputs(&self) -> Vec<String> {
         use base64::{Engine, engine::general_purpose::STANDARD as B64};
         self.updates
@@ -200,7 +207,6 @@ impl Harness {
     }
 
     fn respond(&self, output: Value) -> Value {
-        let (body, mut stream) = self.requests.recv_timeout(WAIT).unwrap();
         let mut events = String::new();
         for (i, item) in output.as_array().unwrap().iter().enumerate() {
             let kind = match item["type"].as_str().unwrap() {
@@ -213,6 +219,11 @@ impl Harness {
         }
         let event = json!({"type":"response.completed","response":{"output":output,"usage":{"total_tokens":8600}}});
         events.push_str(&format!("data: {event}\n\n"));
+        self.send_events(&events)
+    }
+
+    fn send_events(&self, events: &str) -> Value {
+        let (body, mut stream) = self.requests.recv_timeout(WAIT).unwrap();
         write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{events}",events.len()).unwrap();
         body
     }
@@ -243,6 +254,62 @@ fn assert_same_prefix(original: &Value, replay: &Value) {
         // Also check tool property order, which JSON object equality ignores.
         assert_eq!(original[key].to_string(), replay[key].to_string(), "{key}");
     }
+}
+
+#[test]
+fn reasoning_only_output_limit_reports_the_cause_and_replays_the_snapshot() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("think");
+    let delta = json!({"type":"response.reasoning_text.delta","output_index":0,"delta":"part"});
+    let item = json!({"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"partial"}]});
+    let event = json!({"type":"response.incomplete","response":{
+        "output":[item], "incomplete_details":{"reason":"max_output_tokens"}, "usage":{"output_tokens":8192}
+    }});
+    // EOF may terminate the final SSE event without a blank line.
+    let body = h.send_events(&format!("data: {delta}\n\ndata: {event}"));
+    assert_eq!(body["max_output_tokens"], 8192);
+    let mid = h.until("sessionUpdate", "agent_thought_chunk")["messageId"].clone();
+    let snapshot = h.until("sessionUpdate", "agent_thought");
+    assert_eq!(snapshot["messageId"], mid);
+    assert_eq!(snapshot["content"][0]["text"], "partial");
+    assert!(
+        h.until("sessionUpdate", "notice")["title"]
+            .as_str()
+            .unwrap()
+            .contains("max_output_tokens")
+    );
+    assert_eq!(h.until("state", "idle")["stopReason"], "max_tokens");
+    h.updates.clear();
+    h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    assert!(h.updates.contains(&snapshot));
+}
+
+#[test]
+fn resume_active_session_replays_without_relocking_or_interrupting_work() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    let id = h.prompt("first");
+    let resume = json!({"cwd":root.path(), "replayFrom":{"type":"start"}});
+    assert!(h.raw("session/resume", resume.clone())["error"].is_object());
+    let first = h.end();
+    h.updates.clear();
+    h.rpc("session/resume", resume);
+    assert_eq!(h.updates.first().unwrap()["messageId"], id);
+    assert_eq!(
+        h.updates[h.updates.len() - 2]["sessionUpdate"],
+        "replay_complete"
+    );
+    let idle = json!({"sessionUpdate":"state_update","state":"idle"});
+    assert_eq!(h.updates.last().unwrap(), &idle);
+    h.updates.clear();
+    h.rpc("session/resume", json!({"cwd":root.path()}));
+    assert_eq!(h.updates, [idle]);
+    assert_eq!(h.prompt("first"), id);
+    h.prompt("second");
+    let second = h.end();
+    assert_eq!(second["input"][0], first["input"][0]);
+    assert_eq!(second["input"][2]["content"][0]["text"], "second");
 }
 
 #[test]
@@ -478,9 +545,13 @@ fn model_switch_updates_and_enforces_reasoning_options() {
     );
     h.rpc(method, set("effort", "none"));
     h.prompt("text only");
-    assert_eq!(h.end()["reasoning"]["effort"], "none");
+    let text = h.end();
+    assert_eq!(text["reasoning"]["effort"], "none");
+    assert!(text.get("max_output_tokens").is_none());
     let options = h.rpc(method, set("model", "vision"));
     assert_eq!(options["configOptions"][1]["currentValue"], "low");
+    h.prompt("vision");
+    assert_eq!(h.end()["max_output_tokens"], 8192);
 }
 
 #[test]
@@ -882,10 +953,7 @@ fn streams_serial_tools_media_and_durable_fifo() {
         "session/resume",
         json!({"cwd":root,"replayFrom":{"type":"start"}}),
     );
-    assert_eq!(
-        second.updates.last().unwrap()["sessionUpdate"],
-        "replay_complete"
-    );
+    assert_eq!(second.updates.last().unwrap()["state"], "idle");
     assert_eq!(second.updates[0]["content"][0]["data"], PNG);
     assert_eq!(second.prompt("next"), queued);
     let incompatible = second.raw(
@@ -1172,29 +1240,109 @@ fn compaction_checks_headroom_and_reseeds_with_media() {
 }
 
 #[test]
-fn recovery_discards_dangling_calls_but_drains_accepted_prompts() {
+fn unavailable_queued_media_pauses_the_fifo_until_resume() {
     let dir = tempdir().unwrap();
-    let mut h = Harness::new(dir.path());
-    h.prompt("interrupted");
+    let root = dir.path();
+    let mut h = Harness::new(root);
+    h.prompt("first");
+    let image = json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}],"idempotencyKey":"image"});
+    let queued = h.rpc("session/prompt", image.clone());
+    let media = root.join("media");
+    let missing = root.join("unmounted");
+    fs::rename(&media, &missing).unwrap();
+    h.end();
+    let notice = h.until("sessionUpdate", "notice");
+    assert!(notice["title"].as_str().unwrap().contains("queue paused"));
+    let last = h.prompt("last");
+    assert!(
+        h.raw(
+            "session/set_config_option",
+            json!({"configId":"model","type":"id","value":"text"})
+        )["error"]
+            .is_object()
+    );
+    h.rpc("session/close", json!({}));
+    fs::rename(missing, media).unwrap();
+    h.updates.clear();
+    h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    let end = h
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    assert_eq!(h.updates[end + 1]["state"], "running");
+    assert_eq!(h.updates[end + 2]["messageId"], queued["messageId"]);
+    assert_eq!(h.rpc("session/prompt", image), queued);
+    assert_eq!(h.end()["input"][2]["content"][1]["type"], "input_image");
+    assert_eq!(h.end()["input"][4]["content"][0]["text"], "last");
+    assert_eq!(h.prompt("last"), last);
+}
+
+#[test]
+fn missing_saved_model_can_be_replaced_before_draining_the_queue() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("active");
     let _held = h.requests.recv_timeout(WAIT).unwrap();
     let queued = h.prompt("queued");
-    h.rpc("session/close", json!({}));
+    let sid = h.sid.clone();
+    drop(h);
+    let mut h = Harness::launch_with_env(
+        root.path(),
+        &[(
+            "AGENT_MODELS",
+            r#"[{"id":"replacement","context_window":10000}]"#,
+        )],
+    );
+    h.sid = sid;
+    h.rpc("session/resume", json!({"cwd":root.path()}));
+    assert_eq!(h.updates.last().unwrap()["state"], "idle");
+    h.rpc(
+        "session/set_config_option",
+        json!({"configId":"model","type":"id","value":"replacement"}),
+    );
+    assert_eq!(h.end()["model"], "replacement");
+    assert_eq!(h.prompt("queued"), queued);
+}
+
+#[test]
+fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("start");
+    h.respond(json!([call_with(
+        "compact",
+        json!({"command":"echo keep","compact_after":0})
+    )]));
+    let before = h.respond(json!([
+        call("one", "echo first"),
+        call("two", "sleep 30"),
+        call("never", "touch unexpected")
+    ]));
+    h.until("toolCallId", "two");
+    h.rpc("session/set_title", json!({"title":"kept title"}));
+    let queued = h.prompt("next");
+    // Snapshot the ledger mid-batch; close normally so the child is reaped.
     let path = dir
         .path()
         .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
-    let text = fs::read_to_string(&path).unwrap();
-    let mut lines: Vec<_> = text.lines().collect();
-    assert!(lines.pop().unwrap().contains("turn_end"));
-    let partial = json!({"type":"item","turn":1,"step":2,"terminal_id":"term","item":call("dangling","touch unexpected")});
-    fs::write(&path, format!("{}\n{partial}\n", lines.join("\n"))).unwrap();
+    let interrupted = fs::read(&path).unwrap();
+    h.rpc("session/close", json!({}));
+    fs::write(path, interrupted).unwrap();
     h.updates.clear();
-    h.rpc("session/resume", json!({"cwd":dir.path()}));
-    let body = h.end();
+    h.rpc("session/resume", json!({}));
+    let after = h.end();
     assert!(h.updates.iter().any(|u| u["sessionUpdate"] == "notice"));
     assert!(h.updates.iter().any(|u| u["messageId"] == queued));
-    assert!(!body.to_string().contains("dangling"));
     assert!(!dir.path().join("unexpected").exists());
-    assert_eq!(h.prompt("queued"), queued);
+    assert_eq!(after["input"].as_array().unwrap().len(), 2);
+    assert_eq!(after["input"][0], before["input"][0]);
+    assert_eq!(after["input"][1]["content"][0]["text"], "next");
+    assert_eq!(h.prompt("next"), queued);
+    assert_eq!(
+        h.rpc("session/list", json!({}))["sessions"][0]["title"],
+        "kept title"
+    );
 }
 
 #[test]
@@ -1301,7 +1449,8 @@ fn cancellation_scope_and_timeouts() {
     h.prompt("go");
     let timeout = call_with(
         "timeout",
-        json!({"command":"echo started; sleep 30","timeout_sec":0.1}),
+        // The TERM handler writes more than a pipe buffer before exiting.
+        json!({"command":r#"trap 'printf "%098304d" 0; echo cleaned' TERM; echo started; sleep 30 & wait"#,"timeout_sec":0.25}),
     );
     h.respond(json!([
         call("a", "echo ready; sleep 30"),
@@ -1325,18 +1474,19 @@ fn cancellation_scope_and_timeouts() {
         );
     }
     let partial = body["input"][6]["output"].as_str().unwrap();
-    assert!(partial.starts_with("started\n") && partial.contains("timed out after 0.1s"));
+    assert!(partial.starts_with("started\n") && partial.contains("timed out after 0.25s"));
+    assert!(partial.contains("cleaned"));
     h.prompt("stop");
     h.respond(json!([
         call("long", "echo ready; sleep 30"),
         call("skip", "touch skipped")
     ]));
     h.until("toolCallId", "long");
-    h.rpc("session/cancel", json!({}));
+    h.cancel();
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
     assert!(!dir.path().join("skipped").exists());
     h.prompt("stream");
     let _held = h.requests.recv_timeout(WAIT).unwrap();
-    h.rpc("session/cancel", json!({}));
+    h.cancel();
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
 }

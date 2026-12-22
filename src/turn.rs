@@ -1,12 +1,12 @@
 use crate::{
     config::{Model, Settings},
     id,
-    ledger::{Item, Ledger, Record, StepUsage},
+    ledger::{Handoff, Item, Ledger, Record, StepUsage},
     responses,
     shell::{Invocation, Output},
-    wire::{Events, arguments},
+    wire::{Events, arguments, compacted},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result};
 use futures_util::{FutureExt, future::LocalBoxFuture};
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc};
@@ -29,16 +29,10 @@ pub struct Control {
 impl Control {
     pub fn cancel_call(&self, id: &str, terminal: bool) -> Result<()> {
         let active = self.target.borrow();
-        let target = active.as_ref().filter(|t| {
-            if terminal {
-                t.terminal == id
-            } else {
-                t.call == id
-            }
-        });
-        let Some(target) = target else {
-            anyhow::bail!("no matching running command")
-        };
+        let target = active
+            .as_ref()
+            .filter(|t| (if terminal { &t.terminal } else { &t.call }) == id)
+            .context("no matching running command")?;
         target.cancel.cancel();
         Ok(())
     }
@@ -61,6 +55,7 @@ impl Worker {
         let done = async move {
             let mut turn = Turn {
                 settings: &settings,
+                model: settings.model(&log.borrow().config)?,
                 log: &log,
                 events: &events,
                 mcp,
@@ -68,27 +63,30 @@ impl Worker {
                 usage: Value::Null,
                 used: 0,
             };
-            events.update(json!({"sessionUpdate":"state_update","state":"running"}));
-            let reason = match turn.run().await {
-                Ok(reason) => reason,
-                Err(e) if turn.control.cancel.is_cancelled() => {
-                    events.notice(&e.to_string());
-                    "cancelled"
-                }
+            // Only close a turn on disk if the entire step was saved. A failed
+            // append must leave it open for recovery, not seal a partial batch.
+            let result = turn.run().await.and_then(|reason| {
+                let mut log = log.borrow_mut();
+                let turn_id = log.turn;
+                log.append(Record::TurnEnd {
+                    turn: turn_id,
+                    stop_reason: reason.into(),
+                    usage: turn.usage,
+                })?;
+                Ok(reason)
+            });
+            let reason = match &result {
+                Ok(reason) => *reason,
                 Err(e) => {
-                    events.notice(&format!("{e:#}"));
+                    events.notice(&format!("Cannot save turn; closing session: {e:#}"));
                     "error"
                 }
             };
-            let n = log.borrow().turn;
-            log.borrow_mut().append(Record::TurnEnd {
-                turn: n,
-                stop_reason: reason.into(),
-                usage: turn.usage,
-            })?;
-            events
-                .update(json!({"sessionUpdate":"state_update","state":"idle","stopReason":reason}));
-            Ok(())
+            if reason == "max_tokens" {
+                events.notice("The model reached its output limit, including reasoning tokens. Check max_output_tokens in AGENT_MODELS and the endpoint limit.");
+            }
+            events.update(json!({"sessionUpdate":"state_update","state":"idle","stopReason":reason}));
+            result.map(|_| ())
         }
         .boxed_local();
         Self { control, done }
@@ -97,6 +95,7 @@ impl Worker {
 
 struct Turn<'a> {
     settings: &'a Settings,
+    model: &'a Model,
     log: &'a SharedLog,
     events: &'a Events,
     mcp: Option<mcp_cli::Environment>,
@@ -107,156 +106,158 @@ struct Turn<'a> {
 
 impl Turn<'_> {
     async fn run(&mut self) -> Result<&'static str> {
-        let config = self.log.borrow().config.clone();
-        let model = self.settings.model(&config)?;
-        let turn = self.log.borrow().turn;
+        let cancel = self.control.cancel.clone();
         loop {
-            let body = {
-                let log = self.log.borrow();
-                if let Some(context) = log.active.last().and_then(|&i| log.records[i].context()) {
-                    self.used = context.used;
-                    self.events.usage(context.used, context.size);
-                    if context.near_limit() {
-                        self.events.notice(responses::CONTEXT_WARNING);
-                    }
-                }
-                responses::request(self.settings, &log)?
-            };
             let response = tokio::select! {
                 biased;
-                _ = self.control.cancel.cancelled() => return Ok("cancelled"),
-                result = responses::stream(self.settings,body,self.events) => result?,
+                _ = cancel.cancelled() => return Ok("cancelled"),
+                result = self.request() => match result {
+                    Ok(response) => response,
+                    Err(e) => {
+                        self.events.notice(&format!("{e:#}"));
+                        return Ok("error");
+                    }
+                },
             };
-            let mut calls = vec![];
-            {
-                let mut log = self.log.borrow_mut();
-                let step = log.step + 1;
-                self.usage = response.usage;
-                self.used = self.usage["total_tokens"]
-                    .as_u64()
-                    .map(|n| n as usize)
-                    .unwrap_or_else(|| {
-                        response.items.iter().fold(self.used, |used, data| {
-                            used.saturating_add(responses::estimate(self.settings, &data.item))
-                        })
-                    });
-                let count = response.items.len();
-                for (index, mut data) in response.items.into_iter().enumerate() {
-                    if data.item["type"] == "function_call" {
-                        calls.push(data.clone());
-                    } else {
-                        self.events.message(self.settings, &data, false)?;
-                        if index + 1 == count && calls.is_empty() {
-                            data.context = Some(StepUsage {
-                                used: self.used,
-                                size: model.context_window,
-                                footer: None,
-                            });
-                        }
-                    }
-                    log.append(Record::Item { turn, step, data })?;
-                }
-                self.events.usage(self.used, model.context_window);
-            }
+            let reason = response.reason;
+            let calls = self.record_response(response)?;
             if calls.is_empty() {
-                return Ok(response.reason);
+                return Ok(reason);
             }
-            let mut compact = None;
-            let count = calls.len();
-            for (index, call) in calls.into_iter().enumerate() {
-                let skip = compact.is_some()
-                    || self.control.cancel.is_cancelled()
-                    || response.reason != "end_turn";
-                let args = arguments(&call);
-                self.events
-                    .tool(&call, &self.log.borrow().cwd, &args, !skip);
-                let mut boundary = None;
-                let mut out = if skip {
-                    Output {
-                        cancelled: true,
-                        ..Output::error("Skipped: batch stopped".into())
-                    }
-                } else if call.item["name"] != "bash" {
-                    Output::error("Only bash is supported".into())
-                } else {
-                    boundary = args
-                        .get("compact_after")
-                        .map(|after| responses::compact_boundary(&self.log.borrow(), after));
-                    if matches!(boundary, Some(Err(_))) {
-                        Output::default()
-                    } else {
-                        self.execute(model, &call, args).await
-                    }
-                };
-                if let Some(boundary) = boundary {
-                    let cid = id();
-                    let result = (|| {
-                        let (after, keep) = boundary?;
-                        ensure!(out.code == Some(0) && !out.cancelled, "command must exit 0");
-                        let log = self.log.borrow();
-                        let (seed, context) = responses::seed(
-                            self.settings,
-                            model,
-                            &log,
-                            keep,
-                            out.handoff()?,
-                            &out.media,
-                        )?;
-                        Ok::<_, anyhow::Error>(Record::Compact {
-                            turn,
-                            step: log.step,
-                            context,
-                            keep,
-                            compact_after: after,
-                            compaction_id: cid.clone(),
-                            seed,
-                        })
-                    })();
-                    match result {
-                        Ok(commit) => compact = Some(commit),
-                        Err(e) => {
-                            let msg = format!("Compaction aborted: {e}");
-                            self.events.update(json!({"sessionUpdate":"compaction_update","compactionId":cid,"status":"failed","error":msg}));
-                            out.text.truncate(out.text.floor_char_boundary(256));
-                            out.text.push_str(&format!("\n{msg}"));
-                            out.media.clear();
-                        }
-                    }
-                }
-                self.finish_call(model, call, out, index + 1 == count && compact.is_none())?;
-            }
-            if let Some(rec) = compact {
-                let mut log = self.log.borrow_mut();
-                let old: Vec<_> = if self.events.cursors {
-                    log.cursors().map(|(_, c)| c.to_owned()).collect()
-                } else {
-                    Vec::new()
-                };
-                log.append(rec)?;
-                if let Some(Record::Compact {
-                    compaction_id,
-                    seed,
-                    ..
-                }) = log.records.last()
-                {
-                    self.events.compact(compaction_id, seed);
-                }
-                for cursor in old {
-                    if log.cursor(&cursor).is_err() {
-                        self.events.update(json!({"sessionUpdate":"cursor_update","cursorId":cursor,"capabilities":null}));
-                    }
-                }
-            }
-            if self.control.cancel.is_cancelled() {
+            self.batch(calls, reason != "end_turn").await?;
+            if cancel.is_cancelled() {
                 return Ok("cancelled");
             }
-            if response.reason != "end_turn" {
-                return Ok(response.reason);
+            if reason != "end_turn" {
+                return Ok(reason);
             }
         }
     }
 
-    async fn execute(&self, model: &Model, call: &Item, args: Value) -> Output {
+    async fn request(&mut self) -> Result<responses::Response> {
+        let body = {
+            let log = self.log.borrow();
+            if let Some(context) = log.active.last().and_then(|&i| log.records[i].context()) {
+                self.used = context.used;
+                self.events.usage(context.used, context.size);
+                if context.near_limit() {
+                    self.events.notice(responses::CONTEXT_WARNING);
+                }
+            }
+            responses::request(self.settings, self.model, &log)?
+        };
+        responses::stream(self.settings, body, self.events).await
+    }
+
+    // Save the entire provider response before running any of its calls.
+    fn record_response(&mut self, response: responses::Response) -> Result<Vec<Item>> {
+        let mut log = self.log.borrow_mut();
+        let turn = log.turn;
+        let step = log.step + 1;
+        self.usage = response.usage;
+        self.used = self.usage["total_tokens"]
+            .as_u64()
+            .map(|n| n as usize)
+            .unwrap_or_else(|| {
+                response.items.iter().fold(self.used, |used, data| {
+                    used.saturating_add(responses::estimate(self.settings, &data.item))
+                })
+            });
+        let mut calls = Vec::new();
+        let mut items = response.items.into_iter();
+        while let Some(mut data) = items.next() {
+            if data.item["type"] == "function_call" {
+                calls.push(data.clone());
+            } else {
+                self.events.agent(&data);
+                if items.len() == 0 && calls.is_empty() {
+                    data.context = Some(StepUsage {
+                        used: self.used,
+                        size: self.model.context_window,
+                        footer: None,
+                    });
+                }
+            }
+            log.append(Record::Item { turn, step, data })?;
+        }
+        self.events.usage(self.used, self.model.context_window);
+        Ok(calls)
+    }
+
+    async fn batch(&mut self, calls: Vec<Item>, stopped: bool) -> Result<()> {
+        // Even skipped calls need matching outputs. Commit a handoff only after
+        // the last result, so replay and recovery see one complete batch.
+        let mut compact = None;
+        let mut calls = calls.into_iter();
+        while let Some(call) = calls.next() {
+            let skip = stopped || compact.is_some() || self.control.cancel.is_cancelled();
+            let args = arguments(&call);
+            self.events
+                .tool(&call, &self.log.borrow().cwd, &args, !skip);
+            let out = if skip {
+                Output {
+                    cancelled: true,
+                    ..Output::error("Skipped: batch stopped".into())
+                }
+            } else if call.item["name"] != "bash" {
+                Output::error("Only bash is supported".into())
+            } else if let Some(after) = args.get("compact_after") {
+                let boundary = responses::compact_boundary(&self.log.borrow(), after);
+                let mut out = if boundary.is_ok() {
+                    self.execute(&call, args).await
+                } else {
+                    Output::default()
+                };
+                match boundary.and_then(|after| {
+                    responses::handoff(self.settings, self.model, &self.log.borrow(), after, &out)
+                }) {
+                    Ok(handoff) => compact = Some(handoff),
+                    Err(e) => {
+                        let msg = format!("Compaction aborted: {e}");
+                        self.events.update(json!({"sessionUpdate":"compaction_update","compactionId":id(),"status":"failed","error":msg}));
+                        out.text.truncate(out.text.floor_char_boundary(256));
+                        out.text.push_str(&format!("\n{msg}"));
+                        out.media.clear();
+                    }
+                }
+                out
+            } else {
+                self.execute(&call, args).await
+            };
+            self.finish_call(call, out, calls.len() == 0 && compact.is_none())?;
+        }
+        if let Some(handoff) = compact {
+            self.commit(handoff)?;
+        }
+        Ok(())
+    }
+
+    fn commit(&self, handoff: Handoff) -> Result<()> {
+        let mut log = self.log.borrow_mut();
+        let expired = if self.events.cursors {
+            let keep = log.through(handoff.compact_after).len();
+            log.cursors_from(keep).map(|(_, c)| c.to_owned()).collect()
+        } else {
+            Vec::new()
+        };
+        let update = compacted(&handoff);
+        let turn = log.turn;
+        let step = log.step;
+        log.append(Record::Compact {
+            turn,
+            step,
+            handoff,
+        })?;
+        self.events.update(update);
+        for cursor in expired {
+            self.events.update(
+                json!({"sessionUpdate":"cursor_update","cursorId":cursor,"capabilities":null}),
+            );
+        }
+        Ok(())
+    }
+
+    async fn execute(&self, call: &Item, args: Value) -> Output {
         let cancel = self.control.cancel.child_token();
         *self.control.target.borrow_mut() = Some(Target {
             call: call.item["call_id"].as_str().unwrap().into(),
@@ -273,13 +274,13 @@ impl Turn<'_> {
             }
         };
         let result = invocation
-            .run(self.settings, model, args, self.mcp.as_ref())
+            .run(self.settings, self.model, args, self.mcp.as_ref())
             .await;
         *self.control.target.borrow_mut() = None;
         result.unwrap_or_else(|e| Output::error(format!("bash error: {e}")))
     }
 
-    fn finish_call(&mut self, model: &Model, call: Item, out: Output, last: bool) -> Result<()> {
+    fn finish_call(&mut self, call: Item, out: Output, last: bool) -> Result<()> {
         let mut log = self.log.borrow_mut();
         let turn = log.turn;
         let step = log.step;
@@ -307,11 +308,12 @@ impl Turn<'_> {
             .used
             .saturating_add(responses::estimate(self.settings, &item));
         if !last {
-            self.events.usage(self.used, model.context_window);
+            self.events.usage(self.used, self.model.context_window);
         }
         let data = Item {
             item,
-            context: last.then(|| StepUsage::with_footer(step, self.used, model.context_window)),
+            context: last
+                .then(|| StepUsage::with_footer(step, self.used, self.model.context_window)),
             terminal_id: call.terminal_id,
             exit_code: out.code,
             spill_path: out.spill.map(|spill| spill.path),
