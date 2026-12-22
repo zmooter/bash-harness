@@ -2,7 +2,6 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
     collections::HashSet,
     env,
     fs::{self, DirBuilder},
@@ -37,7 +36,6 @@ pub struct Settings {
     pub models: Vec<Model>,
     pub default: Config,
     pub media_bytes: usize,
-    pub validated_images: RefCell<HashSet<String>>,
     pub endpoint: String,
     pub api_key: Option<String>,
     pub http: reqwest::Client,
@@ -110,7 +108,6 @@ impl Settings {
             models,
             default: Config { model, effort },
             media_bytes: size("AGENT_MEDIA_BYTES", 20 * 1024 * 1024)?,
-            validated_images: RefCell::default(),
             endpoint: format!("{base}{path}"),
             api_key: env::var("OPENAI_API_KEY").ok().filter(|s| !s.is_empty()),
             http: reqwest::Client::builder().build()?,

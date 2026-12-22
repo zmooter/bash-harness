@@ -205,7 +205,7 @@ impl Turn<'_> {
                         Ok::<_, anyhow::Error>(Record::Compact {
                             turn,
                             step: log.step,
-                            context: Some(context),
+                            context,
                             keep,
                             compact_after: after,
                             compaction_id: cid.clone(),

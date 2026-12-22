@@ -31,7 +31,7 @@ export AGENT_MODELS='[{"id":"vision","context_window":128000,"modalities":["imag
 
 New sessions select the first model and its first effort. Each model can specify a nonempty `efforts` list (default: `low`, `medium`, `high`). Switching models keeps the current effort if supported, otherwise it selects the new model's first effort. Resumed sessions use their saved configuration.
 
-Text is always enabled. Only declare media supported by the endpoint for both prompt input and function outputs. Images use PNG, JPEG, GIF or WebP. The harness checks that it can decode the image in the declared format with a 128 MiB decoder allocation budget. Invalid prompt images are rejected locally. Invalid files in `$AGENT_MEDIA` produce inline errors without blocking valid attachments. If an older session contains an undecodable image, the harness substitutes a text diagnostic on replay and in model requests without changing the ledger.
+Text is always enabled. Only declare media supported by the endpoint for both prompt input and function outputs. Images use PNG, JPEG, GIF or WebP. Before storage, the harness checks that it can decode the image in the declared format with a 128 MiB decoder allocation budget. Invalid prompt images are rejected locally. Invalid files in `$AGENT_MEDIA` produce inline errors without blocking valid attachments.
 
 Optional `audio` uses WAV or MP3 (`input_audio`), and `video` uses MP4 or WebM (`input_video` with `video_url`). Video is an extension to the ACP v2 preview and requires a compatible client and provider. Audio and video are checked by type, file signature and size, not fully decoded. Documents are not media blocks.
 

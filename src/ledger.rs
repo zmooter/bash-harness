@@ -73,17 +73,14 @@ pub enum Record {
     },
     Item {
         turn: u64,
-        // Older history remains replayable but has no selectable step boundary.
-        #[serde(default)]
         step: u64,
         #[serde(flatten)]
         data: Item,
     },
     Compact {
         turn: u64,
-        #[serde(default)]
         step: u64,
-        context: Option<StepUsage>,
+        context: StepUsage,
         keep: usize,
         compact_after: u64,
         compaction_id: String,
@@ -120,7 +117,7 @@ impl Record {
     pub fn context(&self) -> Option<StepUsage> {
         match self {
             Self::Item { data, .. } => data.context,
-            Self::Compact { context, .. } => *context,
+            Self::Compact { context, .. } => Some(*context),
             _ => None,
         }
     }

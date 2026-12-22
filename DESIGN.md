@@ -105,7 +105,7 @@ When the client supplies allowed MCP servers, the harness adds a discovery hint 
 
 Media support is scoped to **real non-text modalities** supported by the active model (images, audio, and—where supported—video). Plain text files and documents like PDFs are intentionally excluded; bash tools can inspect text directly or render document pages to images when needed.
 
-- **Validation**: Check size and model support before storage. Decode images in their declared format with a 128 MiB allocation budget; check audio/video signatures. Cache successful image validation by content digest and format to avoid repeated decoding on every step. Invalid images already in the ledger become text diagnostics during hydration and ACP replay, leaving the stored history intact.
+- **Validation**: Check size and model support before storage. Decode images in their declared format with a 128 MiB allocation budget; check audio/video signatures. Hydration and ACP replay use the stored bytes directly.
 - **Inbound (Client → Model)**: Media blocks sent in ACP `session/prompt` are validated against the active model's capabilities, stored content-addressed under `$AGENT_STATE_DIR/media/`, and passed to the model both natively and with a metadata/path tag so bash tools can inspect or transform the original file.
 - **Outbound (Agent → Model)**: Place supported files directly in `$AGENT_MEDIA/` during a `bash` call. The harness ingests them into the same content-addressed store and attaches them to that call's `function_call_output`. It does not traverse subdirectories. Errors identify the entry by name, not by its temporary path.
 
@@ -139,7 +139,7 @@ $AGENT_STATE_DIR/
 Because the harness targets the OpenAI Responses API exclusively, `session.jsonl` stores **verbatim Responses API items** wrapped in a thin metadata envelope, alongside a small set of session control records:
 
 - **`item` records**: Wrap a Responses API item (`message`, `reasoning`, `function_call`, `function_call_output`) with `turn` and `step` IDs, a `context` snapshot at completed boundaries, and ACP metadata (`message_id`, `cursor_id`, `idempotency_key`, `terminal_id`, `exit_code`, `spill_path`). Binary media parts reference `media://<sha256>.<ext>` rather than embedding base64 inline, keeping the JSONL small and greppable.
-- **Control records**: `meta` (session config and `cwd`), `title`, `config` (model/effort changes), `compact` (cut-point plus the replacement seed `message` item), `rewind` (permanent cursor truncation), and `turn_end` (stop reason and token usage).
+- **Control records**: `meta` (session config and `cwd`), `title`, `config` (model/effort changes), `compact` (step ID, usage snapshot, cut-point and replacement seed `message`), `rewind` (permanent cursor truncation), and `turn_end` (stop reason and token usage).
 
 ### Folding, Fork, Rewind & Recovery
 A single linear fold over `session.jsonl` produces both:
