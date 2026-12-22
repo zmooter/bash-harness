@@ -102,21 +102,26 @@ pub fn collect(
     dir: &Path,
     errors: &mut String,
 ) -> Result<Vec<Value>> {
-    let mut paths = fs::read_dir(dir)?
-        .map(|e| e.map(|e| e.path()))
+    let mut names = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.file_name()))
         .collect::<std::io::Result<Vec<_>>>()?;
-    paths.sort();
+    names.sort();
     let mut parts = Vec::new();
-    for path in paths {
+    for name in names {
         let ingest = || {
+            let path = dir.join(&name);
+            let meta = path.symlink_metadata()?;
+            ensure!(
+                !meta.is_dir(),
+                "directory; place files directly in $AGENT_MEDIA"
+            );
+            ensure!(meta.is_file(), "copy a regular file instead");
             let ext = path
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             format(&ext)?;
-            let meta = path.symlink_metadata()?;
-            ensure!(meta.is_file(), "copy a regular file instead");
             ensure!(
                 meta.len() <= settings.media_bytes as u64,
                 "reduce file to {} bytes or less",
@@ -126,7 +131,7 @@ pub fn collect(
         };
         match ingest() {
             Ok(data) => parts.extend(data),
-            Err(e) => errors.push_str(&format!("\nMedia error ({}): {e}", path.display())),
+            Err(e) => errors.push_str(&format!("\nMedia error ({}): {e}", name.to_string_lossy())),
         }
     }
     Ok(parts)

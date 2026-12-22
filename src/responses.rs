@@ -80,8 +80,9 @@ fn model_input(record: &Record) -> Value {
 pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
     let mut instructions = INSTRUCTIONS.to_owned();
     if mcp {
-        instructions
-            .push_str("\nUse `mcp list` and `mcp --help` in Bash to discover and call MCP tools.");
+        instructions.push_str(
+            "\nAccess host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.",
+        );
     }
     let model = settings.model(&log.config)?;
     let input = log
@@ -94,11 +95,11 @@ pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
         "prompt_cache_key":log.id,"reasoning":{"effort":log.config.effort,"summary":"auto"},
         "instructions":instructions,"input":input,
         "tools":[{"type":"function","name":"bash","strict":false,
-            "description":"Run a fresh bash -c in the session working directory with stdin from /dev/null.",
+            "description":"Run a fresh bash -c in the session working directory with stdin from /dev/null. Calls in a batch run sequentially. The process group is killed when the call ends. Use wait for background work. For persistent jobs use setsid, redirect output, confirm startup before returning, and clean up when done.",
             "parameters":{"type":"object","properties":{
                 "command":{"type":"string","description":"Bash command to execute."},
                 "timeout_sec":{"type":"number","exclusiveMinimum":0,"default":DEFAULT_TIMEOUT.as_secs(),
-                    "description":"Time limit in seconds. On timeout, terminate the process group and return partial output."},
+                    "description":"Time limit in seconds. A timeout returns partial output."},
                 "max_inline_bytes":{"type":"integer","minimum":0,"default":DEFAULT_INLINE_BYTES,
                     "description":"Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and full log path. Zero suppresses inline output."},
                 "compact_after":{"type":"integer","minimum":0,
@@ -157,23 +158,19 @@ pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<(u64, usize)> {
     Ok((step, last + 1))
 }
 
-fn estimate_prefix(settings: &Settings, log: &Ledger, prefix: &[usize]) -> usize {
+fn prefix_usage(settings: &Settings, log: &Ledger, prefix: &[usize]) -> usize {
+    // Re-estimating serialized history counts opaque reasoning blobs as text.
+    if let Some(context) = prefix.last().and_then(|&i| log.records[i].context()) {
+        return context.used;
+    }
     prefix.iter().fold(512, |used, &i| {
         used.saturating_add(estimate(settings, &model_input(&log.records[i])))
     })
 }
 
 pub fn prompt_usage(settings: &Settings, model: &Model, log: &Ledger, item: &Value) -> StepUsage {
-    let prior = log
-        .active
-        .last()
-        .and_then(|&i| log.records[i].context())
-        .map_or_else(
-            || estimate_prefix(settings, log, &log.active),
-            |ctx| ctx.used,
-        );
     StepUsage::with_footer(
-        prior.saturating_add(estimate(settings, item)),
+        prefix_usage(settings, log, &log.active).saturating_add(estimate(settings, item)),
         model.context_window,
     )
 }
@@ -191,15 +188,8 @@ pub fn seed(
     ];
     content.extend_from_slice(attachments);
     let seed = json!({"type":"message","role":"user","content":content});
-    let prefix = &log.active[..keep];
-    // Use the snapshot at the retained boundary, not usage from the discarded tail.
-    let prior = prefix
-        .last()
-        .and_then(|&i| log.records[i].context())
-        .map_or(0, |ctx| ctx.used);
-    let used = prior
-        .max(estimate_prefix(settings, log, prefix))
-        .saturating_add(estimate(settings, &seed));
+    let used =
+        prefix_usage(settings, log, &log.active[..keep]).saturating_add(estimate(settings, &seed));
     let context = StepUsage::with_footer(used, model.context_window);
     ensure!(
         context.used <= model.context_window - model.context_window.div_ceil(10),

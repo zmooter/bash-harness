@@ -37,7 +37,11 @@ HTTPS uses the operating system's trusted roots. Use separate `AGENT_STATE_DIR` 
 
 ## Bash output and compaction
 
-Each call runs a fresh `bash -c` in the session working directory with a **120-second timeout**. Set `timeout_sec` to any positive duration in seconds, including fractions, to override it for one call. For example, `{"command":"cargo test","timeout_sec":600}` allows ten minutes. On timeout, the harness terminates the process group and returns partial output. Workspace files inherit the launcher's umask; the harness creates private state directories and logs separately.
+Calls in a batch run sequentially in submission order. Each runs a fresh `bash -c` in the session working directory with a **120-second timeout**. Set `timeout_sec` to any positive duration in seconds, including fractions, to override it for one call. For example, `{"command":"cargo test","timeout_sec":600}` allows ten minutes. On timeout, the harness terminates the process group and returns partial output. Workspace files inherit the launcher's umask; the harness creates private state directories and logs separately.
+
+Every call owns a process group. When Bash exits, even successfully, the harness kills remaining processes in that group. Use `wait` for parallel work that must finish within the call. Neither `&`, `nohup`, nor output redirection alone moves a job out of the group.
+
+For a service that must persist across calls, use `setsid` to create a separate session, redirect stdout and stderr, and wait for the service to signal readiness **before** the launching shell exits. Otherwise cleanup can race startup. Save the service PID and stop it when done. The harness waits at most 200 ms for a detached process to release an inherited output pipe.
 
 `max_inline_bytes` limits the combined stdout and stderr returned inline to the model (default 32 KiB). There is no fixed upper limit. Choose a budget that fits available memory and context; ordinary calls do not automatically shrink output to fit the context window.
 
@@ -100,7 +104,7 @@ Keep stdin open. A prompt returns a `messageId` without waiting for model execut
 
 One session is active at a time. Opening or forking another session while idle switches to it. Configure `model` or `effort`, fork or rewind while idle. Close cancels the foreground turn; accepted FIFO entries are durable and run on resume. Use `session/resume` with `sessionId`, `cwd` and `"replayFrom":{"type":"start"}` for replay through `replay_complete`; omit `replayFrom` for no replay. Deleting a session removes its ledger and scratch, not shared media or spill logs.
 
-Context telemetry uses provider usage when available and estimates newly appended items and media. A warning appears at 85% utilization. No hidden summarizer runs.
+Context telemetry uses provider usage when available and estimates newly appended items and media. After compaction, the harness adds the estimated handoff cost to the retained step's usage snapshot. It estimates the retained history from scratch only when there is no snapshot. A warning appears at 85% utilization. No hidden summarizer runs.
 
 To receive `cursor_update` notifications for forking at a specific message, send `"capabilities":{"session":{"cursors":{}}}` during initialization. Advertising `rewind` as in the example also enables cursor notifications. Clients that advertise neither can still fork from the end of a session.
 

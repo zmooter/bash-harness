@@ -525,7 +525,7 @@ fn streams_serial_tools_media_and_durable_fifo() {
     let thought = json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[{"type":"summary_text","text":"plan"}]});
     let first = h.respond(json!([thought,
         call_with("a",json!({"command":r#"test -f "$AGENT_SESSION" && echo ok > "$AGENT_SCRATCH/result"; cd /; printf '%0600d' 1"#, "max_inline_bytes":512})),
-        call("b",&format!(r#"test "$PWD" = '{}' && cat "$AGENT_SCRATCH/result"; cp media/*.png "$AGENT_MEDIA/test.png"; touch "$AGENT_MEDIA/bad.pdf""#,root.display()))]));
+        call("b",&format!(r#"test "$PWD" = '{}' && cat "$AGENT_SCRATCH/result"; cp media/*.png "$AGENT_MEDIA/test.png"; touch "$AGENT_MEDIA/bad.pdf"; mkdir "$AGENT_MEDIA/nested""#,root.display()))]));
     assert_eq!(first["prompt_cache_key"], sid);
     assert_eq!(first["reasoning"]["effort"], "high");
     assert!(first.get("parallel_tool_calls").is_none());
@@ -539,7 +539,10 @@ fn streams_serial_tools_media_and_durable_fifo() {
     assert!(!first_result.contains("ctx=") && !first_result.contains("CONTEXT NEAR LIMIT"));
     assert_eq!(input[5]["output"][2], input[0]["content"][1]);
     let text = input[5]["output"][0]["text"].as_str().unwrap();
-    assert!(text.starts_with("ok\n") && text.contains("Media error") && text.contains("[exit=0 |"));
+    assert!(text.starts_with("ok\n") && text.contains("[exit=0 |"));
+    assert!(text.contains("Media error (bad.pdf): unsupported format"));
+    assert!(text.contains("Media error (nested): directory; place files directly in $AGENT_MEDIA"));
+    assert!(!text.contains(root.to_str().unwrap()));
     let status = input[5]["output"][3]["text"].as_str().unwrap();
     assert!(status.contains("CONTEXT NEAR LIMIT") && status.contains("[step=2 | ctx="));
     let next = h.end();
@@ -693,6 +696,27 @@ fn compaction_can_keep_a_whole_batch_or_just_the_prompt_in_the_same_turn() {
         last["input"].as_array().unwrap()
     );
     assert!(message_status(&resumed["input"][5]).contains("[step=7 | ctx="));
+}
+
+#[test]
+fn compaction_uses_snapshot_instead_of_counting_encrypted_reasoning_as_text() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("investigate");
+    h.respond(json!([
+        {"type":"reasoning", "encrypted_content":"x".repeat(30_000), "summary":[]},
+        call("inspect", "echo findings")
+    ]));
+    let before = h.respond(json!([call_with(
+        "compact",
+        json!({"command":"echo handoff", "compact_after":2})
+    )]));
+    let after = h.end();
+    let inputs = after["input"].as_array().unwrap();
+    assert_eq!(inputs.len(), 5);
+    assert_eq!(&inputs[..4], before["input"].as_array().unwrap());
+    let status = message_status(&inputs[4]);
+    assert!(status.contains("[step=3 | ctx=") && status.contains("CONTEXT NEAR LIMIT"));
 }
 
 #[test]
@@ -933,6 +957,38 @@ fn fork_rewind_and_torn_line_recovery() {
     assert!(message_status(&rewound["input"][4]).contains("[step=6 | ctx="));
     let listed = h.rpc("session/list", json!({}));
     assert_eq!(listed["sessions"][0]["title"], "original");
+}
+
+#[test]
+fn bash_exit_stops_its_group_but_not_jobs_in_a_new_session() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("background jobs");
+    h.respond(json!([
+        call("open", "(sleep 0.4; touch inherited) & echo started"),
+        call(
+            "redirected",
+            "(trap '' HUP TERM; sleep 0.4; touch redirected) >log 2>&1 & exit 42"
+        ),
+        call_with(
+            "detached",
+            json!({"command":r#"
+            setsid bash -c 'touch ready; sleep 0.4; touch detached' </dev/null >detached.log 2>&1 &
+            until test -f ready; do sleep 0.01; done
+        "#, "timeout_sec":2})
+        ),
+        call_with(
+            "check",
+            json!({"command":"until test -f detached; do sleep 0.01; done", "timeout_sec":2})
+        )
+    ]));
+    let input = h.end()["input"].clone();
+    let first = input[5]["output"].as_str().unwrap();
+    assert!(first.starts_with("started\n") && first.contains("[exit=0 |"));
+    assert!(input[6]["output"].as_str().unwrap().contains("[exit=42 |"));
+    assert!(dir.path().join("detached").exists());
+    assert!(!dir.path().join("inherited").exists());
+    assert!(!dir.path().join("redirected").exists());
 }
 
 #[test]
