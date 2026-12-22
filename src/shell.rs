@@ -77,6 +77,17 @@ impl Output {
     }
 
     pub fn handoff(&self) -> Result<&str> {
+        let (summary, diagnostics) = self.text.split_at(self.command_len);
+        let Some(code) = self.code else {
+            // Timeout, cancellation or a Bash setup error precedes any media diagnostics.
+            let reason = diagnostics
+                .trim_start()
+                .lines()
+                .next()
+                .unwrap_or("command did not exit normally");
+            anyhow::bail!("{reason}");
+        };
+        ensure!(code == 0, "command exited with status {code}");
         ensure!(
             !self.incomplete,
             "output pipe was left open; wait for background writers or redirect their output"
@@ -88,7 +99,7 @@ impl Output {
                 spill.cap
             );
         }
-        Ok(&self.text[..self.command_len])
+        Ok(summary)
     }
 }
 

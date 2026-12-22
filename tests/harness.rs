@@ -912,10 +912,10 @@ fn streams_serial_tools_media_and_durable_fifo() {
     let input = h.end()["input"].clone();
     assert_eq!(input[0], first["input"][0]);
     assert_eq!(input[1], thought);
-    assert!(message_status(&input[0]).contains("[step=1 | ctx="));
+    assert!(message_status(&input[0]).contains("[step=1 | ctx≈"));
     let first_result = input[4]["output"].as_str().unwrap();
     assert!(first_result.contains("full output:") && first_result.contains("[exit=0 |"));
-    assert!(!first_result.contains("ctx=") && !first_result.contains("CONTEXT NEAR LIMIT"));
+    assert!(!first_result.contains("ctx≈") && !first_result.contains("CONTEXT NEAR LIMIT"));
     assert!(
         input[0]["content"][0]["text"]
             .as_str()
@@ -931,10 +931,10 @@ fn streams_serial_tools_media_and_durable_fifo() {
     assert!(text.contains("Media error (nested): directory; place files directly in $AGENT_MEDIA"));
     assert!(!text.contains(root.to_str().unwrap()));
     let status = input[5]["output"][3]["text"].as_str().unwrap();
-    assert!(status.contains("CONTEXT NEAR LIMIT") && status.contains("[step=2 | ctx="));
+    assert!(status.contains("CONTEXT NEAR LIMIT") && status.contains("[step=2 | ctx≈"));
     let next = h.end();
     assert_eq!(next["input"][7]["content"][0]["text"], "next");
-    assert!(message_status(&next["input"][7]).contains("[step=4 | ctx="));
+    assert!(message_status(&next["input"][7]).contains("[step=4 | ctx≈"));
     for update in [
         "agent_message_chunk",
         "agent_thought_chunk",
@@ -1036,25 +1036,25 @@ fn compaction_can_keep_a_whole_batch_or_just_the_prompt_in_the_same_turn() {
     )]));
     let last = h.end();
 
-    assert!(message_status(&initial["input"][0]).starts_with("[step=1 | ctx="));
+    assert!(message_status(&initial["input"][0]).starts_with("[step=1 | ctx≈"));
     let batch = batch["input"].as_array().unwrap();
     assert!(!batch[3]["output"].as_str().unwrap().contains("step="));
     assert!(
         batch[4]["output"]
             .as_str()
             .unwrap()
-            .contains("[step=2 | ctx=")
+            .contains("[step=2 | ctx≈")
     );
     let retained = retained["input"].as_array().unwrap();
     assert_eq!(&retained[..5], batch);
-    assert!(message_status(&retained[5]).contains("[step=3 | ctx="));
+    assert!(message_status(&retained[5]).contains("[step=3 | ctx≈"));
     assert_eq!(reset["input"][0], initial["input"][0]);
     assert_eq!(reset["input"].as_array().unwrap().len(), 2);
     assert_eq!(
         reset["input"][1]["content"][0]["text"],
         "Handoff from step 4:\nsummary\n"
     );
-    assert!(message_status(&reset["input"][1]).starts_with("[step=4 | ctx="));
+    assert!(message_status(&reset["input"][1]).starts_with("[step=4 | ctx≈"));
     assert!(!dir.path().join("unexpected").exists());
     assert!(
         last["input"][3]["output"]
@@ -1079,7 +1079,7 @@ fn compaction_can_keep_a_whole_batch_or_just_the_prompt_in_the_same_turn() {
         &resumed["input"].as_array().unwrap()[..4],
         last["input"].as_array().unwrap()
     );
-    assert!(message_status(&resumed["input"][5]).contains("[step=7 | ctx="));
+    assert!(message_status(&resumed["input"][5]).contains("[step=7 | ctx≈"));
 }
 
 #[test]
@@ -1100,7 +1100,7 @@ fn compaction_uses_snapshot_instead_of_counting_encrypted_reasoning_as_text() {
     assert_eq!(inputs.len(), 5);
     assert_eq!(&inputs[..4], before["input"].as_array().unwrap());
     let status = message_status(&inputs[4]);
-    assert!(status.contains("[step=3 | ctx=") && status.contains("CONTEXT NEAR LIMIT"));
+    assert!(status.contains("[step=3 | ctx≈") && status.contains("CONTEXT NEAR LIMIT"));
 }
 
 #[test]
@@ -1127,7 +1127,7 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
         call("skip", "touch skipped")
     ]));
     let failed = retry["input"][4]["output"].as_str().unwrap();
-    assert!(failed.contains("Compaction aborted") && failed.len() < 500);
+    assert!(failed.starts_with("Compaction aborted: command exited with status 1\n[exit=1 |"));
     let after = h.end();
     assert_eq!(after["input"].as_array().unwrap().len(), 3);
     assert_eq!(
@@ -1157,6 +1157,23 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
 }
 
 #[test]
+fn failed_compaction_reports_timeout_without_partial_output() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("keep this");
+    h.respond(json!([call_with(
+        "timeout",
+        json!({
+            "command":"echo partial; echo diagnostic >&2; sleep 30",
+            "timeout_sec":0.1, "compact_after":0
+        })
+    )]));
+    let body = h.end();
+    let output = body["input"][2]["output"].as_str().unwrap();
+    assert!(output.starts_with("Compaction aborted: Command timed out after 0.1s\n[exit=failed |"));
+}
+
+#[test]
 fn compaction_rejects_unfinished_steps_and_never_truncates_a_handoff() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
@@ -1183,8 +1200,7 @@ fn compaction_rejects_unfinished_steps_and_never_truncates_a_handoff() {
     );
     let error = input[5]["output"].as_str().unwrap();
     assert!(
-        error.contains("Compaction aborted")
-            && error.contains("5 bytes")
+        error.starts_with("Compaction aborted: handoff is 5 bytes")
             && error.contains("max_inline_bytes=4")
     );
     assert!(
@@ -1386,7 +1402,7 @@ fn fork_rewind_and_torn_line_recovery() {
     h.prompt("branch");
     let branch = h.end();
     assert_same_prefix(&before, &branch);
-    assert!(message_status(&branch["input"][4]).contains("[step=4 | ctx="));
+    assert!(message_status(&branch["input"][4]).contains("[step=4 | ctx≈"));
     assert_eq!(
         branch["input"].as_array().unwrap()[..4],
         before["input"].as_array().unwrap()[..4]
@@ -1422,7 +1438,7 @@ fn fork_rewind_and_torn_line_recovery() {
     assert_ne!(h.prompt("remove"), removed);
     let rewound = h.end();
     assert_same_prefix(&before, &rewound);
-    assert!(message_status(&rewound["input"][4]).contains("[step=6 | ctx="));
+    assert!(message_status(&rewound["input"][4]).contains("[step=6 | ctx≈"));
     let listed = h.rpc("session/list", json!({}));
     assert_eq!(listed["sessions"][0]["title"], "original");
 }

@@ -215,8 +215,8 @@ impl Turn<'_> {
                     Err(e) => {
                         let msg = format!("Compaction aborted: {e}");
                         self.events.update(json!({"sessionUpdate":"compaction_update","compactionId":id(),"status":"failed","error":msg}));
-                        out.text.truncate(out.text.floor_char_boundary(256));
-                        out.text.push_str(&format!("\n{msg}"));
+                        out.text = msg;
+                        out.command_len = 0;
                         out.media.clear();
                     }
                 }

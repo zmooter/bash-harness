@@ -21,7 +21,7 @@ Environment:
 - "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
 - If "$AGENT_MCP_SOCKET" is set, access host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.
 
-Monitor step= and ctx=. Each user message and each model response including all its tool results is one step. When compacting, preserve outstanding requests, relevant findings, decisions, and remaining work."#;
+Monitor step= and ctx≈. Each user message and each model response including all its tool results is one step. When compacting, preserve outstanding requests, relevant findings, decisions, and remaining work."#;
 
 pub const CONTEXT_WARNING: &str =
     "CONTEXT NEAR LIMIT: use compact_after now or finish with a final answer.";
@@ -35,7 +35,7 @@ impl StepUsage {
             footer: None,
         };
         let mut text = format!(
-            "[step={step} | ctx={}/{} ({}%)]",
+            "[step={step} | ctx≈{}/{} ({}%)]",
             context.used,
             size,
             context.percent()
@@ -100,7 +100,7 @@ fn bash_tool() -> Value {
                 "max_inline_bytes":{"type":"integer","minimum":0,"default":DEFAULT_INLINE_BYTES,
                     "description":format!("Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and path to a log containing up to the first {SPILL_LIMIT_MIB} MiB. Zero suppresses inline output.")},
                 "compact_after":{"type":"integer","minimum":0,
-                    "description":"Keep history through this completed active step (0 keeps none). Replace the rest with combined output and media. Requires exit 0 and complete output within max_inline_bytes. Success skips remaining calls in this batch."}
+                    "description":"Keep history through this completed active step (0 keeps none). Replace the rest with combined output and media. Requires exit 0 and complete output within max_inline_bytes. Failure reports the reason instead of command output. Success skips remaining calls in this batch."}
             },"required":["command"],"additionalProperties":false}})
 }
 
@@ -193,7 +193,6 @@ pub fn handoff(
     compact_after: u64,
     out: &Output,
 ) -> Result<Handoff> {
-    ensure!(out.code == Some(0) && !out.cancelled, "command must exit 0");
     let summary = out.handoff()?;
     let mut content = vec![
         json!({"type":"input_text","text":format!("Handoff from step {}:\n{summary}",log.step)}),
@@ -437,7 +436,7 @@ mod tests {
     #[test]
     fn footer_warns_near_limit() {
         let usage = StepUsage::with_footer(3, 0, 1000);
-        assert_eq!(usage.footer.as_deref(), Some("[step=3 | ctx=32/1000 (3%)]"));
+        assert_eq!(usage.footer.as_deref(), Some("[step=3 | ctx≈32/1000 (3%)]"));
         let usage = StepUsage::with_footer(4, 900, 1000);
         assert!(usage.near_limit());
         assert!(usage.footer.unwrap().starts_with(CONTEXT_WARNING));
