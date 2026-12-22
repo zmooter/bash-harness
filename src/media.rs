@@ -1,0 +1,208 @@
+use crate::config::{Model, Settings};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{fs, io::Write, path::Path};
+use tempfile::NamedTempFile;
+
+const FORMATS: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("wav", "audio/wav"),
+    ("mp3", "audio/mpeg"),
+    ("mp4", "video/mp4"),
+    ("webm", "video/webm"),
+];
+
+fn format(ext: &str) -> Result<(&'static str, &'static str)> {
+    let ext = if ext == "jpeg" { "jpg" } else { ext };
+    FORMATS
+        .iter()
+        .copied()
+        .find(|f| f.0 == ext)
+        .context("unsupported format; convert to a supported image, audio or video file first")
+}
+
+fn store(settings: &Settings, model: &Model, ext: &str, bytes: &[u8]) -> Result<[Value; 2]> {
+    let (ext, mime) = format(ext)?;
+    let kind = mime.split_once('/').unwrap().0;
+    ensure!(
+        model.supports(kind),
+        "{} does not accept {kind}; choose another model or convert the file",
+        model.id
+    );
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= settings.media_bytes,
+        "media must contain 1..={} bytes",
+        settings.media_bytes
+    );
+    let matches_format = match ext {
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        "wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
+        "mp3" => bytes.starts_with(b"ID3") || matches!(bytes, [0xff, b, ..] if b & 0xe0 == 0xe0),
+        "mp4" => bytes.get(4..8) == Some(b"ftyp"),
+        "webm" => bytes.starts_with(b"\x1a\x45\xdf\xa3"),
+        _ => false,
+    };
+    ensure!(
+        matches_format,
+        "expected {mime} data; convert the file before attaching it"
+    );
+    let name = format!("{:x}.{ext}", Sha256::digest(bytes));
+    let dir = settings.root.join("media");
+    let path = dir.join(&name);
+    if !path.exists() {
+        let mut tmp = NamedTempFile::new_in(&dir)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path)?;
+        fs::File::open(&dir)?.sync_all()?;
+    }
+    let uri = format!("media://{name}");
+    let part = match kind {
+        "image" => json!({"type":"input_image","image_url":uri,"detail":"auto"}),
+        "audio" => json!({"type":"input_audio","input_audio":{"data":uri,"format":ext}}),
+        _ => json!({"type":"input_video","video_url":uri}),
+    };
+    Ok([
+        json!({"type":"input_text","text":format!("[{mime}, {} bytes: {}]", bytes.len(), path.display())}),
+        part,
+    ])
+}
+
+pub fn prompt(settings: &Settings, model: &Model, blocks: &[Value]) -> Result<Value> {
+    ensure!(!blocks.is_empty(), "empty prompt");
+    let mut parts = Vec::new();
+    for b in blocks {
+        match b["type"].as_str().context("missing content type")? {
+            "text" => parts.push(json!({"type":"input_text","text":b["text"].as_str().context("missing text")?})),
+            "resource_link" => parts.push(json!({"type":"input_text","text":format!("[{}: {}]",b["name"].as_str().context("missing name")?,b["uri"].as_str().context("missing URI")?)})),
+            kind @ ("image" | "audio" | "video") => {
+                let mime = b["mimeType"].as_str().context("missing mimeType")?;
+                let (ext, _) = FORMATS.iter().find(|f| f.1 == mime && mime.starts_with(kind)).context("unsupported or mismatched mimeType")?;
+                let data = b["data"].as_str().context("missing base64 data")?;
+                ensure!(data.len() <= settings.media_bytes.div_ceil(3).saturating_mul(4), "media too large");
+                parts.extend(store(settings, model, ext, &B64.decode(data)?)?);
+            }
+            kind => bail!("unsupported block: {kind}; render documents to images or use bash"),
+        }
+    }
+    Ok(json!({"type":"message","role":"user","content":parts}))
+}
+
+pub fn collect(
+    settings: &Settings,
+    model: &Model,
+    dir: &Path,
+    errors: &mut String,
+) -> Result<Vec<Value>> {
+    let mut paths = fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths.sort();
+    let mut parts = Vec::new();
+    for path in paths {
+        let ingest = || {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            format(&ext)?;
+            let meta = path.symlink_metadata()?;
+            ensure!(meta.is_file(), "copy a regular file instead");
+            ensure!(
+                meta.len() <= settings.media_bytes as u64,
+                "reduce file to {} bytes or less",
+                settings.media_bytes
+            );
+            store(settings, model, &ext, &fs::read(&path)?)
+        };
+        match ingest() {
+            Ok(data) => parts.extend(data),
+            Err(e) => errors.push_str(&format!("\nMedia error ({}): {e}", path.display())),
+        }
+    }
+    Ok(parts)
+}
+
+fn reference(part: &Value) -> Option<&str> {
+    match part["type"].as_str()? {
+        "input_image" => &part["image_url"],
+        "input_audio" => &part["input_audio"]["data"],
+        "input_video" => &part["video_url"],
+        _ => return None,
+    }
+    .as_str()?
+    .strip_prefix("media://")
+}
+
+fn load(settings: &Settings, name: &str) -> Result<(&'static str, String)> {
+    let (hash, ext) = name.split_once('.').context("invalid media reference")?;
+    ensure!(
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid media hash"
+    );
+    let (_, mime) = format(ext)?;
+    Ok((
+        mime,
+        B64.encode(fs::read(settings.root.join("media").join(name))?),
+    ))
+}
+
+pub fn check_model(model: &Model, item: &Value) -> Result<()> {
+    for field in ["content", "output"] {
+        for part in item[field].as_array().into_iter().flatten() {
+            if let Some(name) = reference(part) {
+                let (_, ext) = name.split_once('.').context("invalid media reference")?;
+                let (_, mime) = format(ext)?;
+                let kind = mime.split_once('/').unwrap().0;
+                ensure!(
+                    model.supports(kind),
+                    "model does not support retained {kind}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn hydrate(settings: &Settings, model: &Model, mut item: Value) -> Result<Value> {
+    check_model(model, &item)?;
+    for field in ["content", "output"] {
+        if let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) {
+            for part in parts {
+                if let Some(name) = reference(part) {
+                    let (mime, data) = load(settings, name)?;
+                    let kind = mime.split_once('/').unwrap().0;
+                    match kind {
+                        "audio" => part["input_audio"]["data"] = data.into(),
+                        "image" => part["image_url"] = format!("data:{mime};base64,{data}").into(),
+                        _ => part["video_url"] = format!("data:{mime};base64,{data}").into(),
+                    }
+                }
+            }
+        }
+    }
+    Ok(item)
+}
+
+pub fn replay(settings: &Settings, parts: &[Value]) -> Result<Vec<Value>> {
+    let mut blocks = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        if let Some(name) = reference(part) {
+            let (mime, data) = load(settings, name)?;
+            blocks
+                .push(json!({"type":mime.split_once('/').unwrap().0,"mimeType":mime,"data":data}));
+        } else if parts.get(i + 1).and_then(reference).is_none() {
+            blocks.push(json!({"type":"text","text":part["text"]}));
+        }
+    }
+    Ok(blocks)
+}

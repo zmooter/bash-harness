@@ -1,0 +1,61 @@
+# bash-harness
+
+A Linux ACP v2 server for the OpenAI Responses API. The model has one tool: `bash(command, timeout_sec?)`. See [the design](DESIGN.md) for the protocol and storage model.
+
+**Run only in a trusted environment.** Commands run as the server user with the inherited environment, filesystem and network access. There is no permission check or sandbox. If isolation is needed, run the entire server inside a VM or container. Rewind does not undo shell actions.
+
+## Run
+
+Build with a current stable Rust toolchain and Bash on `PATH`:
+
+```sh
+cargo build --release --locked
+```
+
+Configure an ACP v2 client to launch `target/release/bash-harness` with the environment below. Set `OPENAI_API_KEY` through the client's secret or environment settings. Standard input and output are exclusively newline-delimited JSON-RPC 2.0. No independent CLI or REPL is provided.
+
+| Environment | Default | Meaning |
+| --- | --- | --- |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API root; `/responses` is appended. A bare origin uses `/v1/responses`. |
+| `OPENAI_API_KEY` | unset | Bearer token. May be omitted for a local server that does not require authentication. |
+| `AGENT_STATE_DIR` | `$HOME/.local/state/bash-harness` | Private storage for sessions, scratch, shared media and spill logs. |
+| `OPENAI_MODEL` | `gpt-5` | Single model, with text and image inputs. |
+| `AGENT_CONTEXT_WINDOW` | `400000` | Context size for the single model. Set this to match the endpoint. |
+| `AGENT_MODELS` | unset | JSON model list overriding the two single-model settings; first is the default. |
+| `AGENT_EFFORT` | `medium` | Initial reasoning effort: `low`, `medium`, `high`. |
+| `AGENT_INLINE_BYTES` | `32768` | Per-command combined output preview size. Full overflow is saved under `spills/`. |
+| `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded size per attachment. |
+
+Example model list for a compatible endpoint:
+
+```sh
+export AGENT_MODELS='[{"id":"vision","context_window":128000,"modalities":["image"]},{"id":"text","context_window":64000}]'
+```
+
+Text is always enabled. Only declare media supported by the endpoint for both prompt input and function outputs. Images use PNG, JPEG, GIF or WebP. Optional `audio` uses WAV or MP3 (`input_audio`), and `video` uses MP4 or WebM (`input_video` with `video_url`). Video is an extension to the ACP v2 preview and requires a compatible client and provider. Media is checked by type, file signature and size, not fully decoded by the harness. Documents are not media blocks.
+
+## ACP exchange
+
+The wire format targets the ACP v2 preview in `agent-client-protocol-schema` 1.26.0. Example client lines, substituting an existing absolute working directory and the returned session ID:
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"example","version":"1"},"capabilities":{"session":{"rewind":{}}}}}
+{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/absolute/workspace"}}
+{"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"SESSION_ID","configId":"effort","type":"id","value":"high"}}
+{"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"SESSION_ID","idempotencyKey":"submission-1","prompt":[{"type":"text","text":"Summarize this workspace."}]}}
+```
+
+Keep stdin open. A prompt returns a `messageId` without waiting for model execution. Consume `session/update` notifications through the idle `state_update`. Message chunks append; final message snapshots replace content for the same ID. Terminal chunks are independently base64 encoded. `session/cancel` is a notification; `terminal/cancel` and `tool_call/cancel` are requests targeting the currently executing command.
+
+One session is active at a time. Opening or forking another session while idle switches to it. Configure `model` or `effort`, fork or rewind while idle. Close cancels the foreground turn; accepted FIFO entries are durable and run on resume. Use `session/resume` with `sessionId`, `cwd` and `"replayFrom":{"type":"start"}` for replay through `replay_complete`; omit `replayFrom` for no replay. Deleting a session removes its ledger and scratch, not shared media or spill logs.
+
+Context telemetry uses provider usage when available and estimates newly appended items and media. A warning appears at 85% utilization. Compaction requires a successful command and at least 10% estimated headroom after reseeding. No hidden summarizer runs.
+
+## Validate
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+```
+
+Integration tests launch the actual server and use a local mock SSE endpoint, disposable state directories and real Bash processes. No provider credentials are needed.

@@ -1,0 +1,170 @@
+# Bash-Only Agent Harness — High-Level Design
+
+## 1. Overview & Philosophy
+
+This project is a **Linux-native ACP v2 agent server** where the LLM has **exactly one tool: `bash`**, paired with model-driven context management, bidirectional multimodal I/O, and first-class session history (`resume`, `fork`, `rewind`).
+
+Six principles guide the architecture:
+
+1. **Lean on Linux and bash; never reimplement the OS.**
+   Reading, editing, searching, building, scripting, and process management already exist in Linux. The harness exposes `bash` directly rather than wrapping OS operations in bespoke LLM tools.
+2. **Add harness mechanisms *only* at the LLM and ACP boundaries.**
+   Only introduce primitives where bash cannot reach the LLM API or the client: speaking **ACP v2**, running the model turn loop, compacting the active prompt (`$AGENT_COMPACT`), and injecting non-text media into model perception (`$AGENT_MEDIA/` and ACP prompt blocks).
+3. **Respect model & provider physics; no unannounced magic.**
+   Prompt prefixes stay strictly append-only to preserve KV caches and encrypted reasoning state. The model receives transparent context telemetry and decides when to compact. Any automatic recovery (such as trimming a crashed turn) emits a visible ACP `notice`.
+4. **Trusted, single-user tool—no internal governance or sandboxing.**
+   Isolation, if desired, wraps the server externally (VM or container). The harness does not enforce permission prompts, token budgets, or credential proxies.
+5. **Minimal concepts, mechanically sound.**
+   Fewer abstractions, with clean OS primitives where correctness matters (session file locking, atomic writes, process-group cleanup).
+6. **Transcript + filesystem = complete state.**
+   No critical session state lives only in process memory. Resume, fork, rewind, and compaction all derive directly from disk state.
+
+---
+
+## 2. Scope & Non-Goals
+
+- **Interface**: ACP v2 over stdio (`NDJSON`) is the sole external interface. ACP v1, interactive REPLs, and standalone CLI modes are out of scope.
+- **Model API**: OpenAI **Responses API** only (configurable `base_url` for any Responses-compatible endpoint). Multi-provider translation layers are out of scope.
+- **Single-session server**: Subagent spawning and multi-agent orchestration are intentionally left to a higher-level ACP client or orchestrator.
+- **No permissions / no MCP**: No `session/request_permission` prompts, no client `fs/*` or client-executed terminals, and no MCP server hosting.
+
+---
+
+## 3. Architecture & Core Primitives
+
+```text
+ACP v2 Client / Orchestrator
+      │  JSON-RPC 2.0 (stdio)
+      ▼
+┌───────────────────────────────────────────┐
+│        bash-harness (ACP v2 Server)       │
+│                                           │
+│  Session Manager ──▶ Responses-Native     │
+│        │             JSONL Ledger         │
+│        ▼                                  │
+│    Turn Loop ──────▶ Responses API Client │
+│        │                                  │
+│        ▼                                  │
+│  Stateless bash -c                        │
+│  ($AGENT_SCRATCH, $AGENT_MEDIA,           │
+│   $AGENT_COMPACT, $AGENT_SESSION)         │
+└───────────────────────────────────────────┘
+```
+
+| Primitive | Role |
+|---|---|
+| **ACP v2 Server** | Sole external interface for session lifecycle, streaming updates, and cancellation |
+| **`bash` Tool** | Single LLM tool running stateless commands anchored at session `cwd` |
+| **Session Ledger** | One append-only Responses-native JSONL file per session |
+| **`$AGENT_SCRATCH`** | Persistent per-session directory for temp files and model-authored scripts |
+| **`$AGENT_MEDIA/`** | Per-call drop directory for injecting non-text media into the model's context |
+| **`$AGENT_COMPACT`** | Per-call control file for model-driven tail compaction |
+
+---
+
+## 4. ACP v2 Interface
+
+The server speaks **ACP v2** exclusively (rejecting v1 handshakes) and maps harness activity directly onto ACP v2's entity-based update model:
+
+- **Session lifecycle**: `session/new`, `session/list`, `session/resume` (with optional full history replay ending in `replay_complete`), `session/close`, `session/delete`, and `session/set_title`.
+- **Prompt lifecycle**: Non-blocking `session/prompt` acceptance returning a `messageId` (with `idempotencyKey` deduplication and FIFO queueing if a turn is already running), paired with `state_update` transitions (`running` → `idle` with stop reason).
+- **Streaming updates**:
+  - Model output streams as `agent_thought` / `agent_message` updates.
+  - Each `bash` invocation is projected as a `tool_call_update` (`kind: "execute"`) paired with a display-only agent-owned terminal (`terminal_update` + live `terminal_output_chunk`).
+  - Context usage emits `usage_update`; compactions emit `compaction_update`; recovery/diagnostic warnings emit live-only `notice`s.
+- **Cancellation**:
+  - `session/cancel` aborts the active foreground turn (LLM stream or running `bash` process group).
+  - `tool_call/cancel` and `terminal/cancel` terminate only the targeted `bash` command and return a cancelled tool result to the model so the turn can continue.
+- **Configuration**: `session/set_config_option` exposes `model` and reasoning `effort` (`low` / `medium` / `high`).
+- **History branching & rewind**:
+  - Each accepted user message anchors a `cursor_update` (`before` the message).
+  - `session/fork` copies a session's history up to an optional cursor into a new session with a fresh scratch directory.
+  - `session/rewind` (enabled on cursors when the client advertises rewind support) permanently truncates session history back to a cursor, emits `session_rewound`, and leaves workspace files untouched.
+
+---
+
+## 5. The `bash` Tool & Execution Model
+
+The LLM sees a single function tool: `bash(command, timeout_sec?)`.
+
+- **Pure stateless execution**: Each call runs a fresh `bash -c <command>` in the session's `cwd` with `/dev/null` on stdin and its own process group. There is no persistent shell—what appears in the tool call is literally what runs. If the model wants reusable environment setup, it can keep a script in `$AGENT_SCRATCH` and source it explicitly.
+- **Serial execution & process lifecycle**: Multiple `bash` tool calls emitted in one model turn always run **serially** in emitted order (avoiding workspace races and keeping compaction and context headroom deterministic). If an earlier call commits compaction or triggers turn cancellation, any remaining calls in that turn are skipped and marked cancelled in ACP. Intentionally detached background processes may outlive a normally exiting command; timeouts and cancellations tear down the call's process group cleanly.
+- **Large outputs & telemetry**: Outputs exceeding the inline cap are spilled lazily to disk with a truncated inline preview pointing to the full log. Every tool result ends with a compact telemetry footer showing exit status, duration, turn ID, and context utilization (`[exit=0 | 0.4s | turn=t7 | ctx=42.1k/200k (21%)]`).
+- **Injected environment**:
+  - `AGENT_SESSION` — path to the session's JSONL transcript (for inspecting pre-compaction history via standard tools like `jq`/`rg`)
+  - `AGENT_SCRATCH` — persistent per-session scratch directory
+  - `AGENT_MEDIA` — per-call temp directory for non-text media attachments
+  - `AGENT_COMPACT` — per-call control file path to trigger compaction
+
+---
+
+## 6. Bidirectional Multimodal I/O
+
+Media support is scoped to **real non-text modalities** supported by the active model (images, audio, and—where supported—video). Plain text files and documents like PDFs are intentionally excluded; bash tools can inspect text directly or render document pages to images when needed.
+
+- **Inbound (Client → Model)**: Media blocks sent in ACP `session/prompt` are validated against the active model's capabilities, stored content-addressed under `$AGENT_STATE_DIR/media/`, and passed to the model both natively and with a metadata/path tag so bash tools can inspect or transform the original file.
+- **Outbound (Agent → Model)**: Copying supported media files into `$AGENT_MEDIA/` during a `bash` call ingests them into the same content-addressed store and attaches them directly to that call's `function_call_output`. Unsupported or oversized files produce an actionable inline error.
+
+---
+
+## 7. Model-Driven Context Management (`$AGENT_COMPACT`)
+
+Because modern reasoning models bind encrypted reasoning state to an exact prefix—and providers rely on prefix KV caching—the active prompt is **strictly append-only**. Compaction is pure tail truncation plus reseeding:
+
+- **Mechanism**: During a `bash` call, the model writes a cut-point into `$AGENT_COMPACT` and prints whatever handoff state it wants to carry forward to stdout (optionally placing images/media in `$AGENT_MEDIA/`).
+  - `touch "$AGENT_COMPACT"` — wipes all active history and starts fresh from the handoff output.
+  - `echo t<n> > "$AGENT_COMPACT"` — keeps history strictly before turn `t<n>` verbatim and cached, collapsing `t<n>..now`.
+- **Safety invariants**: Compaction commits only on exit code `0` and only when the resulting prefix + seed fits within context headroom. Aborted compactions truncate their rendered output to a short preview + error so a failed attempt near the ceiling never burns remaining headroom. Committed compactions emit ACP `compaction_update` and invalidate cursors inside the collapsed range.
+- **Compaction guardrail**: Rather than invoking a hidden summarizer LLM, the harness appends a prominent warning to the telemetry footer (and an ACP `notice`) when context approaches the window limit, while still allowing the model to finish with a normal final answer.
+
+---
+
+## 8. Session Storage & Responses-Native JSONL
+
+All persistent state lives under `$AGENT_STATE_DIR`:
+
+```text
+$AGENT_STATE_DIR/
+├── sessions/<session-id>.jsonl   # Append-only ledger (exclusively locked while active)
+├── scratch/<session-id>/         # Persistent per-session scratch dir ($AGENT_SCRATCH)
+├── media/<sha256>.<ext>          # Content-addressed binary media blobs
+└── spills/<uuid>.log             # Lazy overflow logs for large bash outputs
+```
+
+### Ledger Format
+Because the harness targets the OpenAI Responses API exclusively, `session.jsonl` stores **verbatim Responses API items** wrapped in a thin metadata envelope, alongside a small set of session control records:
+
+- **`item` records**: Wrap a Responses API item (`message`, `reasoning`, `function_call`, `function_call_output`) with its monotonic `turn` ID and minimal ACP metadata (`message_id`, `cursor_id`, `idempotency_key`, `terminal_id`, `exit_code`, `spill_path`). Binary media parts reference `media://<sha256>.<ext>` rather than embedding base64 inline, keeping the JSONL small and greppable.
+- **Control records**: `meta` (session config and `cwd`), `title`, `config` (model/effort changes), `compact` (cut-point plus the replacement seed `message` item), `rewind` (permanent cursor truncation), and `turn_end` (stop reason and token usage).
+
+### Folding, Fork, Rewind & Recovery
+A single linear fold over `session.jsonl` produces both:
+1. **Active LLM `input`**: Append `item` records; on `compact`, slice to `< from` and append the seed `message`; on `rewind`, drop turns at or after the target cursor; hydrate `media://` references to base64 on the wire.
+2. **ACP Replay Stream**: Reconstructs retained user/agent messages, thoughts, tool calls, terminals, compactions, and active cursors for `session/resume`, omitting permanently rewound entries.
+
+Because the ledger is strictly append-only and self-contained:
+- **`session/fork`** copies the ledger prefix prior to a cursor into a new session file, preserving byte-identical KV-cache prefixes and sharing content-addressed media blobs without duplication.
+- **`session/rewind`** appends a `rewind` record without touching workspace files.
+- **Crash recovery** simply trims a torn trailing JSON line or unanswered trailing `function_call` turn on load and emits a live `notice`.
+
+---
+
+## 9. LLM Integration (Responses API)
+
+The harness communicates directly with a single stateless **Responses API** client:
+
+- Calls `POST /v1/responses` with `store: false`, streaming enabled, `include: ["reasoning.encrypted_content"]`, and `prompt_cache_key` keyed to the session ID. Omits `parallel_tool_calls` for maximum model/endpoint compatibility; if a response emits multiple tool calls, the harness executes them serially.
+- Replays `reasoning` items verbatim so encrypted reasoning state and KV caches remain valid across turns.
+- Sends `$AGENT_MEDIA/` attachments natively inside `function_call_output` arrays.
+- Supports configurable `base_url`, API key, model list, and reasoning `effort` so any Responses-compatible endpoint works out of the box.
+
+---
+
+## 10. System Prompt Contract
+
+The system prompt stays concise and teaches only the harness boundary:
+
+- You have one tool: `bash`. Each call runs fresh in the session's working directory with `/dev/null` on stdin. Use `"$AGENT_SCRATCH"` for temporary files or reusable helper/env scripts.
+- Large outputs are truncated inline with a path to the full spill log—slice or filter rather than printing blindly.
+- Context is append-only; watch `turn=` and `ctx=` in the telemetry footer. To compact, write a cut-point to `"$AGENT_COMPACT"` (`touch` clears all active history; `echo t<n>` keeps `< t<n>`) and print your handoff summary to stdout (must exit `0`). Pre-compaction history remains readable at `"$AGENT_SESSION"`.
+- To inspect non-text media (images, audio, etc.) supported by the model, copy files into `"$AGENT_MEDIA/"`. For documents like PDFs, extract text or rasterize pages with bash tools first.
