@@ -9,6 +9,7 @@ use std::{
     collections::{HashSet, VecDeque},
     fs::{self, File},
     io::{BufRead, BufReader, Write},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -70,7 +71,7 @@ pub enum Record {
     Compact {
         turn: u64,
         keep: usize,
-        from: String,
+        compact_after: u64,
         compaction_id: String,
         seed: Value,
     },
@@ -243,10 +244,10 @@ impl Ledger {
                 let tail = records.split_off(safe_end);
                 records.extend(tail.into_iter().filter(|r| r.turn() != Some(turn)));
                 notices.push(format!(
-                    "Trimmed unanswered tool work from t{turn}; workspace changes may remain"
+                    "Trimmed unanswered tool work from turn {turn}; workspace changes may remain"
                 ));
             } else {
-                notices.push(format!("Marked interrupted t{turn} as cancelled"));
+                notices.push(format!("Marked interrupted turn {turn} as cancelled"));
             }
             records.push(Record::TurnEnd {
                 turn,
@@ -271,7 +272,10 @@ impl Ledger {
             anyhow::bail!("missing session metadata")
         };
         let scratch = settings.root.join("scratch").join(&id);
-        fs::create_dir_all(&scratch)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&scratch)?;
         let mut log = Self {
             id,
             path,

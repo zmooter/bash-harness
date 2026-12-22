@@ -9,7 +9,7 @@ Six principles guide the architecture:
 1. **Lean on Linux and bash; never reimplement the OS.**
    Reading, editing, searching, building, scripting, and process management already exist in Linux. The harness exposes `bash` directly rather than wrapping OS operations in bespoke LLM tools.
 2. **Add harness mechanisms *only* at the LLM and ACP boundaries.**
-   Only introduce primitives where bash cannot reach the LLM API or the client: speaking **ACP v2**, running the model turn loop, compacting the active prompt (`$AGENT_COMPACT`), and injecting non-text media into model perception (`$AGENT_MEDIA/` and ACP prompt blocks).
+   Only introduce primitives where bash cannot reach the LLM API or the client: speaking **ACP v2**, running the model turn loop, compacting the active prompt (`compact_after`), and injecting non-text media into model perception (`$AGENT_MEDIA/` and ACP prompt blocks).
 3. **Respect model & provider physics; no unannounced magic.**
    Prompt prefixes stay strictly append-only to preserve KV caches and encrypted reasoning state. The model receives transparent context telemetry and decides when to compact. Any automatic recovery (such as trimming a crashed turn) emits a visible ACP `notice`.
 4. **Trusted, single-user tool—no internal governance or sandboxing.**
@@ -47,7 +47,7 @@ ACP v2 Client / Orchestrator
 │        ▼                                  │
 │  Stateless bash -c                        │
 │  ($AGENT_SCRATCH, $AGENT_MEDIA,           │
-│   $AGENT_COMPACT, $AGENT_SESSION)         │
+│   $AGENT_SESSION)                         │
 └───────────────────────────────────────────┘
 ```
 
@@ -58,7 +58,7 @@ ACP v2 Client / Orchestrator
 | **Session Ledger** | One append-only Responses-native JSONL file per session |
 | **`$AGENT_SCRATCH`** | Persistent per-session directory for temp files and model-authored scripts |
 | **`$AGENT_MEDIA/`** | Per-call drop directory for injecting non-text media into the model's context |
-| **`$AGENT_COMPACT`** | Per-call control file for model-driven tail compaction |
+| **`$AGENT_SESSION`** | Path to the session ledger for inspecting prior history |
 
 ---
 
@@ -70,14 +70,14 @@ The server speaks **ACP v2** exclusively (rejecting v1 handshakes) and maps harn
 - **Prompt lifecycle**: Non-blocking `session/prompt` acceptance returning a `messageId` (with `idempotencyKey` deduplication and FIFO queueing if a turn is already running), paired with `state_update` transitions (`running` → `idle` with stop reason).
 - **Streaming updates**:
   - Model output streams as `agent_thought` / `agent_message` updates.
-  - Each `bash` invocation is projected as a `tool_call_update` (`kind: "execute"`) paired with a display-only agent-owned terminal (`terminal_update` + live `terminal_output_chunk`).
+  - Each `bash` invocation announces a `tool_call_update` (`kind: "execute"`) referencing a display-only agent-owned terminal **before** sending `terminal_update` and `terminal_output_chunk`. This associates the terminal with one command during both live execution and replay.
   - Context usage emits `usage_update`; compactions emit `compaction_update`; recovery/diagnostic warnings emit live-only `notice`s.
 - **Cancellation**:
   - `session/cancel` aborts the active foreground turn (LLM stream or running `bash` process group).
   - `tool_call/cancel` and `terminal/cancel` terminate only the targeted `bash` command and return a cancelled tool result to the model so the turn can continue.
-- **Configuration**: `session/set_config_option` exposes `model` and reasoning `effort` (`low` / `medium` / `high`).
+- **Configuration**: `AGENT_MODELS` defines the available models, their context windows, modalities and efforts. New sessions use the first model and its first effort. `session/set_config_option` changes the model or effort; switching preserves a supported effort, otherwise it selects the new model's first effort.
 - **History branching & rewind**:
-  - Each accepted user message anchors a `cursor_update` (`before` the message).
+  - Each user message anchors a cursor (`before` the message). Only clients advertising `capabilities.session.cursors` or `capabilities.session.rewind` receive `cursor_update` notifications, including replay and compaction invalidations.
   - `session/fork` copies a session's history up to an optional cursor into a new session with a fresh scratch directory.
   - `session/rewind` (enabled on cursors when the client advertises rewind support) permanently truncates session history back to a cursor, emits `session_rewound`, and leaves workspace files untouched.
 
@@ -85,18 +85,18 @@ The server speaks **ACP v2** exclusively (rejecting v1 handshakes) and maps harn
 
 ## 5. The `bash` Tool & Execution Model
 
-The LLM sees a single function tool: `bash(command, timeout_sec?)`.
+The LLM sees a single function tool: `bash(command, timeout_sec?, max_inline_bytes?, compact_after?)`.
 
 When the client supplies allowed MCP servers, the harness adds a discovery hint and puts `mcp` on the shell's `PATH`. The `mcp-cli` crate handles CLI requests over a private Unix socket and uses `rmcp` to connect lazily over stdio or Streamable HTTP. The session owns the broker, not any individual Bash process. Closing or switching sessions drops its connections. Server definitions are supplied anew on resume and fork, never copied to the ledger. MCP schemas and server instructions are not added to the model's prompt; discovery and results flow through ordinary Bash output.
 
 - **Pure stateless execution**: Each call runs a fresh `bash -c <command>` in the session's `cwd` with `/dev/null` on stdin and its own process group. There is no persistent shell—what appears in the tool call is literally what runs. If the model wants reusable environment setup, it can keep a script in `$AGENT_SCRATCH` and source it explicitly.
 - **Serial execution & process lifecycle**: Multiple `bash` tool calls emitted in one model turn always run **serially** in emitted order (avoiding workspace races and keeping compaction and context headroom deterministic). If an earlier call commits compaction or triggers turn cancellation, any remaining calls in that turn are skipped and marked cancelled in ACP. Intentionally detached background processes may outlive a normally exiting command; timeouts and cancellations tear down the call's process group cleanly.
-- **Large outputs & telemetry**: Outputs exceeding the inline cap are spilled lazily to disk with a truncated inline preview pointing to the full log. Every tool result ends with a compact telemetry footer showing exit status, duration, turn ID, and context utilization (`[exit=0 | 0.4s | turn=t7 | ctx=42.1k/200k (21%)]`).
+- **Output capture**: All commands share one stdout/stderr pipe to preserve write order. Compaction changes how the output enters context, not how Bash executes. ACP streams the raw output regardless of `max_inline_bytes` (32 KiB default, 256 KiB maximum). NUL is escaped and invalid UTF-8 replaced in model text only.
+- **Large outputs & telemetry**: If combined output exceeds the byte budget, spill the full stream to a private log. Show approximately 25% head and 75% tail, adjusting for UTF-8 and nearby line boundaries, with displayed/total byte counts and the path. Zero suppresses the preview. Every result ends with telemetry (`[exit=0 | 0.4s | turn=7 | ctx=42100/200000 (21%)]`).
 - **Injected environment**:
   - `AGENT_SESSION` — path to the session's JSONL transcript (for inspecting pre-compaction history via standard tools like `jq`/`rg`)
   - `AGENT_SCRATCH` — persistent per-session scratch directory
   - `AGENT_MEDIA` — per-call temp directory for non-text media attachments
-  - `AGENT_COMPACT` — per-call control file path to trigger compaction
 
 ---
 
@@ -109,14 +109,12 @@ Media support is scoped to **real non-text modalities** supported by the active 
 
 ---
 
-## 7. Model-Driven Context Management (`$AGENT_COMPACT`)
+## 7. Model-Driven Context Management (`compact_after`)
 
 Because modern reasoning models bind encrypted reasoning state to an exact prefix—and providers rely on prefix KV caching—the active prompt is **strictly append-only**. Compaction is pure tail truncation plus reseeding:
 
-- **Mechanism**: During a `bash` call, the model writes a cut-point into `$AGENT_COMPACT` and prints whatever handoff state it wants to carry forward to stdout (optionally placing images/media in `$AGENT_MEDIA/`).
-  - `touch "$AGENT_COMPACT"` — wipes all active history and starts fresh from the handoff output.
-  - `echo t<n> > "$AGENT_COMPACT"` — keeps history strictly before turn `t<n>` verbatim and cached, collapsing `t<n>..now`.
-- **Safety invariants**: Compaction commits only on exit code `0` and only when the resulting prefix + seed fits within context headroom. Aborted compactions truncate their rendered output to a short preview + error so a failed attempt near the ceiling never burns remaining headroom. Committed compactions emit ACP `compaction_update` and invalidate cursors inside the collapsed range.
+- **Mechanism**: Omit `compact_after` for an ordinary command. Supply an integer to replace the active tail with merged stdout and stderr and optional `$AGENT_MEDIA/` attachments. `0` keeps no history; a positive number keeps the prefix **through** that completed active turn. The current turn, future turns, and missing or previously discarded turns are rejected before spawning Bash.
+- **Safety invariants**: Compaction requires exit code `0`, complete combined output no larger than `max_inline_bytes`, and at least 10% context headroom after reseeding. Never seed from a truncated preview. On failure retain history and return a short preview plus an error. Committed compactions emit ACP `compaction_update` and invalidate cursors inside the collapsed range.
 - **Compaction guardrail**: Rather than invoking a hidden summarizer LLM, the harness appends a prominent warning to the telemetry footer (and an ACP `notice`) when context approaches the window limit, while still allowing the model to finish with a normal final answer.
 
 ---
@@ -141,7 +139,7 @@ Because the harness targets the OpenAI Responses API exclusively, `session.jsonl
 
 ### Folding, Fork, Rewind & Recovery
 A single linear fold over `session.jsonl` produces both:
-1. **Active LLM `input`**: Append `item` records; on `compact`, slice to `< from` and append the seed `message`; on `rewind`, drop turns at or after the target cursor; hydrate `media://` references to base64 on the wire.
+1. **Active LLM `input`**: Append `item` records; on `compact`, retain the recorded `keep` items through `compact_after` and append the seed `message`; on `rewind`, drop turns at or after the target cursor; hydrate `media://` references to base64 on the wire.
 2. **ACP Replay Stream**: Reconstructs retained user/agent messages, thoughts, tool calls, terminals, compactions, and active cursors for `session/resume`, omitting permanently rewound entries.
 
 Because the ledger is strictly append-only and self-contained:
@@ -168,5 +166,5 @@ The system prompt stays concise and teaches only the harness boundary:
 
 - You have one tool: `bash`. Each call runs fresh in the session's working directory with `/dev/null` on stdin. Use `"$AGENT_SCRATCH"` for temporary files or reusable helper/env scripts.
 - Large outputs are truncated inline with a path to the full spill log—slice or filter rather than printing blindly.
-- Context is append-only; watch `turn=` and `ctx=` in the telemetry footer. To compact, write a cut-point to `"$AGENT_COMPACT"` (`touch` clears all active history; `echo t<n>` keeps `< t<n>`) and print your handoff summary to stdout (must exit `0`). Pre-compaction history remains readable at `"$AGENT_SESSION"`.
+- Watch `turn=` and `ctx=` in the telemetry footer. To compact, specify the last completed active turn to keep with `compact_after` (`0` clears all active history). Include outstanding requests in the handoff, keep combined stdout and stderr within `max_inline_bytes`, and exit `0`. Redirect unwanted output in Bash. Pre-compaction history remains readable at `"$AGENT_SESSION"`.
 - To inspect non-text media (images, audio, etc.) supported by the model, copy files into `"$AGENT_MEDIA/"`. For documents like PDFs, extract text or rasterize pages with bash tools first.

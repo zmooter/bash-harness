@@ -153,6 +153,7 @@ impl Turn<'_> {
                 let args = arguments(&call);
                 self.events
                     .tool(&call, &self.log.borrow().cwd, &args, !skip);
+                let mut boundary = None;
                 let mut out = if skip {
                     Output {
                         cancelled: true,
@@ -161,34 +162,42 @@ impl Turn<'_> {
                 } else if call.item["name"] != "bash" {
                     Output::error("Only bash is supported".into())
                 } else {
-                    self.execute(model, &call, args).await
+                    boundary = args
+                        .get("compact_after")
+                        .map(|after| responses::compact_boundary(&self.log.borrow(), after));
+                    if matches!(boundary, Some(Err(_))) {
+                        Output::default()
+                    } else {
+                        self.execute(model, &call, args).await
+                    }
                 };
-                if let Some((cut, handoff)) = out.compact.take() {
+                if let Some(boundary) = boundary {
                     let cid = id();
                     let result = (|| {
+                        let (after, keep) = boundary?;
                         ensure!(out.code == Some(0) && !out.cancelled, "command must exit 0");
-                        responses::seed(
+                        let log = self.log.borrow();
+                        let (seed, used) = responses::seed(
                             self.settings,
                             model,
-                            &self.log.borrow(),
-                            &cut,
-                            &handoff,
+                            &log,
+                            keep,
+                            &out.handoff()?,
                             &out.media,
-                        )
+                        )?;
+                        Ok::<_, anyhow::Error>((
+                            Record::Compact {
+                                turn,
+                                keep,
+                                compact_after: after,
+                                compaction_id: cid.clone(),
+                                seed,
+                            },
+                            used,
+                        ))
                     })();
                     match result {
-                        Ok((keep, seed, used)) => {
-                            compact = Some((
-                                Record::Compact {
-                                    turn,
-                                    keep,
-                                    from: cut,
-                                    compaction_id: cid,
-                                    seed,
-                                },
-                                used,
-                            ))
-                        }
+                        Ok(commit) => compact = Some(commit),
                         Err(e) => {
                             let msg = format!("Compaction aborted: {e}");
                             self.events.update(json!({"sessionUpdate":"compaction_update","compactionId":cid,"status":"failed","error":msg}));
@@ -202,7 +211,11 @@ impl Turn<'_> {
             }
             if let Some((rec, used)) = compact {
                 let mut log = self.log.borrow_mut();
-                let old: Vec<_> = log.cursors().map(|(_, c)| c.to_owned()).collect();
+                let old: Vec<_> = if self.events.cursors {
+                    log.cursors().map(|(_, c)| c.to_owned()).collect()
+                } else {
+                    Vec::new()
+                };
                 log.append(rec)?;
                 if let Some(Record::Compact {
                     compaction_id,
@@ -275,14 +288,15 @@ impl Turn<'_> {
             .saturating_add(responses::estimate(self.settings, &item) + 32);
         let pct = self.used.saturating_mul(100) / model.context_window;
         let warning = if warn && pct >= 85 {
-            let message = "CONTEXT NEAR LIMIT: compact now with $AGENT_COMPACT or finish with a final answer.";
+            let message =
+                "CONTEXT NEAR LIMIT: use compact_after now or finish with a final answer.";
             self.events.notice(message);
             message
         } else {
             ""
         };
         let footer = format!(
-            "\n[exit={exit} | {:.1}s | turn=t{turn} | ctx={}/{} ({pct}%)]",
+            "\n[exit={exit} | {:.1}s | turn={turn} | ctx={}/{} ({pct}%)]",
             out.seconds, self.used, model.context_window
         );
         let text = if warning.is_empty() {
@@ -299,7 +313,7 @@ impl Turn<'_> {
             item,
             terminal_id: call.terminal_id,
             exit_code: out.code,
-            spill_path: out.spill,
+            spill_path: out.spill.map(|spill| spill.path),
             status: Some(status.into()),
             output_bytes: Some(out.preview.len()),
             terminal_data: (!out.text.as_bytes().starts_with(&out.preview))

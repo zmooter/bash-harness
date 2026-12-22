@@ -32,6 +32,7 @@ fn id() -> String {
 struct Server {
     settings: Rc<Settings>,
     initialized: bool,
+    cursors: bool,
     rewind: bool,
     session: Option<SharedLog>,
     broker: Option<mcp_cli::Broker>,
@@ -57,6 +58,7 @@ impl Server {
     fn events(&self, log: &Ledger) -> Events {
         Events {
             sid: log.id.clone(),
+            cursors: self.cursors,
             rewind: self.rewind,
         }
     }
@@ -216,7 +218,9 @@ impl Server {
     async fn dispatch(&mut self, method: &str, p: &Value) -> Result<Value> {
         if method == "initialize" {
             ensure!(!self.initialized, "already initialized");
-            self.rewind = p["capabilities"]["session"]["rewind"].is_object();
+            let session = &p["capabilities"]["session"];
+            self.rewind = session["rewind"].is_object();
+            self.cursors = self.rewind || session["cursors"].is_object();
             self.initialized = true;
             let mut caps = json!({});
             for kind in ["image", "audio", "video"] {
@@ -415,6 +419,7 @@ async fn serve() -> Result<()> {
     let mut server = Server {
         settings: Rc::new(Settings::load()?),
         initialized: false,
+        cursors: false,
         rewind: false,
         session: None,
         broker: None,

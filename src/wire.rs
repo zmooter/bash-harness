@@ -25,6 +25,7 @@ pub fn send(msg: Value) {
 #[derive(Clone)]
 pub struct Events {
     pub sid: String,
+    pub cursors: bool,
     pub rewind: bool,
 }
 
@@ -61,7 +62,7 @@ impl Events {
             self.update(
                 json!({"sessionUpdate":"user_message","messageId":data.message_id,"content":parts}),
             );
-            if cursor {
+            if self.cursors && cursor {
                 let mut caps = json!({"fork":{}});
                 if self.rewind {
                     caps["rewind"] = json!({});
@@ -99,14 +100,15 @@ impl Events {
             json!({})
         };
         let command = args["command"].as_str().unwrap_or_default();
-        self.update(
-            json!({"sessionUpdate":"terminal_update","terminalId":data.terminal_id,
-            "command":command,"cwd":cwd,"capabilities":caps}),
-        );
+        // Link the terminal first so clients don't project it as a standalone command.
         self.update(
             json!({"sessionUpdate":"tool_call_update","toolCallId":data.item["call_id"],
             "kind":"execute","name":"bash","title":command,"status":"in_progress","rawInput":args,
             "content":[{"type":"terminal","terminalId":data.terminal_id}],"capabilities":caps}),
+        );
+        self.update(
+            json!({"sessionUpdate":"terminal_update","terminalId":data.terminal_id,
+            "command":command,"cwd":cwd,"capabilities":caps}),
         );
     }
 

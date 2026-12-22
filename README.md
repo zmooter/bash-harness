@@ -1,6 +1,6 @@
 # bash-harness
 
-A Linux ACP v2 server for the OpenAI Responses API. The model has one tool: `bash(command, timeout_sec?)`. See [the design](DESIGN.md) for the protocol and storage model.
+A Linux ACP v2 server for the OpenAI Responses API. The model has one tool: `bash(command, timeout_sec?, max_inline_bytes?, compact_after?)`. See [the design](DESIGN.md) for the protocol and storage model.
 
 **Run only in a trusted environment.** Commands run as the server user with the inherited environment, filesystem and network access. There is no permission check or sandbox. If isolation is needed, run the entire server inside a VM or container. Rewind does not undo shell actions.
 
@@ -19,25 +19,37 @@ Configure an ACP v2 client to launch `target/release/bash-harness` with the envi
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API root; `/responses` is appended. A bare origin uses `/v1/responses`. |
 | `OPENAI_API_KEY` | unset | Bearer token. May be omitted for a local server that does not require authentication. |
 | `AGENT_STATE_DIR` | `$HOME/.local/state/bash-harness` | Private storage for sessions, scratch, shared media and spill logs. |
-| `OPENAI_MODEL` | `gpt-5` | Single model, with text and image inputs. |
-| `AGENT_CONTEXT_WINDOW` | `400000` | Context size for the single model. Set this to match the endpoint. |
-| `AGENT_MODELS` | unset | JSON model list overriding the two single-model settings; first is the default. |
-| `AGENT_EFFORT` | `medium` if supported, else first effort | Initial reasoning effort for the first model. |
-| `AGENT_INLINE_BYTES` | `32768` | Per-command combined output preview size. Full overflow is saved under `spills/`. |
+| `AGENT_MODELS` | required | Nonempty JSON list, even for one model. Set each `context_window` to match the endpoint. |
 | `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded size per attachment. |
 | `AGENT_MCP_ALLOW` | unset (all) | Comma-separated exact MCP server names. An empty value disables all servers. |
 
 Example model list for a compatible endpoint:
 
 ```sh
-export AGENT_MODELS='[{"id":"vision","context_window":128000,"modalities":["image"]},{"id":"text","context_window":64000,"efforts":["high","none"]}]'
+export AGENT_MODELS='[{"id":"vision","context_window":128000,"modalities":["image"],"efforts":["medium","low","high"]},{"id":"text","context_window":64000,"efforts":["high","none"]}]'
 ```
 
-Each model can specify a nonempty `efforts` list (default: `low`, `medium`, `high`). Switching models keeps the current effort if supported, otherwise it selects `medium` or the first listed effort.
+New sessions select the first model and its first effort. Each model can specify a nonempty `efforts` list (default: `low`, `medium`, `high`). Switching models keeps the current effort if supported, otherwise it selects the new model's first effort. Resumed sessions use their saved configuration.
 
 Text is always enabled. Only declare media supported by the endpoint for both prompt input and function outputs. Images use PNG, JPEG, GIF or WebP. Optional `audio` uses WAV or MP3 (`input_audio`), and `video` uses MP4 or WebM (`input_video` with `video_url`). Video is an extension to the ACP v2 preview and requires a compatible client and provider. Media is checked by type, file signature and size, not fully decoded by the harness. Documents are not media blocks.
 
 HTTPS uses the operating system's trusted roots. Use separate `AGENT_STATE_DIR` values to keep sessions and media isolated across endpoints.
+
+## Bash output and compaction
+
+Each call runs a fresh `bash -c` in the session working directory. `timeout_sec` must be positive if supplied. Workspace files inherit the launcher's umask; the harness creates private state directories and logs separately.
+
+`max_inline_bytes` sets the model's preview budget in raw bytes (default 32 KiB, maximum 256 KiB). All commands send stdout and stderr to the same pipe. On overflow the preview shows roughly 25% head and 75% tail, the displayed and total byte counts, and the full log path. Set the budget to `0` to suppress the preview while retaining diagnostics, the spill path for nonempty output, and telemetry. The ACP terminal still streams the original bytes. Model text escapes NUL as `\0` and replaces invalid UTF-8.
+
+Omit `compact_after` for normal execution. To compact, print a handoff including any remaining user request. For example, during turn 4:
+
+```json
+{"command":"cat \"$AGENT_SCRATCH/handoff.txt\"","compact_after":2,"max_inline_bytes":65536}
+```
+
+This keeps active history through turn 2 **inclusive** and replaces the rest with combined stdout and stderr plus any attachments in `$AGENT_MEDIA`. Use `0` to replace all active history, including the current request. Other values must name a completed, still-active turn; invalid boundaries are rejected before Bash runs.
+
+The combined output must fit the budget in full, the command must exit successfully, and the reseeded context must leave at least 10% headroom. To keep diagnostics out of the handoff, redirect them in Bash, e.g. `generate_handoff 2>"$AGENT_SCRATCH/warnings.log"`. Failure preserves history; success skips remaining calls in the batch. The original transcript remains available in `$AGENT_SESSION`.
 
 ## MCP from Bash
 
@@ -84,7 +96,9 @@ Keep stdin open. A prompt returns a `messageId` without waiting for model execut
 
 One session is active at a time. Opening or forking another session while idle switches to it. Configure `model` or `effort`, fork or rewind while idle. Close cancels the foreground turn; accepted FIFO entries are durable and run on resume. Use `session/resume` with `sessionId`, `cwd` and `"replayFrom":{"type":"start"}` for replay through `replay_complete`; omit `replayFrom` for no replay. Deleting a session removes its ledger and scratch, not shared media or spill logs.
 
-Context telemetry uses provider usage when available and estimates newly appended items and media. A warning appears at 85% utilization. Compaction requires a successful command and at least 10% estimated headroom after reseeding. No hidden summarizer runs.
+Context telemetry uses provider usage when available and estimates newly appended items and media. A warning appears at 85% utilization. No hidden summarizer runs.
+
+To receive `cursor_update` notifications for forking at a specific message, send `"capabilities":{"session":{"cursors":{}}}` during initialization. Advertising `rewind` as in the example also enables cursor notifications. Clients that advertise neither can still fork from the end of a session.
 
 ## Validate
 
