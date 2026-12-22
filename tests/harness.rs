@@ -432,8 +432,8 @@ fn inline_budget_limits_only_the_model_preview() {
             r"printf 'a\0'; printf b >&2; printf c; printf d >&2"
         ),
         call_with(
-            "invalid",
-            json!({"command":"touch unexpected", "max_inline_bytes":262145})
+            "large",
+            json!({"command":"printf '%0262145d' 1", "max_inline_bytes":262145})
         )
     ]));
     let input = h.end()["input"].clone();
@@ -446,13 +446,9 @@ fn inline_budget_limits_only_the_model_preview() {
     );
     assert!(preview.contains("]\n123456789") && !preview.contains('�'));
     assert!(input[7]["output"].as_str().unwrap().starts_with(r"a\0bcd"));
-    assert!(
-        input[8]["output"]
-            .as_str()
-            .unwrap()
-            .contains("max_inline_bytes")
-    );
-    assert!(!dir.path().join("unexpected").exists());
+    let large = input[8]["output"].as_str().unwrap().lines().next().unwrap();
+    assert_eq!(large.len(), 262145);
+    assert!(large.ends_with('1'));
     let path = silent
         .split_once("full output: ")
         .unwrap()
@@ -874,7 +870,10 @@ fn cancellation_scope_and_timeouts() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("go");
-    let timeout = call_with("timeout", json!({"command":"sleep 30","timeout_sec":0.05}));
+    let timeout = call_with(
+        "timeout",
+        json!({"command":"echo started; sleep 30","timeout_sec":0.1}),
+    );
     h.respond(json!([
         call("a", "echo ready; sleep 30"),
         call("b", "echo ready; sleep 30"),
@@ -893,12 +892,8 @@ fn cancellation_scope_and_timeouts() {
                 .contains("cancelled")
         );
     }
-    assert!(
-        body["input"][6]["output"]
-            .as_str()
-            .unwrap()
-            .contains("timed out")
-    );
+    let partial = body["input"][6]["output"].as_str().unwrap();
+    assert!(partial.starts_with("started\n") && partial.contains("timed out after 0.1s"));
     h.prompt("stop");
     h.respond(json!([
         call("long", "echo ready; sleep 30"),

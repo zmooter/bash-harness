@@ -90,8 +90,8 @@ The LLM sees a single function tool: `bash(command, timeout_sec?, max_inline_byt
 When the client supplies allowed MCP servers, the harness adds a discovery hint and puts `mcp` on the shell's `PATH`. The `mcp-cli` crate handles CLI requests over a private Unix socket and uses `rmcp` to connect lazily over stdio or Streamable HTTP. The session owns the broker, not any individual Bash process. Closing or switching sessions drops its connections. Server definitions are supplied anew on resume and fork, never copied to the ledger. MCP schemas and server instructions are not added to the model's prompt; discovery and results flow through ordinary Bash output.
 
 - **Pure stateless execution**: Each call runs a fresh `bash -c <command>` in the session's `cwd` with `/dev/null` on stdin and its own process group. There is no persistent shell—what appears in the tool call is literally what runs. If the model wants reusable environment setup, it can keep a script in `$AGENT_SCRATCH` and source it explicitly.
-- **Serial execution & process lifecycle**: Multiple `bash` tool calls emitted in one model turn always run **serially** in emitted order (avoiding workspace races and keeping compaction and context headroom deterministic). If an earlier call commits compaction or triggers turn cancellation, any remaining calls in that turn are skipped and marked cancelled in ACP. Intentionally detached background processes may outlive a normally exiting command; timeouts and cancellations tear down the call's process group cleanly.
-- **Output capture**: All commands share one stdout/stderr pipe to preserve write order. Compaction changes how the output enters context, not how Bash executes. ACP streams the raw output regardless of `max_inline_bytes` (32 KiB default, 256 KiB maximum). NUL is escaped and invalid UTF-8 replaced in model text only.
+- **Serial execution & process lifecycle**: Multiple `bash` tool calls emitted in one model turn always run **serially** in emitted order (avoiding workspace races and keeping compaction and context headroom deterministic). If an earlier call commits compaction or triggers turn cancellation, any remaining calls in that turn are skipped and marked cancelled in ACP. Each command has a 120-second deadline by default, overridable with a positive `timeout_sec`. Timeouts and cancellations terminate the call's process group and preserve partial output. Intentionally detached background processes may outlive a normally exiting command.
+- **Output capture**: All commands share one stdout/stderr pipe to preserve write order. Compaction changes how the output enters context, not how Bash executes. ACP streams the raw output regardless of `max_inline_bytes` (32 KiB default, no fixed ceiling). NUL is escaped and invalid UTF-8 replaced in model text only.
 - **Large outputs & telemetry**: If combined output exceeds the byte budget, spill the full stream to a private log. Show approximately 25% head and 75% tail, adjusting for UTF-8 and nearby line boundaries, with displayed/total byte counts and the path. Zero suppresses the preview. Every result ends with telemetry (`[exit=0 | 0.4s | turn=7 | ctx=42100/200000 (21%)]`).
 - **Injected environment**:
   - `AGENT_SESSION` — path to the session's JSONL transcript (for inspecting pre-compaction history via standard tools like `jq`/`rg`)
@@ -160,11 +160,8 @@ The harness communicates directly with a single stateless **Responses API** clie
 
 ---
 
-## 10. System Prompt Contract
+## 10. System Prompt and Tool Schema
 
-The system prompt stays concise and teaches only the harness boundary:
+The system prompt explains the session environment, the `turn=` and `ctx=` signals, and what to preserve during compaction: outstanding requests, relevant findings, decisions, and remaining work. It adds MCP discovery instructions only when servers are available.
 
-- You have one tool: `bash`. Each call runs fresh in the session's working directory with `/dev/null` on stdin. Use `"$AGENT_SCRATCH"` for temporary files or reusable helper/env scripts.
-- Large outputs are truncated inline with a path to the full spill log—slice or filter rather than printing blindly.
-- Watch `turn=` and `ctx=` in the telemetry footer. To compact, specify the last completed active turn to keep with `compact_after` (`0` clears all active history). Include outstanding requests in the handoff, keep combined stdout and stderr within `max_inline_bytes`, and exit `0`. Redirect unwanted output in Bash. Pre-compaction history remains readable at `"$AGENT_SESSION"`.
-- To inspect non-text media (images, audio, etc.) supported by the model, copy files into `"$AGENT_MEDIA/"`. For documents like PDFs, extract text or rasterize pages with bash tools first.
+The Bash tool description explains the execution environment. Argument descriptions cover timeouts, inline output, and compaction semantics. The schema supplies numeric constraints and defaults directly from the runtime settings rather than repeating them in prose.

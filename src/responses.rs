@@ -3,7 +3,7 @@ use crate::{
     id,
     ledger::{Item, Ledger, Record},
     media,
-    shell::{DEFAULT_INLINE_BYTES, MAX_INLINE_BYTES},
+    shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT},
     wire::Events,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -13,9 +13,14 @@ use std::{collections::BTreeMap, io};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::io::StreamReader;
 
-const INSTRUCTIONS: &str = r#"Your only tool is bash. Each bash -c runs fresh in the session working directory with /dev/null stdin. Use "$AGENT_SCRATCH" for persistent temporary files and reusable setup scripts. Large outputs are truncated with a path to the full log; slice or filter it.
-Watch turn= and ctx= in tool results. To compact, set compact_after to 0 (replace all active history) or a completed active turn number to keep through, never the current turn. Include any outstanding user request in the handoff and exit 0. Combined stdout and stderr must fit max_inline_bytes; redirect unwanted output. The handoff replaces the removed tail; remaining calls are skipped on success. Prior history is readable at "$AGENT_SESSION".
-Copy supported images, audio or video to "$AGENT_MEDIA/" to inspect them. For documents such as PDFs extract text or render pages to images with bash tools first."#;
+const INSTRUCTIONS: &str = r#"Your only tool is bash.
+
+Environment:
+- "$AGENT_SESSION": Session transcript, including history before compaction.
+- "$AGENT_SCRATCH": Persistent session directory for temporary files and reusable scripts.
+- "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
+
+Monitor turn= and ctx= in tool results. When compacting, preserve outstanding user requests, relevant findings, decisions, and remaining work."#;
 
 pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
     let mut instructions = INSTRUCTIONS.to_owned();
@@ -33,14 +38,16 @@ pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
         "model":model.id,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
         "prompt_cache_key":log.id,"reasoning":{"effort":log.config.effort,"summary":"auto"},
         "instructions":instructions,"input":input,
-        "tools":[{"type":"function","name":"bash","description":"Execute a fresh bash -c command.","strict":false,
+        "tools":[{"type":"function","name":"bash","strict":false,
+            "description":"Run a fresh bash -c in the session working directory with stdin from /dev/null.",
             "parameters":{"type":"object","properties":{
-                "command":{"type":"string"},
-                "timeout_sec":{"type":"number","exclusiveMinimum":0},
-                "max_inline_bytes":{"type":"integer","minimum":0,"maximum":MAX_INLINE_BYTES,"default":DEFAULT_INLINE_BYTES,
-                    "description":"Output preview budget in bytes (0 suppresses the preview). For compaction, combined stdout and stderr must fit in full."},
+                "command":{"type":"string","description":"Bash command to execute."},
+                "timeout_sec":{"type":"number","exclusiveMinimum":0,"default":DEFAULT_TIMEOUT.as_secs(),
+                    "description":"Time limit in seconds. On timeout, terminate the process group and return partial output."},
+                "max_inline_bytes":{"type":"integer","minimum":0,"default":DEFAULT_INLINE_BYTES,
+                    "description":"Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and full log path. Zero suppresses inline output."},
                 "compact_after":{"type":"integer","minimum":0,
-                    "description":"Replace history after this completed active turn (0 replaces all history) with merged output and media on exit 0."}
+                    "description":"Keep history through this completed active turn (0 keeps none). Replace the rest with combined output and media. Requires exit 0 and complete output within max_inline_bytes. Success skips remaining calls in this batch."}
             },"required":["command"],"additionalProperties":false}}]
     }))
 }

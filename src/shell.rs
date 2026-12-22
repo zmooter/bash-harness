@@ -29,8 +29,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_INLINE_BYTES: usize = 32 * 1024;
-pub const MAX_INLINE_BYTES: usize = 256 * 1024;
 
 #[derive(Deserialize)]
 struct Args {
@@ -80,7 +80,7 @@ impl Output {
         );
         if let Some(spill) = &self.spill {
             anyhow::bail!(
-                "handoff is {} bytes, exceeding max_inline_bytes={}; shorten or redirect output or raise the budget (maximum {MAX_INLINE_BYTES})",
+                "handoff is {} bytes, exceeding max_inline_bytes={}; shorten or redirect output or raise the budget",
                 spill.total,
                 spill.cap
             );
@@ -193,16 +193,10 @@ impl Invocation {
         let limit = args
             .timeout_sec
             .map(Duration::try_from_secs_f64)
-            .transpose()?;
-        ensure!(
-            limit.is_none_or(|d| !d.is_zero()),
-            "timeout_sec must be positive"
-        );
+            .transpose()?
+            .unwrap_or(DEFAULT_TIMEOUT);
+        ensure!(!limit.is_zero(), "timeout_sec must be positive");
         let cap = args.max_inline_bytes.unwrap_or(DEFAULT_INLINE_BYTES);
-        ensure!(
-            cap <= MAX_INLINE_BYTES,
-            "max_inline_bytes must be between 0 and {MAX_INLINE_BYTES}"
-        );
         let media_dir = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(&self.scratch)?;
@@ -247,18 +241,16 @@ impl Invocation {
         {
             tokio::pin!(read);
             let mut drained = false;
-            let deadline = async {
-                match limit {
-                    Some(d) => sleep(d).await,
-                    None => std::future::pending().await,
-                }
-            };
+            let deadline = sleep(limit);
             tokio::pin!(deadline);
             loop {
                 tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => {result.cancelled = true; diagnostic.push_str("\nCommand cancelled"); break;}
-                    _ = &mut deadline => {diagnostic.push_str("\nCommand timed out"); break;}
+                    _ = &mut deadline => {
+                        diagnostic.push_str(&format!("\nCommand timed out after {}s", limit.as_secs_f64()));
+                        break;
+                    }
                     status = child.wait() => {
                         let status = status?;
                         group.0 = None;

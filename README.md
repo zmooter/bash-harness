@@ -37,9 +37,11 @@ HTTPS uses the operating system's trusted roots. Use separate `AGENT_STATE_DIR` 
 
 ## Bash output and compaction
 
-Each call runs a fresh `bash -c` in the session working directory. `timeout_sec` must be positive if supplied. Workspace files inherit the launcher's umask; the harness creates private state directories and logs separately.
+Each call runs a fresh `bash -c` in the session working directory with a **120-second timeout**. Set `timeout_sec` to any positive duration in seconds, including fractions, to override it for one call. For example, `{"command":"cargo test","timeout_sec":600}` allows ten minutes. On timeout, the harness terminates the process group and returns partial output. Workspace files inherit the launcher's umask; the harness creates private state directories and logs separately.
 
-`max_inline_bytes` sets the model's preview budget in raw bytes (default 32 KiB, maximum 256 KiB). All commands send stdout and stderr to the same pipe. On overflow the preview shows roughly 25% head and 75% tail, the displayed and total byte counts, and the full log path. Set the budget to `0` to suppress the preview while retaining diagnostics, the spill path for nonempty output, and telemetry. The ACP terminal still streams the original bytes. Model text escapes NUL as `\0` and replaces invalid UTF-8.
+`max_inline_bytes` limits the combined stdout and stderr returned inline to the model (default 32 KiB). There is no fixed upper limit. Choose a budget that fits available memory and context; ordinary calls do not automatically shrink output to fit the context window.
+
+All commands send stdout and stderr to the same pipe. On overflow the harness returns roughly 25% head and 75% tail, the displayed and total byte counts, and the full log path. Set the budget to `0` to suppress inline output while retaining diagnostics, the spill path for nonempty output, and telemetry. The ACP terminal still streams the original bytes. Model text escapes NUL as `\0` and replaces invalid UTF-8.
 
 Omit `compact_after` for normal execution. To compact, print a handoff including any remaining user request. For example, during turn 4:
 
