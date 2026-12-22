@@ -1,7 +1,6 @@
 use crate::{
     config::{Model, Settings},
     id, media,
-    wire::Events,
 };
 use anyhow::{Result, ensure};
 use nix::{
@@ -11,10 +10,11 @@ use nix::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     fs::{File, Permissions},
     io::Write,
     os::unix::{
-        fs::{FileExt, OpenOptionsExt, PermissionsExt},
+        fs::{OpenOptionsExt, PermissionsExt},
         process::ExitStatusExt,
     },
     path::PathBuf,
@@ -31,6 +31,8 @@ use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_INLINE_BYTES: usize = 32 * 1024;
+pub const SPILL_LIMIT_MIB: usize = 32;
+const SPILL_LIMIT: usize = SPILL_LIMIT_MIB * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct Args {
@@ -43,14 +45,13 @@ pub struct Invocation {
     pub cwd: PathBuf,
     pub scratch: PathBuf,
     pub transcript: PathBuf,
-    pub terminal: String,
     pub cancel: CancellationToken,
 }
 
 #[derive(Default)]
 pub struct Output {
     pub text: String,
-    pub preview: Vec<u8>,
+    pub command_len: usize,
     pub spill: Option<Spill>,
     pub incomplete: bool,
     pub code: Option<i32>,
@@ -73,7 +74,7 @@ impl Output {
         }
     }
 
-    pub fn handoff(&self) -> Result<String> {
+    pub fn handoff(&self) -> Result<&str> {
         ensure!(
             !self.incomplete,
             "output pipe was left open; wait for background writers or redirect their output"
@@ -85,7 +86,7 @@ impl Output {
                 spill.cap
             );
         }
-        Ok(model_text(&self.preview))
+        Ok(&self.text[..self.command_len])
     }
 }
 
@@ -95,65 +96,72 @@ fn model_text(bytes: &[u8]) -> String {
 
 #[derive(Default)]
 struct Capture {
-    preview: Vec<u8>,
+    bytes: VecDeque<u8>,
+    head: Vec<u8>,
     total: usize,
     spill: Option<(File, PathBuf)>,
 }
 
 impl Capture {
     fn push(&mut self, settings: &Settings, cap: usize, data: &[u8]) -> Result<()> {
+        let offset = self.total;
         self.total += data.len();
-        if self.spill.is_none() && self.total > cap {
+        self.bytes.extend(data);
+        if self.total <= cap {
+            return Ok(());
+        }
+        if let Some((file, _)) = &mut self.spill {
+            let n = data.len().min(SPILL_LIMIT.saturating_sub(offset));
+            file.write_all(&data[..n])?;
+        } else {
             let path = settings.root.join("spills").join(format!("{}.log", id()));
             let mut file = File::options()
-                .read(true)
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&path)?;
-            file.write_all(&self.preview)?;
+            let bytes = self.bytes.make_contiguous();
+            file.write_all(&bytes[..self.total.min(SPILL_LIMIT)])?;
             self.spill = Some((file, path));
-        }
-        if let Some((file, _)) = &mut self.spill {
-            file.write_all(data)?;
-        }
-        self.preview
-            .extend_from_slice(&data[..data.len().min(cap - self.preview.len())]);
-        Ok(())
-    }
-
-    fn finish(mut self, out: &mut Output) -> Result<()> {
-        if let Some((file, path)) = self.spill {
-            let cap = self.preview.len();
             let mut head = cap / 4;
-            let tail_len = cap - head;
-            while head > 0 && self.preview[head] & 0xc0 == 0x80 {
+            while head > 0 && bytes[head] & 0xc0 == 0x80 {
                 head -= 1;
             }
-            if let Some(i) = self.preview[..head].iter().rposition(|&b| b == b'\n')
+            if let Some(i) = bytes[..head].iter().rposition(|&b| b == b'\n')
                 && i + 1 >= head / 2
             {
                 head = i + 1;
             }
-            self.preview.truncate(head);
+            self.head.extend_from_slice(&bytes[..head]);
+        }
+        // The real tail may be beyond the spill limit. Keep one extra byte for line alignment.
+        let keep = cap - cap / 4 + 1;
+        self.bytes.drain(..self.bytes.len() - keep);
+        Ok(())
+    }
 
-            // Read one preceding byte to recognize an already aligned last line.
-            let mut end = vec![0; tail_len + 1];
-            file.read_exact_at(&mut end, (self.total - tail_len - 1) as u64)?;
+    fn finish(mut self, cap: usize, out: &mut Output) {
+        if let Some((_, path)) = self.spill {
+            let end = self.bytes.make_contiguous();
             let mut tail = &end[1..];
             if end[0] != b'\n'
                 && let Some(i) = tail.iter().position(|&b| b == b'\n')
-                && i < tail_len / 2
+                && i < tail.len() / 2
             {
                 tail = &tail[i + 1..];
             }
             while tail.first().is_some_and(|b| b & 0xc0 == 0x80) {
                 tail = &tail[1..];
             }
+            let saved = if self.total > SPILL_LIMIT {
+                format!("partial log (first {SPILL_LIMIT} bytes)")
+            } else {
+                "full output".to_owned()
+            };
             out.text = format!(
-                "{}\n[truncated: showed {} of {} bytes; full output: {}]\n{}",
-                model_text(&self.preview),
-                head + tail.len(),
+                "{}\n[truncated: showed {} of {} bytes; {saved}: {}]\n{}",
+                model_text(&self.head),
+                self.head.len() + tail.len(),
                 self.total,
                 path.display(),
                 model_text(tail)
@@ -164,10 +172,8 @@ impl Capture {
                 cap,
             });
         } else {
-            out.text = model_text(&self.preview);
+            out.text = model_text(self.bytes.make_contiguous());
         }
-        out.preview = self.preview;
-        Ok(())
     }
 }
 
@@ -187,7 +193,6 @@ impl Invocation {
         settings: &Settings,
         model: &Model,
         args: Value,
-        events: &Events,
         mcp: Option<&mcp_cli::Environment>,
     ) -> Result<Output> {
         let args: Args = serde_json::from_value(args)?;
@@ -234,7 +239,6 @@ impl Invocation {
                 if n == 0 {
                     return Ok::<_, anyhow::Error>(());
                 }
-                events.chunk(&self.terminal, &buf[..n]);
                 capture.push(settings, cap, &buf[..n])?;
             }
         };
@@ -280,7 +284,7 @@ impl Invocation {
             }
         }
         result.seconds = start.elapsed().as_secs_f64();
-        capture.finish(&mut result)?;
+        capture.finish(cap, &mut result);
         if !result.cancelled {
             result.media = media::collect(settings, model, media_dir.path(), &mut diagnostic)
                 .unwrap_or_else(|e| {
@@ -288,6 +292,8 @@ impl Invocation {
                     vec![]
                 });
         }
+        // Only command output belongs in the handoff, not harness diagnostics.
+        result.command_len = result.text.len();
         result.text.push_str(&diagnostic);
         Ok(result)
     }

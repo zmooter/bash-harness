@@ -7,7 +7,6 @@ use crate::{
     wire::{Events, arguments},
 };
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use futures_util::{FutureExt, future::LocalBoxFuture};
 use serde_json::{Value, json};
 use std::{cell::RefCell, rc::Rc};
@@ -199,7 +198,7 @@ impl Turn<'_> {
                             model,
                             &log,
                             keep,
-                            &out.handoff()?,
+                            out.handoff()?,
                             &out.media,
                         )?;
                         Ok::<_, anyhow::Error>(Record::Compact {
@@ -257,11 +256,10 @@ impl Turn<'_> {
     }
 
     async fn execute(&self, model: &Model, call: &Item, args: Value) -> Output {
-        let terminal = call.terminal_id.clone().unwrap();
         let cancel = self.control.cancel.child_token();
         *self.control.target.borrow_mut() = Some(Target {
             call: call.item["call_id"].as_str().unwrap().into(),
-            terminal: terminal.clone(),
+            terminal: call.terminal_id.clone().unwrap(),
             cancel: cancel.clone(),
         });
         let invocation = {
@@ -270,12 +268,11 @@ impl Turn<'_> {
                 cwd: log.cwd.clone(),
                 scratch: log.scratch.clone(),
                 transcript: log.path.clone(),
-                terminal,
                 cancel,
             }
         };
         let result = invocation
-            .run(self.settings, model, args, self.events, self.mcp.as_ref())
+            .run(self.settings, model, args, self.mcp.as_ref())
             .await;
         *self.control.target.borrow_mut() = None;
         result.unwrap_or_else(|e| Output::error(format!("bash error: {e}")))
@@ -318,16 +315,9 @@ impl Turn<'_> {
             exit_code: out.code,
             spill_path: out.spill.map(|spill| spill.path),
             status: Some(status.into()),
-            output_bytes: Some(out.preview.len()),
-            terminal_data: (!out.text.as_bytes().starts_with(&out.preview))
-                .then(|| B64.encode(out.preview)),
             ..Item::default()
         };
-        log.append(Record::Item {
-            turn,
-            step,
-            data: data.clone(),
-        })?;
-        self.events.finished(&data, false)
+        log.append(Record::Item { turn, step, data })?;
+        self.events.finished(log.records.last().unwrap())
     }
 }

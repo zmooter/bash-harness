@@ -172,6 +172,15 @@ impl Harness {
         reply["result"].clone()
     }
 
+    fn terminal_outputs(&self) -> Vec<String> {
+        use base64::{Engine, engine::general_purpose::STANDARD as B64};
+        self.updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "terminal_output_chunk")
+            .map(|u| String::from_utf8(B64.decode(u["data"].as_str().unwrap()).unwrap()).unwrap())
+            .collect()
+    }
+
     fn prompt(&mut self, text: &str) -> Value {
         self.rpc(
             "session/prompt",
@@ -416,8 +425,7 @@ fn mcp_filters_servers_and_rejects_ambiguous_or_unsupported_definitions() {
 }
 
 #[test]
-fn inline_budget_limits_only_the_model_preview() {
-    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+fn terminal_and_replay_use_the_final_inline_result_for_each_command() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempdir().unwrap();
@@ -488,16 +496,50 @@ fn inline_budget_limits_only_the_model_preview() {
             .position(|u| u["terminalId"] == *terminal)
             .unwrap();
         assert!(tool < start);
-        let raw: Vec<_> = h
-            .updates
-            .iter()
-            .filter(|u| {
-                u["sessionUpdate"] == "terminal_output_chunk" && u["terminalId"] == *terminal
-            })
-            .flat_map(|u| B64.decode(u["data"].as_str().unwrap()).unwrap())
-            .collect();
-        assert_eq!(raw, b"out\0errend");
+        let outputs = h.terminal_outputs();
+        assert_eq!(outputs.len(), 4);
+        for (i, text) in outputs.iter().enumerate() {
+            assert_eq!(text, input[i + 5]["output"].as_str().unwrap());
+        }
     }
+}
+
+#[test]
+fn spill_limit_preserves_the_actual_tail_and_does_not_stop_the_command() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("lots of output");
+    h.respond(json!([call_with("overflow", json!({
+        "command":"printf HEAD; head -c 40199993 /dev/zero | tr '\\0' x; printf END >&2; touch completed",
+        "max_inline_bytes":300
+    }))]));
+    let body = h.end();
+    let text = body["input"][2]["output"].as_str().unwrap();
+    assert!(dir.path().join("completed").exists());
+    assert!(
+        text.starts_with("HEAD") && text.contains("END\n[exit=0"),
+        "{text}"
+    );
+    assert!(text.contains("showed 300 of 40200000 bytes") && text.contains("partial log"));
+    assert_eq!(h.terminal_outputs(), [text]);
+    let file = fs::read_dir(dir.path().join("spills"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(file.metadata().unwrap().len(), 32 * 1024 * 1024);
+    let mut start = [0; 4];
+    fs::File::open(&file)
+        .unwrap()
+        .read_exact(&mut start)
+        .unwrap();
+    assert_eq!(&start, b"HEAD");
+    fs::remove_file(file).unwrap();
+    h.rpc("session/close", json!({}));
+    h.updates.clear();
+    h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    assert_eq!(h.terminal_outputs(), [text]);
 }
 
 #[test]
@@ -982,11 +1024,7 @@ fn fork_rewind_and_torn_line_recovery() {
         json!({"cwd":root,"replayFrom":{"type":"start"}}),
     );
     assert!(!h.updates.iter().any(|u| u["messageId"] == removed));
-    assert!(
-        h.updates
-            .iter()
-            .any(|u| u["sessionUpdate"] == "terminal_output_chunk" && u["data"] == "/w==")
-    );
+    assert!(h.terminal_outputs()[0].starts_with("�\n[exit=0"));
     assert!(root.join("workspace").exists());
     assert_ne!(h.prompt("remove"), removed);
     let rewound = h.end();
@@ -1038,10 +1076,13 @@ fn cancellation_scope_and_timeouts() {
         call("b", "echo ready; sleep 30"),
         timeout
     ]));
-    h.until("sessionUpdate", "terminal_output_chunk");
+    h.until("toolCallId", "a");
     h.rpc("tool_call/cancel", json!({"toolCallId":"a"}));
-    let term = h.until("sessionUpdate", "terminal_output_chunk");
-    h.rpc("terminal/cancel", json!({"terminalId":term["terminalId"]}));
+    let tool = h.until("toolCallId", "b");
+    h.rpc(
+        "terminal/cancel",
+        json!({"terminalId":tool["content"][0]["terminalId"]}),
+    );
     let body = h.end();
     for i in [4, 5] {
         assert!(
@@ -1058,7 +1099,7 @@ fn cancellation_scope_and_timeouts() {
         call("long", "echo ready; sleep 30"),
         call("skip", "touch skipped")
     ]));
-    h.until("sessionUpdate", "terminal_output_chunk");
+    h.until("toolCallId", "long");
     h.rpc("session/cancel", json!({}));
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
     assert!(!dir.path().join("skipped").exists());

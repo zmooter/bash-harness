@@ -1,14 +1,13 @@
 use crate::{
     config::Settings,
     ledger::{Item, Ledger, Record},
-    media,
+    media, responses,
 };
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::{
-    fs::File,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::Path,
 };
 
@@ -112,39 +111,23 @@ impl Events {
         );
     }
 
-    pub fn chunk(&self, terminal: &str, bytes: &[u8]) {
-        self.update(json!({"sessionUpdate":"terminal_output_chunk","terminalId":terminal,"data":B64.encode(bytes)}));
-    }
-
-    pub fn finished(&self, data: &Item, replay: bool) -> Result<()> {
+    pub fn finished(&self, record: &Record) -> Result<()> {
+        let Record::Item { data, .. } = record else {
+            anyhow::bail!("expected a command result")
+        };
         let Some(terminal) = data.terminal_id.as_deref() else {
             anyhow::bail!("missing terminal ID in ledger")
         };
-        let output = &data.item["output"];
-        let text = output
-            .as_str()
-            .or_else(|| output.get(0)?["text"].as_str())
-            .unwrap_or_default();
-        if replay {
-            if let Some(path) = &data.spill_path
-                && let Ok(mut file) = File::open(path)
-            {
-                let mut buf = [0; 8192];
-                loop {
-                    let n = file.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    self.chunk(terminal, &buf[..n]);
-                }
-            } else if let Some(encoded) = &data.terminal_data {
-                self.update(json!({"sessionUpdate":"terminal_output_chunk","terminalId":terminal,"data":encoded}));
-            } else if let Some(n) = data.output_bytes
-                && n > 0
-            {
-                self.chunk(terminal, &text.as_bytes()[..n.min(text.len())]);
-            }
-        }
+        let text = match responses::model_input(record)["output"].take() {
+            Value::String(text) => text,
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => anyhow::bail!("invalid command output in ledger"),
+        };
+        self.update(json!({"sessionUpdate":"terminal_output_chunk","terminalId":terminal,"data":B64.encode(&text)}));
         self.update(
             json!({"sessionUpdate":"terminal_update","terminalId":terminal,"capabilities":null,
             "exitStatus":{"exitCode":data.exit_code}}),
@@ -168,7 +151,7 @@ impl Events {
             match &log.records[i] {
                 Record::Item { data, .. } => match data.item["type"].as_str() {
                     Some("function_call") => self.tool(data, &log.cwd, &arguments(data), false),
-                    Some("function_call_output") => self.finished(data, true)?,
+                    Some("function_call_output") => self.finished(&log.records[i])?,
                     _ => self.message(settings, data, log.active.binary_search(&i).is_ok())?,
                 },
                 Record::Compact {

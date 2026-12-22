@@ -3,7 +3,7 @@ use crate::{
     id,
     ledger::{Item, Ledger, Record, StepUsage},
     media,
-    shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT},
+    shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, SPILL_LIMIT_MIB},
     wire::Events,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -42,9 +42,8 @@ impl StepUsage {
     }
 }
 
-// Project the stored snapshot only onto model inputs. Never edit user text,
-// replayed ACP messages, or provider-authored response items.
-fn model_input(record: &Record) -> Value {
+// Project the stored snapshot without changing the original user or provider messages.
+pub fn model_input(record: &Record) -> Value {
     let mut item = record.input().clone();
     let Some(context) = record.context() else {
         return item;
@@ -101,7 +100,7 @@ pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
                 "timeout_sec":{"type":"number","exclusiveMinimum":0,"default":DEFAULT_TIMEOUT.as_secs(),
                     "description":"Time limit in seconds. A timeout terminates the process group and returns partial output."},
                 "max_inline_bytes":{"type":"integer","minimum":0,"default":DEFAULT_INLINE_BYTES,
-                    "description":"Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and full log path. Zero suppresses inline output."},
+                    "description":format!("Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and path to a log containing up to the first {SPILL_LIMIT_MIB} MiB. Zero suppresses inline output.")},
                 "compact_after":{"type":"integer","minimum":0,
                     "description":"Keep history through this completed active step (0 keeps none). Replace the rest with combined output and media. Requires exit 0 and complete output within max_inline_bytes. Success skips remaining calls in this batch."}
             },"required":["command"],"additionalProperties":false}}]

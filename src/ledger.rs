@@ -48,10 +48,6 @@ pub struct Item {
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spill_path: Option<PathBuf>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output_bytes: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub terminal_data: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
