@@ -13,8 +13,7 @@ use std::{
 use tempfile::tempdir;
 
 const WAIT: Duration = Duration::from_secs(6);
-const PNG: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
 fn read_post(stream: &mut TcpStream, path: &str) -> (Vec<String>, Value) {
     stream.set_read_timeout(Some(WAIT)).unwrap();
@@ -502,6 +501,56 @@ fn inline_budget_limits_only_the_model_preview() {
 }
 
 #[test]
+fn malformed_images_are_rejected_before_entering_model_history() {
+    use base64::{Engine, engine::general_purpose::STANDARD as B64};
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut h = Harness::new(root);
+    let broken = B64.encode(b"\x89PNG\r\n\x1a\nbroken");
+    let invalid = h.raw(
+        "session/prompt",
+        json!({"prompt":[{"type":"image","mimeType":"image/png","data":broken}]}),
+    );
+    assert_eq!(invalid["error"]["code"], -32602);
+    assert_eq!(fs::read_dir(root.join("media")).unwrap().count(), 0);
+    h.rpc(
+        "session/prompt",
+        json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}]}),
+    );
+    let first = h.respond(json!([call(
+        "mixed",
+        r#"
+        cp media/*.png "$AGENT_MEDIA/good.png"
+        printf '\211PNG\r\n\032\nbroken' > "$AGENT_MEDIA/corrupt.png"
+    "#
+    )]));
+    let after = h.end();
+    let output = &after["input"][2]["output"];
+    assert!(
+        output[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Media error (corrupt.png)")
+    );
+    assert_eq!(output[2], first["input"][0]["content"][1]);
+    assert!(!after.to_string().contains(&broken));
+    let mut files = fs::read_dir(root.join("media")).unwrap();
+    let image = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+
+    h.rpc("session/close", json!({}));
+    fs::write(image, B64.decode(&broken).unwrap()).unwrap();
+    h.updates.clear();
+    h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    assert_eq!(h.updates[0]["content"][0]["type"], "text");
+    h.prompt("continue");
+    let resumed = h.end();
+    assert!(!resumed.to_string().contains(&broken));
+    assert_eq!(resumed["input"][0]["content"][1]["type"], "input_text");
+    assert_eq!(resumed["input"][2]["output"][2]["type"], "input_text");
+}
+
+#[test]
 fn streams_serial_tools_media_and_durable_fifo() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -960,35 +1009,32 @@ fn fork_rewind_and_torn_line_recovery() {
 }
 
 #[test]
-fn bash_exit_stops_its_group_but_not_jobs_in_a_new_session() {
+fn bash_exit_leaves_background_jobs_running_without_waiting_for_pipe_eof() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("background jobs");
     h.respond(json!([
-        call("open", "(sleep 0.4; touch inherited) & echo started"),
+        call(
+            "open",
+            "(sleep 0.6; test -f next && touch inherited) & echo started"
+        ),
         call(
             "redirected",
-            "(trap '' HUP TERM; sleep 0.4; touch redirected) >log 2>&1 & exit 42"
-        ),
-        call_with(
-            "detached",
-            json!({"command":r#"
-            setsid bash -c 'touch ready; sleep 0.4; touch detached' </dev/null >detached.log 2>&1 &
-            until test -f ready; do sleep 0.01; done
-        "#, "timeout_sec":2})
+            "touch next; (sleep 0.1; touch redirected) >log 2>&1 & exit 42"
         ),
         call_with(
             "check",
-            json!({"command":"until test -f detached; do sleep 0.01; done", "timeout_sec":2})
+            json!({
+                "command":"until test -f inherited && test -f redirected; do sleep 0.01; done",
+                "timeout_sec":2
+            })
         )
     ]));
     let input = h.end()["input"].clone();
-    let first = input[5]["output"].as_str().unwrap();
+    let first = input[4]["output"].as_str().unwrap();
     assert!(first.starts_with("started\n") && first.contains("[exit=0 |"));
-    assert!(input[6]["output"].as_str().unwrap().contains("[exit=42 |"));
-    assert!(dir.path().join("detached").exists());
-    assert!(!dir.path().join("inherited").exists());
-    assert!(!dir.path().join("redirected").exists());
+    assert!(input[5]["output"].as_str().unwrap().contains("[exit=42 |"));
+    assert!(input[6]["output"].as_str().unwrap().contains("[exit=0 |"));
 }
 
 #[test]

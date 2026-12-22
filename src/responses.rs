@@ -95,11 +95,11 @@ pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
         "prompt_cache_key":log.id,"reasoning":{"effort":log.config.effort,"summary":"auto"},
         "instructions":instructions,"input":input,
         "tools":[{"type":"function","name":"bash","strict":false,
-            "description":"Run a fresh bash -c in the session working directory with stdin from /dev/null. Calls in a batch run sequentially. The process group is killed when the call ends. Use wait for background work. For persistent jobs use setsid, redirect output, confirm startup before returning, and clean up when done.",
+            "description":"Run a fresh bash -c in the session working directory with stdin from /dev/null. Calls in a batch run sequentially. Background jobs can outlive the call; redirect their output and clean them up when done.",
             "parameters":{"type":"object","properties":{
                 "command":{"type":"string","description":"Bash command to execute."},
                 "timeout_sec":{"type":"number","exclusiveMinimum":0,"default":DEFAULT_TIMEOUT.as_secs(),
-                    "description":"Time limit in seconds. A timeout returns partial output."},
+                    "description":"Time limit in seconds. A timeout terminates the process group and returns partial output."},
                 "max_inline_bytes":{"type":"integer","minimum":0,"default":DEFAULT_INLINE_BYTES,
                     "description":"Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and full log path. Zero suppresses inline output."},
                 "compact_after":{"type":"integer","minimum":0,

@@ -1,9 +1,14 @@
 use crate::config::{Model, Settings};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use image::{ImageFormat, ImageReader, Limits};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{Cursor, Write},
+    path::Path,
+};
 use tempfile::NamedTempFile;
 
 const FORMATS: &[(&str, &str)] = &[
@@ -26,6 +31,39 @@ fn format(ext: &str) -> Result<(&'static str, &'static str)> {
         .context("unsupported format; convert to a supported image, audio or video file first")
 }
 
+// Hydration revisits the same attachments every step. Cache only successful
+// decodes, keyed by the actual bytes and declared format, not the file path.
+fn validated_name(settings: &Settings, ext: &str, mime: &str, bytes: &[u8]) -> Result<String> {
+    let name = format!("{:x}.{ext}", Sha256::digest(bytes));
+    if mime.starts_with("image/") {
+        if settings.validated_images.borrow().contains(&name) {
+            return Ok(name);
+        }
+        let format = ImageFormat::from_mime_type(mime).context("unsupported image type")?;
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        reader
+            .decode()
+            .with_context(|| format!("cannot decode {mime}; resize or re-encode the image"))?;
+        settings.validated_images.borrow_mut().insert(name.clone());
+        return Ok(name);
+    }
+    let matches_format = match ext {
+        "wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
+        "mp3" => bytes.starts_with(b"ID3") || matches!(bytes, [0xff, b, ..] if b & 0xe0 == 0xe0),
+        "mp4" => bytes.get(4..8) == Some(b"ftyp"),
+        "webm" => bytes.starts_with(b"\x1a\x45\xdf\xa3"),
+        _ => false,
+    };
+    ensure!(
+        matches_format,
+        "expected {mime} data; convert the file before attaching it"
+    );
+    Ok(name)
+}
+
 fn store(settings: &Settings, model: &Model, ext: &str, bytes: &[u8]) -> Result<[Value; 2]> {
     let (ext, mime) = format(ext)?;
     let kind = mime.split_once('/').unwrap().0;
@@ -39,22 +77,7 @@ fn store(settings: &Settings, model: &Model, ext: &str, bytes: &[u8]) -> Result<
         "media must contain 1..={} bytes",
         settings.media_bytes
     );
-    let matches_format = match ext {
-        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "jpg" => bytes.starts_with(b"\xff\xd8\xff"),
-        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
-        "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
-        "wav" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE"),
-        "mp3" => bytes.starts_with(b"ID3") || matches!(bytes, [0xff, b, ..] if b & 0xe0 == 0xe0),
-        "mp4" => bytes.get(4..8) == Some(b"ftyp"),
-        "webm" => bytes.starts_with(b"\x1a\x45\xdf\xa3"),
-        _ => false,
-    };
-    ensure!(
-        matches_format,
-        "expected {mime} data; convert the file before attaching it"
-    );
-    let name = format!("{:x}.{ext}", Sha256::digest(bytes));
+    let name = validated_name(settings, ext, mime, bytes)?;
     let dir = settings.root.join("media");
     let path = dir.join(&name);
     if !path.exists() {
@@ -148,17 +171,26 @@ fn reference(part: &Value) -> Option<&str> {
     .strip_prefix("media://")
 }
 
-fn load(settings: &Settings, name: &str) -> Result<(&'static str, String)> {
+enum Loaded {
+    Media(&'static str, String),
+    InvalidImage(String),
+}
+
+fn load(settings: &Settings, name: &str) -> Result<Loaded> {
     let (hash, ext) = name.split_once('.').context("invalid media reference")?;
     ensure!(
         hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid media hash"
     );
     let (_, mime) = format(ext)?;
-    Ok((
-        mime,
-        B64.encode(fs::read(settings.root.join("media").join(name))?),
-    ))
+    let bytes = fs::read(settings.root.join("media").join(name))?;
+    // Older ledgers can contain images that passed only a signature check.
+    if mime.starts_with("image/")
+        && let Err(e) = validated_name(settings, ext, mime, &bytes)
+    {
+        return Ok(Loaded::InvalidImage(format!("[Media error: {e}]")));
+    }
+    Ok(Loaded::Media(mime, B64.encode(bytes)))
 }
 
 pub fn check_model(model: &Model, item: &Value) -> Result<()> {
@@ -184,7 +216,13 @@ pub fn hydrate(settings: &Settings, model: &Model, mut item: Value) -> Result<Va
         if let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) {
             for part in parts {
                 if let Some(name) = reference(part) {
-                    let (mime, data) = load(settings, name)?;
+                    let (mime, data) = match load(settings, name)? {
+                        Loaded::Media(mime, data) => (mime, data),
+                        Loaded::InvalidImage(text) => {
+                            *part = json!({"type":"input_text","text":text});
+                            continue;
+                        }
+                    };
                     let kind = mime.split_once('/').unwrap().0;
                     match kind {
                         "audio" => part["input_audio"]["data"] = data.into(),
@@ -202,9 +240,12 @@ pub fn replay(settings: &Settings, parts: &[Value]) -> Result<Vec<Value>> {
     let mut blocks = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         if let Some(name) = reference(part) {
-            let (mime, data) = load(settings, name)?;
-            blocks
-                .push(json!({"type":mime.split_once('/').unwrap().0,"mimeType":mime,"data":data}));
+            blocks.push(match load(settings, name)? {
+                Loaded::Media(mime, data) => {
+                    json!({"type":mime.split_once('/').unwrap().0,"mimeType":mime,"data":data})
+                }
+                Loaded::InvalidImage(text) => json!({"type":"text","text":text}),
+            });
         } else if parts.get(i + 1).and_then(reference).is_none() {
             blocks.push(json!({"type":"text","text":part["text"]}));
         }

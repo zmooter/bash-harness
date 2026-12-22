@@ -5,11 +5,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use nix::{
-    errno::Errno,
-    sys::{
-        signal::{Signal, killpg},
-        wait::{Id, WaitPidFlag, WaitStatus, waitid},
-    },
+    sys::signal::{Signal, killpg},
     unistd::Pid,
 };
 use serde::Deserialize;
@@ -29,7 +25,6 @@ use tokio::{
     io::AsyncReadExt,
     net::unix::pipe,
     process::Command,
-    signal::unix::{SignalKind, signal},
     time::{sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -81,7 +76,7 @@ impl Output {
     pub fn handoff(&self) -> Result<String> {
         ensure!(
             !self.incomplete,
-            "output pipe was left open; redirect stdout and stderr of detached processes"
+            "output pipe was left open; wait for background writers or redirect their output"
         );
         if let Some(spill) = &self.spill {
             anyhow::bail!(
@@ -176,26 +171,12 @@ impl Capture {
     }
 }
 
-struct KillGroupOnDrop(Pid);
+struct KillGroupOnDrop(Option<Pid>);
 
 impl Drop for KillGroupOnDrop {
     fn drop(&mut self) {
-        let _ = killpg(self.0, Signal::SIGKILL);
-    }
-}
-
-// Keep Bash unreaped until its group is signalled so the PGID cannot be reused.
-async fn wait_for_exit(pid: Pid) -> Result<()> {
-    let mut children = signal(SignalKind::child())?;
-    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT | WaitPidFlag::WNOHANG;
-    loop {
-        match waitid(Id::Pid(pid), flags) {
-            Ok(WaitStatus::StillAlive) => {
-                ensure!(children.recv().await.is_some(), "SIGCHLD stream closed")
-            }
-            Err(Errno::EINTR) => continue,
-            Err(e) => return Err(e.into()),
-            Ok(_) => return Ok(()),
+        if let Some(pid) = self.0 {
+            let _ = killpg(pid, Signal::SIGKILL);
         }
     }
 }
@@ -243,7 +224,7 @@ impl Invocation {
             .spawn()?;
         drop(command); // Close the parent's copies of the pipe writers.
         let pid = Pid::from_raw(child.id().unwrap() as i32);
-        let group = KillGroupOnDrop(pid);
+        let mut group = KillGroupOnDrop(Some(pid));
         let mut capture = Capture::default();
         let mut result = Output::default();
         let read = async {
@@ -262,34 +243,35 @@ impl Invocation {
             tokio::pin!(read);
             let mut drained = false;
             let deadline = sleep(limit);
-            let exited = wait_for_exit(pid);
-            tokio::pin!(deadline, exited);
-            let completed = loop {
+            tokio::pin!(deadline);
+            loop {
                 tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => {
                         result.cancelled = true;
                         diagnostic.push_str("\nCommand cancelled");
-                        break false;
+                        break;
                     }
                     _ = &mut deadline => {
                         diagnostic.push_str(&format!("\nCommand timed out after {}s", limit.as_secs_f64()));
-                        break false;
+                        break;
                     }
-                    status = &mut exited => { status?; break true; }
+                    status = child.wait() => {
+                        let status = status?;
+                        group.0 = None;
+                        result.code = status.code().or_else(|| status.signal().map(|s| 128 + s));
+                        break;
+                    }
                     outcome = &mut read, if !drained => { outcome?; drained = true; }
                 }
-            };
-            if !completed {
+            }
+            if group.0.is_some() {
                 let _ = killpg(pid, Signal::SIGTERM);
                 sleep(Duration::from_millis(150)).await;
+                drop(group);
+                child.wait().await?;
             }
-            drop(group);
-            let status = child.wait().await?;
-            if completed {
-                result.code = status.code().or_else(|| status.signal().map(|s| 128 + s));
-            }
-            // A detached descendant can inherit the pipe. Never compact a partial read.
+            // A background job can inherit the pipe. Never compact a partial read.
             if !drained {
                 match timeout(Duration::from_millis(200), read).await {
                     Ok(done) => done?,

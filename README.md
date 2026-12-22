@@ -31,7 +31,9 @@ export AGENT_MODELS='[{"id":"vision","context_window":128000,"modalities":["imag
 
 New sessions select the first model and its first effort. Each model can specify a nonempty `efforts` list (default: `low`, `medium`, `high`). Switching models keeps the current effort if supported, otherwise it selects the new model's first effort. Resumed sessions use their saved configuration.
 
-Text is always enabled. Only declare media supported by the endpoint for both prompt input and function outputs. Images use PNG, JPEG, GIF or WebP. Optional `audio` uses WAV or MP3 (`input_audio`), and `video` uses MP4 or WebM (`input_video` with `video_url`). Video is an extension to the ACP v2 preview and requires a compatible client and provider. Media is checked by type, file signature and size, not fully decoded by the harness. Documents are not media blocks.
+Text is always enabled. Only declare media supported by the endpoint for both prompt input and function outputs. Images use PNG, JPEG, GIF or WebP. The harness checks that it can decode the image in the declared format with a 128 MiB decoder allocation budget. Invalid prompt images are rejected locally. Invalid files in `$AGENT_MEDIA` produce inline errors without blocking valid attachments. If an older session contains an undecodable image, the harness substitutes a text diagnostic on replay and in model requests without changing the ledger.
+
+Optional `audio` uses WAV or MP3 (`input_audio`), and `video` uses MP4 or WebM (`input_video` with `video_url`). Video is an extension to the ACP v2 preview and requires a compatible client and provider. Audio and video are checked by type, file signature and size, not fully decoded. Documents are not media blocks.
 
 HTTPS uses the operating system's trusted roots. Use separate `AGENT_STATE_DIR` values to keep sessions and media isolated across endpoints.
 
@@ -39,9 +41,7 @@ HTTPS uses the operating system's trusted roots. Use separate `AGENT_STATE_DIR` 
 
 Calls in a batch run sequentially in submission order. Each runs a fresh `bash -c` in the session working directory with a **120-second timeout**. Set `timeout_sec` to any positive duration in seconds, including fractions, to override it for one call. For example, `{"command":"cargo test","timeout_sec":600}` allows ten minutes. On timeout, the harness terminates the process group and returns partial output. Workspace files inherit the launcher's umask; the harness creates private state directories and logs separately.
 
-Every call owns a process group. When Bash exits, even successfully, the harness kills remaining processes in that group. Use `wait` for parallel work that must finish within the call. Neither `&`, `nohup`, nor output redirection alone moves a job out of the group.
-
-For a service that must persist across calls, use `setsid` to create a separate session, redirect stdout and stderr, and wait for the service to signal readiness **before** the launching shell exits. Otherwise cleanup can race startup. Save the service PID and stop it when done. The harness waits at most 200 ms for a detached process to release an inherited output pipe.
+Background jobs started with `&` can outlive the call without `nohup` or `setsid`. When Bash exits on its own, the harness waits up to 200 ms for the output pipe to close, then stops reading without killing background jobs. Redirect stdout and stderr for long-lived jobs, save their PIDs, and stop them when finished. Use `wait` for work that must finish within the call. Timeout and cancellation still terminate the active process group.
 
 `max_inline_bytes` limits the combined stdout and stderr returned inline to the model (default 32 KiB). There is no fixed upper limit. Choose a budget that fits available memory and context; ordinary calls do not automatically shrink output to fit the context window.
 
