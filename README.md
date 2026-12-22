@@ -22,19 +22,25 @@ Configure an ACP v2 client to launch `target/release/bash-harness` with the envi
 | `OPENAI_MODEL` | `gpt-5` | Single model, with text and image inputs. |
 | `AGENT_CONTEXT_WINDOW` | `400000` | Context size for the single model. Set this to match the endpoint. |
 | `AGENT_MODELS` | unset | JSON model list overriding the two single-model settings; first is the default. |
-| `AGENT_EFFORT` | `medium` | Initial reasoning effort: `low`, `medium`, `high`. |
+| `AGENT_EFFORT` | `medium` if supported, else first effort | Initial reasoning effort for the first model. |
 | `AGENT_INLINE_BYTES` | `32768` | Per-command combined output preview size. Full overflow is saved under `spills/`. |
 | `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded size per attachment. |
 
 Example model list for a compatible endpoint:
 
 ```sh
-export AGENT_MODELS='[{"id":"vision","context_window":128000,"modalities":["image"]},{"id":"text","context_window":64000}]'
+export AGENT_MODELS='[{"id":"vision","context_window":128000,"modalities":["image"]},{"id":"text","context_window":64000,"efforts":["high","none"]}]'
 ```
+
+Each model can specify a nonempty `efforts` list (default: `low`, `medium`, `high`). Switching models keeps the current effort if supported, otherwise it selects `medium` or the first listed effort.
 
 Text is always enabled. Only declare media supported by the endpoint for both prompt input and function outputs. Images use PNG, JPEG, GIF or WebP. Optional `audio` uses WAV or MP3 (`input_audio`), and `video` uses MP4 or WebM (`input_video` with `video_url`). Video is an extension to the ACP v2 preview and requires a compatible client and provider. Media is checked by type, file signature and size, not fully decoded by the harness. Documents are not media blocks.
 
+HTTPS uses the operating system's trusted roots. Use separate `AGENT_STATE_DIR` values to keep sessions and media isolated across endpoints.
+
 ## ACP exchange
+
+The harness accepts but ignores client-supplied `mcpServers` lists. It does not connect to those servers or expose their tools. Prompt text passes through unchanged, and Bash inherits the server environment.
 
 The wire format targets the ACP v2 preview in `agent-client-protocol-schema` 1.26.0. Example client lines, substituting an existing absolute working directory and the returned session ID:
 

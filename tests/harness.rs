@@ -42,7 +42,8 @@ impl Harness {
                 "OPENAI_BASE_URL",
                 format!("http://{}", listener.local_addr().unwrap()),
             )
-            .env("AGENT_MODELS", r#"[{"id":"vision","modalities":["image"],"context_window":10000},{"id":"text","context_window":10000}]"#)
+            .env("AGENT_MODELS", r#"[{"id":"vision","modalities":["image"],"context_window":10000},{"id":"text","context_window":10000,"efforts":["high","none"]}]"#)
+            .env_remove("AGENT_EFFORT")
             .env_remove("OPENAI_API_KEY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -198,6 +199,44 @@ impl Harness {
 
 fn call(name: &str, command: &str) -> Value {
     json!({"type":"function_call","call_id":name,"name":"bash","arguments":json!({"command":command}).to_string()})
+}
+
+#[test]
+fn model_switch_updates_and_enforces_reasoning_options() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    let set = |id: &str, value: &str| json!({"type":"id","configId":id,"value":value});
+    let method = "session/set_config_option";
+    let options = h.rpc(method, set("model", "text"));
+    let effort = &options["configOptions"][1];
+    assert_eq!(effort["currentValue"], "high");
+    assert_eq!(effort["options"].as_array().unwrap().len(), 2);
+    assert!(
+        h.raw(method, set("effort", "medium"))
+            .get("error")
+            .is_some()
+    );
+    h.rpc(method, set("effort", "none"));
+    h.prompt("text only");
+    assert_eq!(h.end()["reasoning"]["effort"], "none");
+    let options = h.rpc(method, set("model", "vision"));
+    assert_eq!(options["configOptions"][1]["currentValue"], "medium");
+}
+
+#[test]
+fn ignores_client_mcp_servers_on_new_and_resume() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::launch(root.path());
+    let options = json!({"cwd":root.path(), "mcpServers":[{
+        "name":"example", "type":"http", "url":"https://example.invalid/mcp", "headers":[]
+    }]});
+    h.sid = h.rpc("session/new", options.clone())["sessionId"].clone();
+    h.rpc("session/close", json!({}));
+    h.rpc("session/resume", options);
+    h.prompt("hello");
+    let body = h.end();
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tools"][0]["name"], "bash");
 }
 
 #[test]

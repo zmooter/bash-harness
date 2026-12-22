@@ -69,10 +69,12 @@ impl Server {
 
     fn open(&mut self, method: &str, p: &Value) -> Result<Value> {
         ensure!(self.worker.is_none(), "session busy");
+        // Accept client-provided MCP server lists without starting any servers.
         ensure!(
-            ["mcpServers", "additionalDirectories", "configOptions"]
-                .iter()
-                .all(|&key| { p[key].is_null() || p[key].as_array().is_some_and(Vec::is_empty) })
+            (p["mcpServers"].is_null() || p["mcpServers"].is_array())
+                && ["additionalDirectories", "configOptions"]
+                    .iter()
+                    .all(|&key| p[key].is_null() || p[key].as_array().is_some_and(Vec::is_empty))
                 && p["systemPrompt"].is_null(),
             "unsupported session options"
         );

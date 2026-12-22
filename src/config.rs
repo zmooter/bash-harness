@@ -15,9 +15,19 @@ pub struct Model {
     pub context_window: usize,
     #[serde(default)]
     pub modalities: Vec<String>,
+    #[serde(default = "default_efforts")]
+    pub efforts: Vec<String>,
 }
 
 impl Model {
+    fn preferred_effort(&self) -> String {
+        self.efforts
+            .iter()
+            .find(|e| *e == "medium")
+            .unwrap_or(&self.efforts[0])
+            .clone()
+    }
+
     pub fn supports(&self, kind: &str) -> bool {
         self.modalities.iter().any(|m| m == kind)
     }
@@ -40,7 +50,9 @@ pub struct Settings {
     pub http: reqwest::Client,
 }
 
-const EFFORTS: [&str; 3] = ["low", "medium", "high"];
+fn default_efforts() -> Vec<String> {
+    vec!["low".into(), "medium".into(), "high".into()]
+}
 
 fn size(name: &str, default: usize) -> Result<usize> {
     let n = env::var(name)
@@ -69,6 +81,7 @@ impl Settings {
                 id: env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-5".into()),
                 context_window: size("AGENT_CONTEXT_WINDOW", 400_000)?,
                 modalities: vec!["image".into()],
+                efforts: default_efforts(),
             }],
         };
         let mut ids = HashSet::new();
@@ -77,6 +90,15 @@ impl Settings {
                 !m.id.is_empty() && ids.insert(&m.id) && m.context_window > 0,
                 "invalid or duplicate model"
             );
+            let mut efforts = HashSet::new();
+            ensure!(
+                !m.efforts.is_empty()
+                    && m.efforts
+                        .iter()
+                        .all(|e| !e.trim().is_empty() && efforts.insert(e)),
+                "invalid or duplicate reasoning effort for {}",
+                m.id
+            );
             ensure!(
                 m.modalities
                     .iter()
@@ -84,13 +106,10 @@ impl Settings {
                 "unknown media modality"
             );
         }
-        let model = models
-            .first()
-            .context("AGENT_MODELS cannot be empty")?
-            .id
-            .clone();
-        let effort = env::var("AGENT_EFFORT").unwrap_or_else(|_| "medium".into());
-        ensure!(EFFORTS.contains(&effort.as_str()), "invalid AGENT_EFFORT");
+        let first = models.first().context("AGENT_MODELS cannot be empty")?;
+        let model = first.id.clone();
+        let effort = env::var("AGENT_EFFORT").unwrap_or_else(|_| first.preferred_effort());
+        ensure!(first.efforts.contains(&effort), "invalid AGENT_EFFORT");
         let base =
             env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
         let base = base.trim_end_matches('/');
@@ -120,8 +139,20 @@ impl Settings {
 
     pub fn set(&self, config: &mut Config, id: &str, value: &str) -> Result<()> {
         match id {
-            "model" if self.models.iter().any(|m| m.id == value) => config.model = value.into(),
-            "effort" if EFFORTS.contains(&value) => config.effort = value.into(),
+            "model" => {
+                let model = self
+                    .models
+                    .iter()
+                    .find(|m| m.id == value)
+                    .context("unknown model")?;
+                config.model = value.into();
+                if !model.efforts.contains(&config.effort) {
+                    config.effort = model.preferred_effort();
+                }
+            }
+            "effort" if self.model(config)?.efforts.iter().any(|e| e == value) => {
+                config.effort = value.into();
+            }
             _ => anyhow::bail!("unknown option or unsupported value: {id}={value}"),
         }
         Ok(())
@@ -129,11 +160,12 @@ impl Settings {
 
     pub fn options(&self, config: &Config) -> Value {
         let option = |v: &str| json!({"value":v,"name":v});
+        let efforts = self.model(config).map_or(&[][..], |m| m.efforts.as_slice());
         json!([
             {"configId":"model","name":"Model","category":"model","type":"select","currentValue":config.model,
              "options":self.models.iter().map(|m| option(&m.id)).collect::<Vec<_>>()},
             {"configId":"effort","name":"Reasoning effort","category":"thought_level","type":"select","currentValue":config.effort,
-             "options":EFFORTS.map(option)}
+             "options":efforts.iter().map(|e| option(e)).collect::<Vec<_>>()}
         ])
     }
 }
