@@ -23,9 +23,17 @@ pub struct Submission {
     pub item: Value,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct StepUsage {
+    pub used: usize,
+    pub size: usize,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Item {
     pub item: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<StepUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,11 +73,17 @@ pub enum Record {
     },
     Item {
         turn: u64,
+        // Older history remains replayable but has no selectable step boundary.
+        #[serde(default)]
+        step: u64,
         #[serde(flatten)]
         data: Item,
     },
     Compact {
         turn: u64,
+        #[serde(default)]
+        step: u64,
+        context: Option<StepUsage>,
         keep: usize,
         compact_after: u64,
         compaction_id: String,
@@ -96,6 +110,21 @@ impl Record {
         }
     }
 
+    pub fn step(&self) -> Option<u64> {
+        match self {
+            Self::Item { step, .. } | Self::Compact { step, .. } => Some(*step),
+            _ => None,
+        }
+    }
+
+    pub fn context(&self) -> Option<StepUsage> {
+        match self {
+            Self::Item { data, .. } => data.context,
+            Self::Compact { context, .. } => *context,
+            _ => None,
+        }
+    }
+
     pub fn input(&self) -> &Value {
         match self {
             Self::Item { data, .. } => &data.item,
@@ -114,6 +143,7 @@ pub struct Ledger {
     pub config: Config,
     pub title: Option<String>,
     pub turn: u64,
+    pub step: u64,
     pub queue: VecDeque<Submission>,
     pub records: Vec<Record>,
     // Indices into the same ledger: ACP retains compacted history; the provider does not.
@@ -208,7 +238,7 @@ impl Ledger {
                 notices.push("Restored the missing ledger line terminator".into());
             }
             match &rec {
-                Record::Item { turn, data } => {
+                Record::Item { turn, data, .. } => {
                     unfinished = Some(*turn);
                     if data.cursor_id.is_some() {
                         safe_end = records.len() + 1;
@@ -285,6 +315,7 @@ impl Ledger {
             config: config.clone(),
             title: None,
             turn: 0,
+            step: 0,
             queue: VecDeque::new(),
             records: vec![],
             history: vec![],
@@ -299,6 +330,9 @@ impl Ledger {
 
     fn apply(&mut self, rec: Record) {
         let i = self.records.len();
+        if let Some(step) = rec.step() {
+            self.step = self.step.max(step);
+        }
         if let Some(turn) = rec.turn() {
             self.turn = self.turn.max(turn);
             self.history.push(i);
@@ -349,9 +383,10 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn insert(&mut self, p: Submission) -> Result<()> {
+    pub fn insert(&mut self, p: Submission, context: StepUsage) -> Result<()> {
         let data = Item {
             item: p.item,
+            context: Some(context),
             message_id: Some(p.message_id),
             cursor_id: Some(p.cursor_id),
             idempotency_key: p.idempotency_key,
@@ -359,6 +394,7 @@ impl Ledger {
         };
         self.append(Record::Item {
             turn: self.turn + 1,
+            step: self.step + 1,
             data,
         })
     }

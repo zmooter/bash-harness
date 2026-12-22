@@ -1,7 +1,7 @@
 use crate::{
     config::{Model, Settings},
     id,
-    ledger::{Item, Ledger, Record},
+    ledger::{Item, Ledger, Record, StepUsage},
     responses,
     shell::{Invocation, Output},
     wire::{Events, arguments},
@@ -112,7 +112,17 @@ impl Turn<'_> {
         let model = self.settings.model(&config)?;
         let turn = self.log.borrow().turn;
         loop {
-            let body = responses::request(self.settings, &self.log.borrow(), self.mcp.is_some())?;
+            let body = {
+                let log = self.log.borrow();
+                if let Some(context) = log.active.last().and_then(|&i| log.records[i].context()) {
+                    self.used = context.used;
+                    self.events.usage(context.used, context.size);
+                    if context.near_limit() {
+                        self.events.notice(responses::CONTEXT_WARNING);
+                    }
+                }
+                responses::request(self.settings, &log, self.mcp.is_some())?
+            };
             let response = tokio::select! {
                 biased;
                 _ = self.control.cancel.cancelled() => return Ok("cancelled"),
@@ -121,32 +131,39 @@ impl Turn<'_> {
             let mut calls = vec![];
             {
                 let mut log = self.log.borrow_mut();
-                for data in response.items {
-                    if data.item["type"] == "function_call" {
-                        calls.push(data.clone());
-                    } else {
-                        self.events.message(self.settings, &data, false)?;
-                    }
-                    log.append(Record::Item { turn, data })?;
-                }
+                let step = log.step + 1;
                 self.usage = response.usage;
                 self.used = self.usage["total_tokens"]
                     .as_u64()
                     .map(|n| n as usize)
                     .unwrap_or_else(|| {
-                        512 + log
-                            .active
-                            .iter()
-                            .map(|&i| responses::estimate(self.settings, log.records[i].input()))
-                            .sum::<usize>()
+                        response.items.iter().fold(self.used, |used, data| {
+                            used.saturating_add(responses::estimate(self.settings, &data.item))
+                        })
                     });
+                let count = response.items.len();
+                for (index, mut data) in response.items.into_iter().enumerate() {
+                    if data.item["type"] == "function_call" {
+                        calls.push(data.clone());
+                    } else {
+                        self.events.message(self.settings, &data, false)?;
+                        if index + 1 == count && calls.is_empty() {
+                            data.context = Some(StepUsage {
+                                used: self.used,
+                                size: model.context_window,
+                            });
+                        }
+                    }
+                    log.append(Record::Item { turn, step, data })?;
+                }
                 self.events.usage(self.used, model.context_window);
             }
             if calls.is_empty() {
                 return Ok(response.reason);
             }
             let mut compact = None;
-            for call in calls {
+            let count = calls.len();
+            for (index, call) in calls.into_iter().enumerate() {
                 let skip = compact.is_some()
                     || self.control.cancel.is_cancelled()
                     || response.reason != "end_turn";
@@ -177,7 +194,7 @@ impl Turn<'_> {
                         let (after, keep) = boundary?;
                         ensure!(out.code == Some(0) && !out.cancelled, "command must exit 0");
                         let log = self.log.borrow();
-                        let (seed, used) = responses::seed(
+                        let (seed, context) = responses::seed(
                             self.settings,
                             model,
                             &log,
@@ -185,16 +202,15 @@ impl Turn<'_> {
                             &out.handoff()?,
                             &out.media,
                         )?;
-                        Ok::<_, anyhow::Error>((
-                            Record::Compact {
-                                turn,
-                                keep,
-                                compact_after: after,
-                                compaction_id: cid.clone(),
-                                seed,
-                            },
-                            used,
-                        ))
+                        Ok::<_, anyhow::Error>(Record::Compact {
+                            turn,
+                            step: log.step,
+                            context: Some(context),
+                            keep,
+                            compact_after: after,
+                            compaction_id: cid.clone(),
+                            seed,
+                        })
                     })();
                     match result {
                         Ok(commit) => compact = Some(commit),
@@ -207,9 +223,9 @@ impl Turn<'_> {
                         }
                     }
                 }
-                self.finish_call(model, call, out, compact.is_none())?;
+                self.finish_call(model, call, out, index + 1 == count && compact.is_none())?;
             }
-            if let Some((rec, used)) = compact {
+            if let Some(rec) = compact {
                 let mut log = self.log.borrow_mut();
                 let old: Vec<_> = if self.events.cursors {
                     log.cursors().map(|(_, c)| c.to_owned()).collect()
@@ -230,7 +246,6 @@ impl Turn<'_> {
                         self.events.update(json!({"sessionUpdate":"cursor_update","cursorId":cursor,"capabilities":null}));
                     }
                 }
-                self.events.usage(used, model.context_window);
             }
             if self.control.cancel.is_cancelled() {
                 return Ok("cancelled");
@@ -266,9 +281,10 @@ impl Turn<'_> {
         result.unwrap_or_else(|e| Output::error(format!("bash error: {e}")))
     }
 
-    fn finish_call(&mut self, model: &Model, call: Item, out: Output, warn: bool) -> Result<()> {
+    fn finish_call(&mut self, model: &Model, call: Item, out: Output, last: bool) -> Result<()> {
         let mut log = self.log.borrow_mut();
         let turn = log.turn;
+        let step = log.step;
         let status = if out.cancelled {
             "cancelled"
         } else if out.code == Some(0) {
@@ -279,38 +295,25 @@ impl Turn<'_> {
         let exit = out
             .code
             .map_or_else(|| status.to_owned(), |code| code.to_string());
-        let mut parts = vec![json!({"type":"input_text","text":out.text})];
-        parts.extend(out.media);
-        let mut item =
-            json!({"type":"function_call_output","call_id":call.item["call_id"],"output":parts});
+        let text = format!("{}\n[exit={exit} | {:.1}s]", out.text, out.seconds);
+        let output = if out.media.is_empty() {
+            Value::String(text)
+        } else {
+            let mut parts = vec![json!({"type":"input_text","text":text})];
+            parts.extend(out.media);
+            Value::Array(parts)
+        };
+        let item =
+            json!({"type":"function_call_output","call_id":call.item["call_id"],"output":output});
         self.used = self
             .used
-            .saturating_add(responses::estimate(self.settings, &item) + 32);
-        let pct = self.used.saturating_mul(100) / model.context_window;
-        let warning = if warn && pct >= 85 {
-            let message =
-                "CONTEXT NEAR LIMIT: use compact_after now or finish with a final answer.";
-            self.events.notice(message);
-            message
-        } else {
-            ""
-        };
-        let footer = format!(
-            "\n[exit={exit} | {:.1}s | turn={turn} | ctx={}/{} ({pct}%)]",
-            out.seconds, self.used, model.context_window
-        );
-        let text = if warning.is_empty() {
-            format!("{}{footer}", out.text)
-        } else {
-            format!("{}\n{warning}{footer}", out.text)
-        };
-        if parts.len() == 1 {
-            item["output"] = text.into();
-        } else {
-            item["output"][0]["text"] = text.into();
+            .saturating_add(responses::estimate(self.settings, &item));
+        if !last {
+            self.events.usage(self.used, model.context_window);
         }
         let data = Item {
             item,
+            context: last.then(|| StepUsage::with_footer(self.used, model.context_window)),
             terminal_id: call.terminal_id,
             exit_code: out.code,
             spill_path: out.spill.map(|spill| spill.path),
@@ -322,6 +325,7 @@ impl Turn<'_> {
         };
         log.append(Record::Item {
             turn,
+            step,
             data: data.clone(),
         })?;
         self.events.finished(&data, false)

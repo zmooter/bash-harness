@@ -215,6 +215,12 @@ impl Harness {
     }
 }
 
+fn message_status(item: &Value) -> &str {
+    item["content"].as_array().unwrap().last().unwrap()["text"]
+        .as_str()
+        .unwrap()
+}
+
 fn call(name: &str, command: &str) -> Value {
     call_with(name, json!({"command":command}))
 }
@@ -527,22 +533,18 @@ fn streams_serial_tools_media_and_durable_fifo() {
     let input = h.end()["input"].clone();
     assert_eq!(input[0], first["input"][0]);
     assert_eq!(input[1], thought);
-    assert!(
-        input[4]["output"]
-            .as_str()
-            .unwrap()
-            .contains("full output:")
-    );
+    assert!(message_status(&input[0]).contains("[step=1 | ctx="));
+    let first_result = input[4]["output"].as_str().unwrap();
+    assert!(first_result.contains("full output:") && first_result.contains("[exit=0 |"));
+    assert!(!first_result.contains("ctx=") && !first_result.contains("CONTEXT NEAR LIMIT"));
     assert_eq!(input[5]["output"][2], input[0]["content"][1]);
     let text = input[5]["output"][0]["text"].as_str().unwrap();
-    assert!(
-        text.starts_with("ok\n")
-            && text.contains("Media error")
-            && text.contains("CONTEXT NEAR LIMIT")
-            && text.contains("turn=1")
-    );
+    assert!(text.starts_with("ok\n") && text.contains("Media error") && text.contains("[exit=0 |"));
+    let status = input[5]["output"][3]["text"].as_str().unwrap();
+    assert!(status.contains("CONTEXT NEAR LIMIT") && status.contains("[step=2 | ctx="));
     let next = h.end();
     assert_eq!(next["input"][7]["content"][0]["text"], "next");
+    assert!(message_status(&next["input"][7]).contains("[step=4 | ctx="));
     for update in [
         "agent_message_chunk",
         "agent_thought_chunk",
@@ -628,6 +630,72 @@ fn cursor_updates_follow_client_capabilities_across_turns_and_replay() {
 }
 
 #[test]
+fn compaction_can_keep_a_whole_batch_or_just_the_prompt_in_the_same_turn() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    let mid = h.prompt("Investigate");
+    let initial = h.respond(json!([call("a", "echo one"), call("b", "echo two")]));
+    let batch = h.respond(json!([call_with(
+        "retain",
+        json!({"command":"echo findings", "compact_after":2})
+    )]));
+    let retained = h.respond(json!([call_with(
+        "reset",
+        json!({"command":"echo summary", "compact_after":1})
+    )]));
+    let reset = h.respond(json!([call_with(
+        "expired",
+        json!({"command":"touch unexpected", "compact_after":3})
+    )]));
+    let last = h.end();
+
+    assert!(message_status(&initial["input"][0]).starts_with("[step=1 | ctx="));
+    let batch = batch["input"].as_array().unwrap();
+    assert!(!batch[3]["output"].as_str().unwrap().contains("step="));
+    assert!(
+        batch[4]["output"]
+            .as_str()
+            .unwrap()
+            .contains("[step=2 | ctx=")
+    );
+    let retained = retained["input"].as_array().unwrap();
+    assert_eq!(&retained[..5], batch);
+    assert!(message_status(&retained[5]).contains("[step=3 | ctx="));
+    assert_eq!(reset["input"][0], initial["input"][0]);
+    assert_eq!(reset["input"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        reset["input"][1]["content"][0]["text"],
+        "Handoff from step 4:\nsummary\n"
+    );
+    assert!(message_status(&reset["input"][1]).starts_with("[step=4 | ctx="));
+    assert!(!dir.path().join("unexpected").exists());
+    assert!(
+        last["input"][3]["output"]
+            .as_str()
+            .unwrap()
+            .contains("completed active step")
+    );
+
+    h.rpc("session/close", json!({}));
+    h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    let messages: Vec<_> = h.updates.iter().filter(|u| u["messageId"] == mid).collect();
+    assert_eq!(messages.len(), 2);
+    for msg in messages {
+        assert_eq!(
+            msg["content"],
+            json!([{"type":"text","text":"Investigate"}])
+        );
+    }
+    h.prompt("continue");
+    let resumed = h.end();
+    assert_eq!(
+        &resumed["input"].as_array().unwrap()[..4],
+        last["input"].as_array().unwrap()
+    );
+    assert!(message_status(&resumed["input"][5]).contains("[step=7 | ctx="));
+}
+
+#[test]
 fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
@@ -645,7 +713,7 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
         call_with(
             "cut",
             json!({
-                "command":"echo handoff; echo stderr >&2; echo done", "compact_after":1, "max_inline_bytes":20
+                "command":"echo handoff; echo stderr >&2; echo done", "compact_after":2, "max_inline_bytes":20
             })
         ),
         call("skip", "touch skipped")
@@ -660,7 +728,7 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
     );
     assert_eq!(
         after["input"][2]["content"][0]["text"],
-        "Handoff from turn 2:\nhandoff\nstderr\ndone\n"
+        "Handoff from step 5:\nhandoff\nstderr\ndone\n"
     );
     assert!(!dir.path().join("skipped").exists());
     assert!(
@@ -681,14 +749,14 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
 }
 
 #[test]
-fn compaction_rejects_unfinished_turns_and_never_truncates_a_handoff() {
+fn compaction_rejects_unfinished_steps_and_never_truncates_a_handoff() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("retain this");
     let original = h.respond(json!([
         call_with(
             "current",
-            json!({"command":"touch unexpected", "compact_after":1})
+            json!({"command":"touch unexpected", "compact_after":2})
         ),
         call_with(
             "long",
@@ -703,7 +771,7 @@ fn compaction_rejects_unfinished_turns_and_never_truncates_a_handoff() {
         input[4]["output"]
             .as_str()
             .unwrap()
-            .contains("completed turn")
+            .contains("completed step")
     );
     let error = input[5]["output"].as_str().unwrap();
     assert!(
@@ -758,7 +826,7 @@ fn compaction_checks_headroom_and_reseeds_with_media() {
     assert_eq!(fresh["input"].as_array().unwrap().len(), 1);
     assert_eq!(
         fresh["input"][0]["content"][0]["text"],
-        "Handoff from turn 1:\nfresh\n"
+        "Handoff from step 4:\nfresh\n"
     );
     assert_eq!(
         fresh["input"][0]["content"][2],
@@ -785,7 +853,7 @@ fn recovery_discards_dangling_calls_but_drains_accepted_prompts() {
     let text = fs::read_to_string(&path).unwrap();
     let mut lines: Vec<_> = text.lines().collect();
     assert!(lines.pop().unwrap().contains("turn_end"));
-    let partial = json!({"type":"item","turn":1,"terminal_id":"term","item":call("dangling","touch unexpected")});
+    let partial = json!({"type":"item","turn":1,"step":2,"terminal_id":"term","item":call("dangling","touch unexpected")});
     fs::write(&path, format!("{}\n{partial}\n", lines.join("\n"))).unwrap();
     h.updates.clear();
     h.rpc("session/resume", json!({"cwd":dir.path()}));
@@ -823,6 +891,7 @@ fn fork_rewind_and_torn_line_recovery() {
     );
     h.prompt("branch");
     let branch = h.end();
+    assert!(message_status(&branch["input"][4]).contains("[step=4 | ctx="));
     assert_eq!(
         branch["input"].as_array().unwrap()[..4],
         before["input"].as_array().unwrap()[..4]
@@ -860,7 +929,8 @@ fn fork_rewind_and_torn_line_recovery() {
     );
     assert!(root.join("workspace").exists());
     assert_ne!(h.prompt("remove"), removed);
-    h.end();
+    let rewound = h.end();
+    assert!(message_status(&rewound["input"][4]).contains("[step=6 | ctx="));
     let listed = h.rpc("session/list", json!({}));
     assert_eq!(listed["sessions"][0]["title"], "original");
 }

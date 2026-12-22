@@ -43,13 +43,15 @@ Each call runs a fresh `bash -c` in the session working directory with a **120-s
 
 All commands send stdout and stderr to the same pipe. On overflow the harness returns roughly 25% head and 75% tail, the displayed and total byte counts, and the full log path. Set the budget to `0` to suppress inline output while retaining diagnostics, the spill path for nonempty output, and telemetry. The ACP terminal still streams the original bytes. Model text escapes NUL as `\0` and replaces invalid UTF-8.
 
-Omit `compact_after` for normal execution. To compact, print a handoff including any remaining user request. For example, during turn 4:
+A **step** is one user prompt or one model response together with all its tool results. A single user turn can span many steps. Each command gets an exit status and duration (`[exit=0 | 0.4s]`). When the model gets control, it sees one context line (`[step=2 | ctx=42100/200000 (21%)]`) after the prompt, the last tool result in a batch, or a compaction handoff. This line is not part of the user's original message or ACP replay. Final answers count as steps but are not rewritten.
+
+Omit `compact_after` for normal execution. To compact, print a handoff describing what to carry forward. For example, if step 1 is the user prompt and step 2 is a batch of exploratory commands:
 
 ```json
-{"command":"cat \"$AGENT_SCRATCH/handoff.txt\"","compact_after":2,"max_inline_bytes":65536}
+{"command":"cat \"$AGENT_SCRATCH/handoff.txt\"","compact_after":1,"max_inline_bytes":65536}
 ```
 
-This keeps active history through turn 2 **inclusive** and replaces the rest with combined stdout and stderr plus any attachments in `$AGENT_MEDIA`. Use `0` to replace all active history, including the current request. Other values must name a completed, still-active turn; invalid boundaries are rejected before Bash runs.
+This keeps the original prompt **through step 1 inclusive** and replaces the exploration with combined stdout and stderr plus any attachments in `$AGENT_MEDIA`. Use `2` to keep the whole batch too, or `0` to replace all active history, including the user request. Other values must name a completed, still-active step; invalid boundaries are rejected before Bash runs.
 
 The combined output must fit the budget in full, the command must exit successfully, and the reseeded context must leave at least 10% headroom. To keep diagnostics out of the handoff, redirect them in Bash, e.g. `generate_handoff 2>"$AGENT_SCRATCH/warnings.log"`. Failure preserves history; success skips remaining calls in the batch. The original transcript remains available in `$AGENT_SESSION`.
 

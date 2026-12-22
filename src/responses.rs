@@ -1,7 +1,7 @@
 use crate::{
     config::{Model, Settings},
     id,
-    ledger::{Item, Ledger, Record},
+    ledger::{Item, Ledger, Record, StepUsage},
     media,
     shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT},
     wire::Events,
@@ -20,7 +20,62 @@ Environment:
 - "$AGENT_SCRATCH": Persistent session directory for temporary files and reusable scripts.
 - "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
 
-Monitor turn= and ctx= in tool results. When compacting, preserve outstanding user requests, relevant findings, decisions, and remaining work."#;
+Monitor step= and ctx=. Each user message and each model response including all its tool results is one step. When compacting, preserve outstanding requests, relevant findings, decisions, and remaining work."#;
+
+pub const CONTEXT_WARNING: &str =
+    "CONTEXT NEAR LIMIT: use compact_after now or finish with a final answer.";
+
+impl StepUsage {
+    pub fn with_footer(used: usize, size: usize) -> Self {
+        Self {
+            used: used.saturating_add(32),
+            size,
+        }
+    }
+
+    fn percent(self) -> usize {
+        self.used.saturating_mul(100) / self.size
+    }
+
+    pub fn near_limit(self) -> bool {
+        self.percent() >= 85
+    }
+}
+
+// Project the stored snapshot only onto model inputs. Never edit user text,
+// replayed ACP messages, or provider-authored response items.
+fn model_input(record: &Record) -> Value {
+    let mut item = record.input().clone();
+    let Some(context) = record.context() else {
+        return item;
+    };
+    let field = if item["role"] == "user" {
+        "content"
+    } else if item["type"] == "function_call_output" {
+        "output"
+    } else {
+        return item;
+    };
+    let mut status = format!(
+        "[step={} | ctx={}/{} ({}%)]",
+        record.step().unwrap(),
+        context.used,
+        context.size,
+        context.percent()
+    );
+    if context.near_limit() {
+        status = format!("{CONTEXT_WARNING}\n{status}");
+    }
+    match &mut item[field] {
+        Value::String(text) => {
+            text.push('\n');
+            text.push_str(&status);
+        }
+        Value::Array(parts) => parts.push(json!({"type":"input_text","text":status})),
+        _ => unreachable!("expected message content or tool output"),
+    }
+    item
+}
 
 pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
     let mut instructions = INSTRUCTIONS.to_owned();
@@ -32,7 +87,7 @@ pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
     let input = log
         .active
         .iter()
-        .map(|&i| media::hydrate(settings, model, log.records[i].input().clone()))
+        .map(|&i| media::hydrate(settings, model, model_input(&log.records[i])))
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({
         "model":model.id,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
@@ -47,7 +102,7 @@ pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
                 "max_inline_bytes":{"type":"integer","minimum":0,"default":DEFAULT_INLINE_BYTES,
                     "description":"Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and full log path. Zero suppresses inline output."},
                 "compact_after":{"type":"integer","minimum":0,
-                    "description":"Keep history through this completed active turn (0 keeps none). Replace the rest with combined output and media. Requires exit 0 and complete output within max_inline_bytes. Success skips remaining calls in this batch."}
+                    "description":"Keep history through this completed active step (0 keeps none). Replace the rest with combined output and media. Requires exit 0 and complete output within max_inline_bytes. Success skips remaining calls in this batch."}
             },"required":["command"],"additionalProperties":false}}]
     }))
 }
@@ -80,23 +135,47 @@ pub fn estimate(settings: &Settings, item: &Value) -> usize {
 }
 
 pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<(u64, usize)> {
-    let turn = after
+    let step = after
         .as_u64()
         .context("compact_after must be a nonnegative integer")?;
-    if turn == 0 {
+    if step == 0 {
         return Ok((0, 0));
     }
     ensure!(
-        turn < log.turn,
-        "compact_after must name a completed turn before turn {} or be 0",
-        log.turn
+        step < log.step,
+        "compact_after must name a completed step before step {} or be 0",
+        log.step
     );
     let last = log
         .active
         .iter()
-        .rposition(|&i| log.records[i].turn() == Some(turn))
-        .context("compact_after must name an active turn or be 0")?;
-    Ok((turn, last + 1))
+        .rposition(|&i| {
+            let record = &log.records[i];
+            record.step() == Some(step) && record.context().is_some()
+        })
+        .context("compact_after must name a completed active step or be 0")?;
+    Ok((step, last + 1))
+}
+
+fn estimate_prefix(settings: &Settings, log: &Ledger, prefix: &[usize]) -> usize {
+    prefix.iter().fold(512, |used, &i| {
+        used.saturating_add(estimate(settings, &model_input(&log.records[i])))
+    })
+}
+
+pub fn prompt_usage(settings: &Settings, model: &Model, log: &Ledger, item: &Value) -> StepUsage {
+    let prior = log
+        .active
+        .last()
+        .and_then(|&i| log.records[i].context())
+        .map_or_else(
+            || estimate_prefix(settings, log, &log.active),
+            |ctx| ctx.used,
+        );
+    StepUsage::with_footer(
+        prior.saturating_add(estimate(settings, item)),
+        model.context_window,
+    )
 }
 
 pub fn seed(
@@ -106,39 +185,27 @@ pub fn seed(
     keep: usize,
     summary: &str,
     attachments: &[Value],
-) -> Result<(Value, usize)> {
+) -> Result<(Value, StepUsage)> {
     let mut content = vec![
-        json!({"type":"input_text","text":format!("Handoff from turn {}:\n{summary}",log.turn)}),
+        json!({"type":"input_text","text":format!("Handoff from step {}:\n{summary}",log.step)}),
     ];
     content.extend_from_slice(attachments);
     let seed = json!({"type":"message","role":"user","content":content});
     let prefix = &log.active[..keep];
-    let estimated = 512
-        + prefix
-            .iter()
-            .map(|&i| estimate(settings, log.records[i].input()))
-            .sum::<usize>();
-    // A cut at a turn boundary can reuse the provider's measurement of that exact prefix.
-    let measured = prefix
+    // Use the snapshot at the retained boundary, not usage from the discarded tail.
+    let prior = prefix
         .last()
-        .and_then(|&last| {
-            let end = log.active.get(keep).copied().unwrap_or(log.records.len());
-            log.records[last + 1..end].iter().find_map(|r| match r {
-                Record::TurnEnd { turn, usage, .. } if Some(*turn) == log.records[last].turn() => {
-                    usage["total_tokens"].as_u64()
-                }
-                _ => None,
-            })
-        })
-        .unwrap_or_default() as usize;
-    let used = estimated
-        .max(measured)
+        .and_then(|&i| log.records[i].context())
+        .map_or(0, |ctx| ctx.used);
+    let used = prior
+        .max(estimate_prefix(settings, log, prefix))
         .saturating_add(estimate(settings, &seed));
+    let context = StepUsage::with_footer(used, model.context_window);
     ensure!(
-        used <= model.context_window - model.context_window.div_ceil(10),
+        context.used <= model.context_window - model.context_window.div_ceil(10),
         "prefix and handoff too large; use an earlier cut or shorter summary"
     );
-    Ok((seed, used))
+    Ok((seed, context))
 }
 
 pub struct Response {

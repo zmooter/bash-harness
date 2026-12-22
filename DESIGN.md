@@ -92,7 +92,7 @@ When the client supplies allowed MCP servers, the harness adds a discovery hint 
 - **Pure stateless execution**: Each call runs a fresh `bash -c <command>` in the session's `cwd` with `/dev/null` on stdin and its own process group. There is no persistent shell—what appears in the tool call is literally what runs. If the model wants reusable environment setup, it can keep a script in `$AGENT_SCRATCH` and source it explicitly.
 - **Serial execution & process lifecycle**: Multiple `bash` tool calls emitted in one model turn always run **serially** in emitted order (avoiding workspace races and keeping compaction and context headroom deterministic). If an earlier call commits compaction or triggers turn cancellation, any remaining calls in that turn are skipped and marked cancelled in ACP. Each command has a 120-second deadline by default, overridable with a positive `timeout_sec`. Timeouts and cancellations terminate the call's process group and preserve partial output. Intentionally detached background processes may outlive a normally exiting command.
 - **Output capture**: All commands share one stdout/stderr pipe to preserve write order. Compaction changes how the output enters context, not how Bash executes. ACP streams the raw output regardless of `max_inline_bytes` (32 KiB default, no fixed ceiling). NUL is escaped and invalid UTF-8 replaced in model text only.
-- **Large outputs & telemetry**: If combined output exceeds the byte budget, spill the full stream to a private log. Show approximately 25% head and 75% tail, adjusting for UTF-8 and nearby line boundaries, with displayed/total byte counts and the path. Zero suppresses the preview. Every result ends with telemetry (`[exit=0 | 0.4s | turn=7 | ctx=42100/200000 (21%)]`).
+- **Large outputs & telemetry**: If combined output exceeds the byte budget, spill the full stream to a private log. Show approximately 25% head and 75% tail, adjusting for UTF-8 and nearby line boundaries, with displayed/total byte counts and the path. Zero suppresses the preview. Each command reports its own exit status and duration (`[exit=0 | 0.4s]`). Context telemetry is separate and reported once per step.
 - **Injected environment**:
   - `AGENT_SESSION` — path to the session's JSONL transcript (for inspecting pre-compaction history via standard tools like `jq`/`rg`)
   - `AGENT_SCRATCH` — persistent per-session scratch directory
@@ -113,7 +113,9 @@ Media support is scoped to **real non-text modalities** supported by the active 
 
 Because modern reasoning models bind encrypted reasoning state to an exact prefix—and providers rely on prefix KV caching—the active prompt is **strictly append-only**. Compaction is pure tail truncation plus reseeding:
 
-- **Mechanism**: Omit `compact_after` for an ordinary command. Supply an integer to replace the active tail with merged stdout and stderr and optional `$AGENT_MEDIA/` attachments. `0` keeps no history; a positive number keeps the prefix **through** that completed active turn. The current turn, future turns, and missing or previously discarded turns are rejected before spawning Bash.
+- **Steps vs. turns**: An ACP turn starts when a prompt leaves the queue and runs until the agent stops. The prompt is a step of its own. Each model response is another step, including all reasoning items, messages, calls, and matching results. A final answer counts as a step. A successful compaction handoff takes the step ID of the response that produced it. Step numbers increase across turns and are not recycled on compaction or rewind.
+- **Reporting**: At each model invocation, the last new input carries one `[step=7 | ctx=42100/200000 (21%)]` line, after the user prompt, last tool result, or handoff. The ledger stores usage snapshots separately so historical footers stay stable and the original user message, provider responses, and ACP replay remain unchanged. Live ACP usage updates are independent.
+- **Mechanism**: Omit `compact_after` for an ordinary command. Supply an integer to replace the active tail with merged stdout and stderr and optional `$AGENT_MEDIA/` attachments. `0` keeps no history; a positive number keeps the prefix **through** that completed active step. The current response, future steps, and missing or discarded steps are rejected before spawning Bash. A batch cannot be split.
 - **Safety invariants**: Compaction requires exit code `0`, complete combined output no larger than `max_inline_bytes`, and at least 10% context headroom after reseeding. Never seed from a truncated preview. On failure retain history and return a short preview plus an error. Committed compactions emit ACP `compaction_update` and invalidate cursors inside the collapsed range.
 - **Compaction guardrail**: Rather than invoking a hidden summarizer LLM, the harness appends a prominent warning to the telemetry footer (and an ACP `notice`) when context approaches the window limit, while still allowing the model to finish with a normal final answer.
 
@@ -134,7 +136,7 @@ $AGENT_STATE_DIR/
 ### Ledger Format
 Because the harness targets the OpenAI Responses API exclusively, `session.jsonl` stores **verbatim Responses API items** wrapped in a thin metadata envelope, alongside a small set of session control records:
 
-- **`item` records**: Wrap a Responses API item (`message`, `reasoning`, `function_call`, `function_call_output`) with its monotonic `turn` ID and minimal ACP metadata (`message_id`, `cursor_id`, `idempotency_key`, `terminal_id`, `exit_code`, `spill_path`). Binary media parts reference `media://<sha256>.<ext>` rather than embedding base64 inline, keeping the JSONL small and greppable.
+- **`item` records**: Wrap a Responses API item (`message`, `reasoning`, `function_call`, `function_call_output`) with `turn` and `step` IDs, a `context` snapshot at completed boundaries, and ACP metadata (`message_id`, `cursor_id`, `idempotency_key`, `terminal_id`, `exit_code`, `spill_path`). Binary media parts reference `media://<sha256>.<ext>` rather than embedding base64 inline, keeping the JSONL small and greppable.
 - **Control records**: `meta` (session config and `cwd`), `title`, `config` (model/effort changes), `compact` (cut-point plus the replacement seed `message` item), `rewind` (permanent cursor truncation), and `turn_end` (stop reason and token usage).
 
 ### Folding, Fork, Rewind & Recovery
@@ -162,6 +164,6 @@ The harness communicates directly with a single stateless **Responses API** clie
 
 ## 10. System Prompt and Tool Schema
 
-The system prompt explains the session environment, the `turn=` and `ctx=` signals, and what to preserve during compaction: outstanding requests, relevant findings, decisions, and remaining work. It adds MCP discovery instructions only when servers are available.
+The system prompt explains the session environment, the `step=` and `ctx=` signals, and what to preserve during compaction: outstanding requests, relevant findings, decisions, and remaining work. It adds MCP discovery instructions only when servers are available.
 
 The Bash tool description explains the execution environment. Argument descriptions cover timeouts, inline output, and compaction semantics. The schema supplies numeric constraints and defaults directly from the runtime settings rather than repeating them in prose.

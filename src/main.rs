@@ -151,7 +151,9 @@ impl Server {
     fn start(&mut self, log: SharedLog, prompt: Submission) -> Result<()> {
         let events = {
             let mut log = log.borrow_mut();
-            log.insert(prompt)?;
+            let model = self.settings.model(&log.config)?;
+            let context = responses::prompt_usage(&self.settings, model, &log, &prompt.item);
+            log.insert(prompt, context)?;
             let events = self.events(&log);
             if let Some(Record::Item { data, .. }) = log.records.last() {
                 events.message(&self.settings, data, true)?;
