@@ -82,7 +82,7 @@ impl Session {
         let mut log = self.log.borrow_mut();
         let model = self.settings.model(&log.config)?;
         media::check_model(model, &prompt.item)?;
-        let context = responses::prompt_usage(&self.settings, model, &log, &prompt.item);
+        let context = responses::step_footer(&log, model, log.step + 1);
         // Fail before consuming the queue entry if an attachment cannot be read.
         let content = media::replay(&self.settings, &prompt.item)?;
         let mid = prompt.message_id.clone();

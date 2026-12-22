@@ -24,7 +24,7 @@ The worker repeats this sequence:
 | `meta` | Fix the working directory, initial configuration, instructions, tool schema and prompt cache key. |
 | `config`, `title` | Update session settings independently of conversation history. |
 | `queued` | Persist an accepted prompt that has not started. |
-| `item` | Wrap a Responses item with turn, step, ACP identifiers and any usage snapshot. |
+| `item` | Wrap a Responses item with turn, step, ACP identifiers, request usage or a step end. |
 | `compact` | Keep steps through `compact_after` and append a handoff in place of the discarded tail. |
 | `rewind` | Remove turns starting at a user cursor from both views. |
 | `turn_end` | Mark a finished turn. |
@@ -37,11 +37,13 @@ A cursor is anchored immediately before a user message. Compaction expires curso
 
 Preserve the exact prefix for provider caching and encrypted reasoning. Snapshot the instructions and Bash schema once, not on every request. Store the rendered context footer separately from the original message and project it onto the user prompt, last tool result or handoff. Never reformat an old footer on resume.
 
-Use provider token usage when available and estimate new items, including media. For compaction, add the handoff estimate to the retained step's snapshot. Counting serialized opaque reasoning as ordinary text can greatly overstate the cost. With no snapshot, estimate from the saved instructions, tool schema and retained items. The handoff takes the producing response's step number. Even `compact_after: 0` leaves the fixed prefix intact.
+Store the model and `usage.input_tokens` on the first response item when reported. This measures everything **before** that item, not the response or the subsequent tool results. Derive `last_ctx` from the latest measurement in history, starting at zero. Compaction preserves that history, so a handoff shows the pre-compaction measurement. Rewind removes measurements along with the discarded turns. Missing usage leaves the meter unchanged. Only measured counts produce ACP usage updates.
+
+For the 10% compaction headroom check, start with the closest matching measurement at or before the cut. The first discarded item may measure the retained prefix exactly. Estimate only the remaining items and the handoff, allowing four bytes per token for visible text, eight tokens per item and 2,048 per attachment. Skip transport metadata and encrypted reasoning. Without a measurement, include the saved instructions and tool schema. The handoff takes the producing response's step number. Even `compact_after: 0` leaves the fixed prefix intact.
 
 ## Process and storage boundaries
 
 - **Bash:** One process group and one combined output pipe per call. On cancellation or timeout, send `SIGTERM` then `SIGKILL`. On normal exit, allow up to 200 ms for inherited writers to close the pipe. Never compact a partial read. Keep the rolling tail independent of the capped raw log in `spills/`.
 - **Media:** Both prompt attachments and files from the per-call drop directory use `media/<sha256>.<ext>`. The ledger stores `media://` references, not base64. Load bytes only when building provider requests or replaying user content. Forks share blobs.
 - **MCP:** The session broker listens on a private Unix socket. The short-lived `mcp` CLI talks to it; `rmcp` owns the provider connections. Server definitions, instructions and schemas are not injected into the prompt or persisted as configuration. Discovery and results travel through ordinary Bash output.
-- **Recovery:** Repair a torn final line and close interrupted turns as cancelled. The last record of each complete step carries a context snapshot. Discard unfinished work after that boundary without replaying commands or losing interleaved queue and title records. Report repairs to the client as live notices. A command may already have changed the workspace.
+- **Recovery:** Repair a torn final line and close interrupted turns as cancelled. The last record of each complete step carries a `StepEnd` marker, independent of provider usage. Discard unfinished work after that boundary without replaying commands or losing interleaved queue and title records. Report repairs to the client as live notices. A command may already have changed the workspace.

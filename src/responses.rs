@@ -1,7 +1,7 @@
 use crate::{
     config::{Model, Settings},
     id,
-    ledger::{Handoff, Item, Ledger, PromptPrefix, Record, StepUsage},
+    ledger::{Handoff, Item, Ledger, PromptPrefix, Record, StepEnd},
     media,
     shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, Output, SPILL_LIMIT_MIB},
     wire::Events,
@@ -21,38 +21,18 @@ Environment:
 - "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
 - If "$AGENT_MCP_SOCKET" is set, access host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.
 
-Monitor step= and ctx≈. Each user message and each model response including all its tool results is one step. When compacting, preserve outstanding requests, relevant findings, decisions, and remaining work."#;
+Each user message and each model response including all its tool results is one step. last_ctx is the last reported request input token count (initially zero), excluding the response and subsequent tool results. On a handoff it still reflects the pre-compaction request.
 
-pub const CONTEXT_WARNING: &str =
-    "CONTEXT NEAR LIMIT: use compact_after now or finish with a final answer.";
+Consider compacting at 85% unless you just compacted. Preserve outstanding requests, relevant findings, decisions, and remaining work."#;
 
-impl StepUsage {
-    // Store the rendered footer once so upgrades cannot change historical input.
-    pub fn with_footer(step: u64, used: usize, size: usize) -> Self {
-        let mut context = Self {
-            used: used.saturating_add(32),
-            size,
-            footer: None,
-        };
-        let mut text = format!(
-            "[step={step} | ctx≈{}/{} ({}%)]",
-            context.used,
-            size,
-            context.percent()
-        );
-        if context.near_limit() {
-            text = format!("{CONTEXT_WARNING}\n{text}");
-        }
-        context.footer = Some(text);
-        context
-    }
-
-    fn percent(&self) -> usize {
-        self.used.saturating_mul(100) / self.size
-    }
-
-    pub fn near_limit(&self) -> bool {
-        self.percent() >= 85
+pub fn step_footer(log: &Ledger, model: &Model, step: u64) -> StepEnd {
+    let tokens = log.last_input_tokens();
+    let size = model.context_window;
+    let percent = tokens.saturating_mul(100) / size;
+    StepEnd {
+        footer: Some(format!(
+            "[step={step} | last_ctx={tokens}/{size} ({percent}%)]"
+        )),
     }
 }
 
@@ -125,22 +105,31 @@ pub fn request(settings: &Settings, model: &Model, log: &Ledger) -> Result<Value
     Ok(body)
 }
 
-// Until the provider reports usage, reserve room for instructions, tool schema and native media.
-pub fn estimate(settings: &Settings, item: &Value) -> usize {
-    let mut tokens = item.to_string().len().div_ceil(3) + 8;
-    for (kind, name) in media::references(item) {
-        tokens += 2048;
-        if kind != "image" {
-            let bytes = settings
-                .root
-                .join("media")
-                .join(name)
-                .metadata()
-                .map_or(0, |m| m.len() as usize);
-            tokens += bytes.div_ceil(256);
+// Only used to validate compaction. Count visible text, not JSON escaping,
+// call IDs, encrypted reasoning, or base64 attachments.
+fn estimate(item: &Value, footer: Option<&str>) -> usize {
+    fn bytes(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.len(),
+            Value::Array(parts) => parts.iter().map(bytes).sum(),
+            Value::Object(fields) => [
+                "content",
+                "output",
+                "summary",
+                "text",
+                "refusal",
+                "name",
+                "arguments",
+            ]
+            .iter()
+            .filter_map(|key| fields.get(*key))
+            .map(bytes)
+            .sum(),
+            _ => 0,
         }
     }
-    tokens
+    let text = bytes(item) + footer.map_or(0, str::len);
+    text.div_ceil(4) + 8 + 2048 * media::references(item).count()
 }
 
 pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<u64> {
@@ -165,45 +154,41 @@ pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<u64> {
     Ok(step)
 }
 
-fn prefix_usage(settings: &Settings, log: &Ledger, prefix: &[usize]) -> usize {
-    // Re-estimating serialized history counts opaque reasoning blobs as text.
-    if let Some(context) = prefix.last().and_then(|&i| log.records[i].context()) {
-        return context.used;
+fn prefix_usage(log: &Ledger, model: &Model, after: u64) -> usize {
+    // The first discarded item can measure the retained prefix exactly. Otherwise
+    // walk back to the nearest matching measurement, estimating the uncovered tail.
+    let keep = log.through(after).len();
+    let mut tail = 0usize;
+    for (pos, &i) in log.active.iter().take(keep + 1).enumerate().rev() {
+        let record = &log.records[i];
+        if pos < keep {
+            let footer = record.context().and_then(|c| c.footer.as_deref());
+            tail = tail.saturating_add(estimate(record.input(), footer));
+        }
+        if let Record::Item { data, .. } = record
+            && let Some(request) = &data.request
+            && request.model == model.id
+        {
+            return request.input_tokens.saturating_add(tail);
+        }
     }
     let prompt = log.prefix();
     let tool_bytes: usize = prompt.tools.iter().map(|tool| tool.to_string().len()).sum();
-    let overhead = (prompt.instructions.len() + tool_bytes).div_ceil(3);
-    prefix.iter().fold(overhead, |used, &i| {
-        used.saturating_add(estimate(settings, &model_input(&log.records[i])))
-    })
+    tail.saturating_add((prompt.instructions.len() + tool_bytes).div_ceil(4))
 }
 
-pub fn prompt_usage(settings: &Settings, model: &Model, log: &Ledger, item: &Value) -> StepUsage {
-    StepUsage::with_footer(
-        log.step + 1,
-        prefix_usage(settings, log, &log.active).saturating_add(estimate(settings, item)),
-        model.context_window,
-    )
-}
-
-pub fn handoff(
-    settings: &Settings,
-    model: &Model,
-    log: &Ledger,
-    compact_after: u64,
-    out: &Output,
-) -> Result<Handoff> {
+pub fn handoff(model: &Model, log: &Ledger, compact_after: u64, out: &Output) -> Result<Handoff> {
     let summary = out.handoff()?;
     let mut content = vec![
         json!({"type":"input_text","text":format!("Handoff from step {}:\n{summary}",log.step)}),
     ];
     content.extend_from_slice(&out.media);
     let seed = json!({"type":"message","role":"user","content":content});
-    let used = prefix_usage(settings, log, log.through(compact_after))
-        .saturating_add(estimate(settings, &seed));
-    let context = StepUsage::with_footer(log.step, used, model.context_window);
+    let context = step_footer(log, model, log.step);
+    let used = prefix_usage(log, model, compact_after)
+        .saturating_add(estimate(&seed, context.footer.as_deref()));
     ensure!(
-        context.used <= model.context_window - model.context_window.div_ceil(10),
+        used <= model.context_window - model.context_window.div_ceil(10),
         "prefix and handoff too large; use an earlier cut or shorter summary"
     );
     Ok(Handoff {
@@ -434,11 +419,11 @@ mod tests {
     }
 
     #[test]
-    fn footer_warns_near_limit() {
-        let usage = StepUsage::with_footer(3, 0, 1000);
-        assert_eq!(usage.footer.as_deref(), Some("[step=3 | ctx≈32/1000 (3%)]"));
-        let usage = StepUsage::with_footer(4, 900, 1000);
-        assert!(usage.near_limit());
-        assert!(usage.footer.unwrap().starts_with(CONTEXT_WARNING));
+    fn compaction_estimates_visible_bytes_and_media_not_wire_encoding() {
+        let item = json!({"type":"reasoning", "id":"x".repeat(5000),
+            "encrypted_content":"y".repeat(10000), "summary":[{"text":"\n\n\n\n"}]});
+        assert_eq!(estimate(&item, Some("abcd")), 8 + 2);
+        let media = json!({"output":[{"type":"input_image", "image_url":"media://example.png"}]});
+        assert_eq!(estimate(&media, None), 8 + 2048);
     }
 }

@@ -31,9 +31,18 @@ pub struct PromptPrefix {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct StepUsage {
-    pub used: usize,
-    pub size: usize,
+pub struct RequestUsage {
+    pub model: String,
+    pub input_tokens: usize,
+}
+
+pub fn input_tokens(usage: &Value) -> Option<usize> {
+    usage["input_tokens"].as_u64()?.try_into().ok()
+}
+
+// Present on every completed step, even without a footer or usage data.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct StepEnd {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub footer: Option<String>,
 }
@@ -41,8 +50,11 @@ pub struct StepUsage {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Item {
     pub item: Value,
+    // On the first response item: measures the active prefix *before* this item.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub context: Option<StepUsage>,
+    pub request: Option<RequestUsage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<StepEnd>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,7 +76,7 @@ pub struct Handoff {
     pub compact_after: u64,
     pub compaction_id: String,
     pub seed: Value,
-    pub context: StepUsage,
+    pub context: StepEnd,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -126,7 +138,7 @@ impl Record {
         }
     }
 
-    pub fn context(&self) -> Option<&StepUsage> {
+    pub fn context(&self) -> Option<&StepEnd> {
         match self {
             Self::Item { data, .. } => data.context.as_ref(),
             Self::Compact { handoff, .. } => Some(&handoff.context),
@@ -249,7 +261,7 @@ impl Ledger {
                 file.sync_data()?;
                 notices.push("Restored the missing ledger line terminator".into());
             }
-            // A context snapshot marks a completed step (or committed handoff).
+            // A step end marks a recovery boundary even when usage was missing.
             if rec.context().is_some() {
                 safe_end = records.len() + 1;
             }
@@ -320,6 +332,20 @@ impl Ledger {
         Ok(log)
     }
 
+    // Compaction shortens active input, not the history of measurements. Rewind
+    // removes both. A turn can also end with usage but no response items.
+    pub fn last_input_tokens(&self) -> usize {
+        self.history
+            .iter()
+            .rev()
+            .find_map(|&i| match &self.records[i] {
+                Record::Item { data, .. } => data.request.as_ref().map(|r| r.input_tokens),
+                Record::TurnEnd { usage, .. } => input_tokens(usage),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
     pub fn prefix(&self) -> &PromptPrefix {
         let Record::Meta { prefix, .. } = &self.records[0] else {
             unreachable!("fold requires session metadata")
@@ -382,7 +408,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn insert(&mut self, p: Submission, context: StepUsage) -> Result<()> {
+    pub fn insert(&mut self, p: Submission, context: StepEnd) -> Result<()> {
         let data = Item {
             item: p.item,
             context: Some(context),

@@ -1,7 +1,7 @@
 use crate::{
     config::{Model, Settings},
     id,
-    ledger::{Handoff, Item, Ledger, Record, StepUsage},
+    ledger::{Handoff, Item, Ledger, Record, RequestUsage, StepEnd, input_tokens},
     responses,
     shell::{Invocation, Output},
     wire::{Events, arguments, compacted},
@@ -61,7 +61,6 @@ impl Worker {
                 mcp,
                 control: handle,
                 usage: Value::Null,
-                used: 0,
             };
             // Only close a turn on disk if the entire step was saved. A failed
             // append must leave it open for recovery, not seal a partial batch.
@@ -101,7 +100,6 @@ struct Turn<'a> {
     mcp: Option<mcp_cli::Environment>,
     control: Control,
     usage: Value,
-    used: usize,
 }
 
 impl Turn<'_> {
@@ -135,17 +133,7 @@ impl Turn<'_> {
     }
 
     async fn request(&mut self) -> Result<responses::Response> {
-        let body = {
-            let log = self.log.borrow();
-            if let Some(context) = log.active.last().and_then(|&i| log.records[i].context()) {
-                self.used = context.used;
-                self.events.usage(context.used, context.size);
-                if context.near_limit() {
-                    self.events.notice(responses::CONTEXT_WARNING);
-                }
-            }
-            responses::request(self.settings, self.model, &log)?
-        };
+        let body = responses::request(self.settings, self.model, &self.log.borrow())?;
         responses::stream(self.settings, body, self.events).await
     }
 
@@ -155,32 +143,28 @@ impl Turn<'_> {
         let turn = log.turn;
         let step = log.step + 1;
         self.usage = response.usage;
-        self.used = self.usage["total_tokens"]
-            .as_u64()
-            .map(|n| n as usize)
-            .unwrap_or_else(|| {
-                response.items.iter().fold(self.used, |used, data| {
-                    used.saturating_add(responses::estimate(self.settings, &data.item))
-                })
-            });
+        let measured = input_tokens(&self.usage);
+        let mut request = measured.map(|input_tokens| RequestUsage {
+            model: self.model.id.clone(),
+            input_tokens,
+        });
         let mut calls = Vec::new();
         let mut items = response.items.into_iter();
         while let Some(mut data) = items.next() {
+            data.request = request.take();
             if data.item["type"] == "function_call" {
                 calls.push(data.clone());
             } else {
                 self.events.agent(&data);
                 if items.len() == 0 && calls.is_empty() {
-                    data.context = Some(StepUsage {
-                        used: self.used,
-                        size: self.model.context_window,
-                        footer: None,
-                    });
+                    data.context = Some(StepEnd::default());
                 }
             }
             log.append(Record::Item { turn, step, data })?;
         }
-        self.events.usage(self.used, self.model.context_window);
+        if let Some(tokens) = measured {
+            self.events.usage(tokens, self.model.context_window);
+        }
         Ok(calls)
     }
 
@@ -209,7 +193,7 @@ impl Turn<'_> {
                     Output::default()
                 };
                 match boundary.and_then(|after| {
-                    responses::handoff(self.settings, self.model, &self.log.borrow(), after, &out)
+                    responses::handoff(self.model, &self.log.borrow(), after, &out)
                 }) {
                     Ok(handoff) => compact = Some(handoff),
                     Err(e) => {
@@ -304,16 +288,9 @@ impl Turn<'_> {
         };
         let item =
             json!({"type":"function_call_output","call_id":call.item["call_id"],"output":output});
-        self.used = self
-            .used
-            .saturating_add(responses::estimate(self.settings, &item));
-        if !last {
-            self.events.usage(self.used, self.model.context_window);
-        }
         let data = Item {
             item,
-            context: last
-                .then(|| StepUsage::with_footer(step, self.used, self.model.context_window)),
+            context: last.then(|| responses::step_footer(&log, self.model, step)),
             terminal_id: call.terminal_id,
             exit_code: out.code,
             spill_path: out.spill.map(|spill| spill.path),

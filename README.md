@@ -78,7 +78,8 @@ If a queued prompt cannot start, the server sends a `notice` and keeps the queue
 
 - **Timeout:** 120 seconds by default; positive fractions are allowed. Timeout and cancellation terminate the process group and preserve partial output. Background jobs can survive normal Bash exit. Redirect their output, save their PIDs and clean them up. Use `wait` for work that must finish within a call.
 - **Output:** The model and terminal receive combined stdout and stderr at completion. Above `max_inline_bytes` (default 32 KiB), they see the head, tail, byte counts and a private log path. Logs contain at most the first 32 MiB of raw output. `0` suppresses the preview, not diagnostics or the log path. Displayed text escapes NUL and replaces invalid UTF-8.
-- **Steps:** One prompt is a step. Each model response, including all its tool results, is another. Before each request the model sees an estimate of context usage, e.g. `[step=2 | ctx≈42100/200000 (21%)]`. At 85% utilization it gets a warning, not an automatic summary.
+- **Steps:** One prompt is a step. Each model response, including all its tool results, is another. The footer always shows the last provider-reported `usage.input_tokens` against the current model's window. It starts at `[step=1 | last_ctx=0/200000 (0%)]` for a 200K window. Neither the response nor later tool results are added to the count. ACP `usage_update` reports only measured counts.
+- **Compaction:** The model is instructed to consider compacting at 85%, unless it just compacted. A handoff keeps the pre-compaction reading, e.g. `[step=48 | last_ctx=176200/200000 (88%)]`. The next reported input count shows the effect of compaction. There is no automatic summary or repeated threshold warning.
 
 To compact, print a handoff and name the last completed active step to **keep**. For example, after a prompt at step 1 and an exploratory batch at step 2:
 
@@ -86,7 +87,7 @@ To compact, print a handoff and name the last completed active step to **keep**.
 {"command":"cat \"$AGENT_SCRATCH/handoff.txt\"","compact_after":1,"max_inline_bytes":65536}
 ```
 
-This retains the prompt and replaces the exploration with combined output and any media. Use `2` to retain the batch as well, or `0` to replace all active history, including the request. Invalid boundaries are rejected before Bash runs. The command must exit 0, its complete output must fit the inline budget, and the new context must leave at least 10% headroom. On failure, history is preserved and the tool reports the reason instead of returning command output or media. Success skips the rest of the batch.
+This retains the prompt and replaces the exploration with combined output and any media. Use `2` to retain the batch as well, or `0` to replace all active history, including the request. Invalid boundaries are rejected before Bash runs. The command must exit 0, its complete output must fit the inline budget, and the new context must leave at least 10% estimated headroom. Only this check uses a local estimate; it makes no extra API calls. On failure, history is preserved and the tool reports the reason instead of returning command output or media. Success skips the rest of the batch.
 
 ## MCP from Bash
 
