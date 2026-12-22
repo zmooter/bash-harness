@@ -23,10 +23,10 @@ Six principles guide the architecture:
 
 ## 2. Scope & Non-Goals
 
-- **Interface**: ACP v2 over stdio (`NDJSON`) is the sole external interface. ACP v1, interactive REPLs, and standalone CLI modes are out of scope.
+- **Interface**: ACP v2 over stdio (`NDJSON`) is the agent interface. ACP v1, interactive REPLs, and standalone agent CLI modes are out of scope. The same binary provides a session-local MCP client for Bash.
 - **Model API**: OpenAI **Responses API** only (configurable `base_url` for any Responses-compatible endpoint). Multi-provider translation layers are out of scope.
 - **Single-session server**: Subagent spawning and multi-agent orchestration are intentionally left to a higher-level ACP client or orchestrator.
-- **No permissions / no MCP**: No `session/request_permission` prompts, no client `fs/*` or client-executed terminals, and no MCP server hosting.
+- **No permission prompts or MCP hosting**: No `session/request_permission` prompts, client `fs/*`, client-executed terminals, or MCP server hosting. Clients are trusted to supply MCP server definitions.
 
 ---
 
@@ -86,6 +86,8 @@ The server speaks **ACP v2** exclusively (rejecting v1 handshakes) and maps harn
 ## 5. The `bash` Tool & Execution Model
 
 The LLM sees a single function tool: `bash(command, timeout_sec?)`.
+
+When the client supplies allowed MCP servers, the harness adds a discovery hint and puts `mcp` on the shell's `PATH`. The `mcp-cli` crate handles CLI requests over a private Unix socket and uses `rmcp` to connect lazily over stdio or Streamable HTTP. The session owns the broker, not any individual Bash process. Closing or switching sessions drops its connections. Server definitions are supplied anew on resume and fork, never copied to the ledger. MCP schemas and server instructions are not added to the model's prompt; discovery and results flow through ordinary Bash output.
 
 - **Pure stateless execution**: Each call runs a fresh `bash -c <command>` in the session's `cwd` with `/dev/null` on stdin and its own process group. There is no persistent shell—what appears in the tool call is literally what runs. If the model wants reusable environment setup, it can keep a script in `$AGENT_SCRATCH` and source it explicitly.
 - **Serial execution & process lifecycle**: Multiple `bash` tool calls emitted in one model turn always run **serially** in emitted order (avoiding workspace races and keeping compaction and context headroom deterministic). If an earlier call commits compaction or triggers turn cancellation, any remaining calls in that turn are skipped and marked cancelled in ACP. Intentionally detached background processes may outlive a normally exiting command; timeouts and cancellations tear down the call's process group cleanly.

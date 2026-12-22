@@ -12,7 +12,7 @@ Build with a current stable Rust toolchain and Bash on `PATH`:
 cargo build --release --locked
 ```
 
-Configure an ACP v2 client to launch `target/release/bash-harness` with the environment below. Set `OPENAI_API_KEY` through the client's secret or environment settings. Standard input and output are exclusively newline-delimited JSON-RPC 2.0. No independent CLI or REPL is provided.
+Configure an ACP v2 client to launch `target/release/bash-harness` with the environment below. Set `OPENAI_API_KEY` through the client's secret or environment settings. In server mode, standard input and output are exclusively newline-delimited JSON-RPC 2.0. The same executable provides the session's `mcp` command; there is no agent REPL.
 
 | Environment | Default | Meaning |
 | --- | --- | --- |
@@ -25,6 +25,7 @@ Configure an ACP v2 client to launch `target/release/bash-harness` with the envi
 | `AGENT_EFFORT` | `medium` if supported, else first effort | Initial reasoning effort for the first model. |
 | `AGENT_INLINE_BYTES` | `32768` | Per-command combined output preview size. Full overflow is saved under `spills/`. |
 | `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded size per attachment. |
+| `AGENT_MCP_ALLOW` | unset (all) | Comma-separated exact MCP server names. An empty value disables all servers. |
 
 Example model list for a compatible endpoint:
 
@@ -38,9 +39,37 @@ Text is always enabled. Only declare media supported by the endpoint for both pr
 
 HTTPS uses the operating system's trusted roots. Use separate `AGENT_STATE_DIR` values to keep sessions and media isolated across endpoints.
 
-## ACP exchange
+## MCP from Bash
 
-The harness accepts but ignores client-supplied `mcpServers` lists. It does not connect to those servers or expose their tools. Prompt text passes through unchanged, and Bash inherits the server environment.
+**Only accept sessions from trusted clients.** By default the client can supply executable commands and HTTP endpoints. `AGENT_MCP_ALLOW=docs,search` filters by name, not executable or URL. It is not a sandbox. Stdio servers run as the harness user in the session working directory. Their environment inherits the harness environment except `OPENAI_API_KEY` and `AGENT_MCP_SOCKET`, plus overrides from the client. Bash still inherits the harness environment.
+
+Pass `mcpServers` on `session/new`, `session/resume` or `session/fork`. Supported transports are `stdio` (absolute executable path) and `http` (Streamable HTTP). Example session parameters:
+
+```json
+{
+  "cwd": "/absolute/workspace",
+  "mcpServers": [
+    {"type":"stdio", "name":"docs", "command":"/opt/bin/docs-server", "args":["--stdio"], "env":[]},
+    {"type":"http", "name":"search", "url":"https://example.org/mcp", "headers":[]}
+  ]
+}
+```
+
+When there are allowed servers, Bash receives an `mcp` command on `PATH` (equivalent to `bash-harness mcp`) and `AGENT_MCP_SOCKET`. Within a Bash call:
+
+```sh
+mcp list
+mcp tools docs
+mcp describe docs lookup
+mcp call docs lookup '{"topic":"installation"}'
+printf '%s' '{"query":"example"}' | mcp call search find -
+```
+
+Output is JSON. `call` takes an object (default `{}`) and prints the MCP result, including `content` and any `structuredContent`. A tool result with `isError: true` is printed with exit status 1. Connection and protocol errors go to stderr with a nonzero status. Bash's normal output limits, spill files and cancellation apply.
+
+`list` does not connect. The first `tools`, `describe` or `call` initializes that server. Connections persist across Bash commands until the session closes or switches. Definitions and live connections are not stored in the ledger: supply them again on resume or fork. The harness adds only a CLI discovery hint, not server instructions or schemas. Client prompt text passes through unchanged.
+
+## ACP exchange
 
 The wire format targets the ACP v2 preview in `agent-client-protocol-schema` 1.26.0. Example client lines, substituting an existing absolute working directory and the returned session ID:
 
@@ -60,8 +89,8 @@ Context telemetry uses provider usage when available and estimates newly appende
 ## Validate
 
 ```sh
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 Integration tests launch the actual server and use a local mock SSE endpoint, disposable state directories and real Bash processes. No provider credentials are needed.

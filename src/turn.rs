@@ -51,7 +51,12 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(settings: Rc<Settings>, log: SharedLog, events: Events) -> Self {
+    pub fn start(
+        settings: Rc<Settings>,
+        log: SharedLog,
+        events: Events,
+        mcp: Option<mcp_cli::Environment>,
+    ) -> Self {
         let control = Control::default();
         let handle = control.clone();
         let done = async move {
@@ -59,6 +64,7 @@ impl Worker {
                 settings: &settings,
                 log: &log,
                 events: &events,
+                mcp,
                 control: handle,
                 usage: Value::Null,
                 used: 0,
@@ -94,6 +100,7 @@ struct Turn<'a> {
     settings: &'a Settings,
     log: &'a SharedLog,
     events: &'a Events,
+    mcp: Option<mcp_cli::Environment>,
     control: Control,
     usage: Value,
     used: usize,
@@ -105,7 +112,7 @@ impl Turn<'_> {
         let model = self.settings.model(&config)?;
         let turn = self.log.borrow().turn;
         loop {
-            let body = responses::request(self.settings, &self.log.borrow())?;
+            let body = responses::request(self.settings, &self.log.borrow(), self.mcp.is_some())?;
             let response = tokio::select! {
                 biased;
                 _ = self.control.cancel.cancelled() => return Ok("cancelled"),
@@ -240,7 +247,7 @@ impl Turn<'_> {
             }
         };
         let result = invocation
-            .run(self.settings, model, args, self.events)
+            .run(self.settings, model, args, self.events, self.mcp.as_ref())
             .await;
         *self.control.target.borrow_mut() = None;
         result.unwrap_or_else(|e| Output::error(format!("bash error: {e}")))

@@ -109,6 +109,7 @@ impl Invocation {
         model: &Model,
         args: Value,
         events: &Events,
+        mcp: Option<&mcp_cli::Environment>,
     ) -> Result<Output> {
         let args: Args = serde_json::from_value(args)?;
         let limit = args
@@ -124,7 +125,12 @@ impl Invocation {
         let control = temp.path().join("compact");
         fs::create_dir(&media_dir)?;
         let start = Instant::now();
-        let mut child = Command::new("bash")
+        let mut command = Command::new("bash");
+        command.env_remove("AGENT_MCP_SOCKET");
+        if let Some(mcp) = mcp {
+            mcp.apply(&mut command);
+        }
+        let mut child = command
             .arg("-c")
             .arg(args.command)
             .current_dir(&self.cwd)

@@ -16,6 +16,29 @@ const WAIT: Duration = Duration::from_secs(6);
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
 
+fn read_post(stream: &mut TcpStream, path: &str) -> (Vec<String>, Value) {
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    assert!(first.starts_with(&format!("POST {path} ")), "{first}");
+    let headers: Vec<_> = reader
+        .by_ref()
+        .lines()
+        .map(|line| line.unwrap().to_lowercase())
+        .take_while(|line| !line.is_empty())
+        .collect();
+    let len = headers
+        .iter()
+        .find_map(|s| s.strip_prefix("content-length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes).unwrap();
+    (headers, serde_json::from_slice(&bytes).unwrap())
+}
+
 struct Harness {
     child: Child,
     lines: Receiver<Value>,
@@ -33,8 +56,17 @@ impl Drop for Harness {
 
 impl Harness {
     fn launch(root: &Path) -> Self {
+        Self::launch_with_mcp(root, None)
+    }
+
+    fn launch_with_mcp(root: &Path, allow: Option<&str>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_bash-harness"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bash-harness"));
+        command.env_remove("AGENT_MCP_ALLOW");
+        if let Some(names) = allow {
+            command.env("AGENT_MCP_ALLOW", names);
+        }
+        let mut child = command
             .env("AGENT_STATE_DIR", root)
             .env("AGENT_INLINE_BYTES", "512")
             .env("AGENT_CONTEXT_WINDOW", "10000")
@@ -71,27 +103,9 @@ impl Harness {
                     continue;
                 };
                 stream.set_nonblocking(false).unwrap();
-                stream.set_read_timeout(Some(WAIT)).unwrap();
-                let mut reader = BufReader::new(stream);
-                let mut first = String::new();
-                reader.read_line(&mut first).unwrap();
-                assert!(first.starts_with("POST /v1/responses "));
-                let mut len = 0;
-                for line in reader.by_ref().lines() {
-                    let line = line.unwrap().to_lowercase();
-                    if line.is_empty() {
-                        break;
-                    }
-                    if let Some(s) = line.strip_prefix("content-length: ") {
-                        len = s.parse().unwrap();
-                    }
-                }
-                let mut bytes = vec![0; len];
-                reader.read_exact(&mut bytes).unwrap();
-                if tx
-                    .send((serde_json::from_slice(&bytes).unwrap(), reader.into_inner()))
-                    .is_err()
-                {
+                let mut stream = stream;
+                let (_, body) = read_post(&mut stream, "/v1/responses");
+                if tx.send((body, stream)).is_err() {
                     break;
                 }
             }
@@ -224,19 +238,168 @@ fn model_switch_updates_and_enforces_reasoning_options() {
 }
 
 #[test]
-fn ignores_client_mcp_servers_on_new_and_resume() {
+fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
     let root = tempdir().unwrap();
     let mut h = Harness::launch(root.path());
-    let options = json!({"cwd":root.path(), "mcpServers":[{
-        "name":"example", "type":"http", "url":"https://example.invalid/mcp", "headers":[]
+    let script = r#"
+        echo $$ >> starts
+        count=0
+        while IFS= read -r line; do
+            [[ $line =~ \"id\":([0-9]+) ]] || continue
+            id=${BASH_REMATCH[1]}
+            case "$line" in
+              *'"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"demo","version":"1"},"instructions":"PRIVATE_GUIDANCE"}' ;;
+              *'"tools/list"'*) result='{"tools":[{"name":"count","inputSchema":{"type":"object"}}]}' ;;
+              *'"tools/call"'*)
+                ((count++))
+                result=$(printf '{"content":[{"type":"text","text":"%s-%d"}]}' "$PREFIX" "$count") ;;
+              *) exit 2 ;;
+            esac
+            printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+        done
+    "#;
+    let options = json!({"cwd":root.path(),"mcpServers":[{
+        "type":"stdio","name":"demo","command":"/bin/bash","args":["-c",script],
+        "env":[{"name":"PREFIX","value":"seen"}]
     }]});
-    h.sid = h.rpc("session/new", options.clone())["sessionId"].clone();
-    h.rpc("session/close", json!({}));
-    h.rpc("session/resume", options);
-    h.prompt("hello");
-    let body = h.end();
+    h.sid = h.rpc("session/new", options)["sessionId"].clone();
+    h.prompt("discover");
+    let body = h.respond(json!([call(
+        "list",
+        "mcp list; echo $AGENT_MCP_SOCKET > socket"
+    )]));
     assert_eq!(body["tools"].as_array().unwrap().len(), 1);
     assert_eq!(body["tools"][0]["name"], "bash");
+    assert!(body["instructions"].as_str().unwrap().contains("mcp list"));
+    assert!(!body.to_string().contains("PREFIX"));
+    let list = h.end();
+    assert!(
+        list["input"][2]["output"]
+            .as_str()
+            .unwrap()
+            .contains(r#"["demo"]"#)
+    );
+    assert!(!root.path().join("starts").exists());
+    let socket = fs::read_to_string(root.path().join("socket")).unwrap();
+    h.prompt("use");
+    h.respond(json!([
+        call(
+            "a",
+            "mcp tools demo && mcp describe demo count && mcp call demo count > first"
+        ),
+        call("b", "echo '{}' | mcp call demo count - > second")
+    ]));
+    let body = h.end();
+    assert!(body.to_string().contains("inputSchema"));
+    assert!(!body.to_string().contains("PRIVATE_GUIDANCE"));
+    for (file, expected) in [("first", "seen-1"), ("second", "seen-2")] {
+        let result: Value =
+            serde_json::from_slice(&fs::read(root.path().join(file)).unwrap()).unwrap();
+        assert_eq!(result["content"][0]["text"], expected);
+    }
+    let pid = fs::read_to_string(root.path().join("starts")).unwrap();
+    let process = format!("/proc/{}", pid.trim().parse::<u32>().unwrap());
+    assert!(Path::new(&process).exists());
+    h.rpc("session/close", json!({}));
+    assert!(!Path::new(&process).exists());
+    assert!(!Path::new(socket.trim()).exists());
+    h.rpc("session/resume", json!({"cwd":root.path()}));
+    h.prompt("no servers");
+    assert!(
+        !h.end()["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("mcp list")
+    );
+}
+
+#[test]
+fn mcp_http_passes_headers_and_arguments_and_reports_tool_errors() {
+    let root = tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let mut h = Harness::new(root.path());
+    h.rpc("session/close", json!({}));
+    h.rpc(
+        "session/resume",
+        json!({"cwd":root.path(), "mcpServers":[{
+            "type":"http", "name":"local", "url":url,
+            "headers":[{"name":"X-Example","value":"fixture"}]
+        }]}),
+    );
+    let mock = thread::spawn(move || {
+        for method in ["initialize", "notifications/initialized", "tools/call"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (headers, req) = read_post(&mut stream, "/mcp");
+            assert!(headers.iter().any(|s| s == "x-example: fixture"));
+            assert_eq!(req["method"], method);
+            let result = match method {
+                "initialize" => {
+                    json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"local","version":"1"}})
+                }
+                "notifications/initialized" => {
+                    write!(
+                        stream,
+                        "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    .unwrap();
+                    continue;
+                }
+                _ => {
+                    assert_eq!(req["params"]["name"], "lookup");
+                    assert_eq!(req["params"]["arguments"], json!({"id":42}));
+                    json!({"content":[{"type":"text","text":"not found"}],"isError":true})
+                }
+            };
+            let body = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
+            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    h.prompt("lookup");
+    h.respond(json!([call(
+        "http",
+        r#"mcp call local lookup '{"id":42}'"#
+    )]));
+    let body = h.end();
+    let output = body["input"][2]["output"].as_str().unwrap();
+    assert!(
+        output.contains("not found") && output.contains("exit=1"),
+        "{output}"
+    );
+    mock.join().unwrap();
+}
+
+#[test]
+fn mcp_filters_servers_and_rejects_ambiguous_or_unsupported_definitions() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::launch_with_mcp(root.path(), Some("allowed, other"));
+    let allowed = json!({"type":"http","name":"allowed","url":"https://example.invalid/mcp"});
+    for bad in [
+        json!([allowed, allowed]),
+        json!([{"type":"stdio","name":"allowed","command":"relative"}]),
+        json!([{"type":"unknown","name":"allowed"}]),
+    ] {
+        assert_eq!(
+            h.raw("session/new", json!({"cwd":root.path(),"mcpServers":bad}))["error"]["code"],
+            -32602
+        );
+    }
+    h.sid = h.rpc(
+        "session/new",
+        json!({"cwd":root.path(),"mcpServers":[allowed,
+            {"type":"stdio","name":"hidden","command":"/bin/bash","args":["-c","touch started"]}
+        ]}),
+    )["sessionId"]
+        .clone();
+    h.prompt("list");
+    h.respond(json!([call("check", "mcp list; mcp tools hidden")]));
+    let body = h.end();
+    let output = body["input"][2]["output"].as_str().unwrap();
+    assert!(
+        output.contains(r#"["allowed"]"#) && output.contains("disabled MCP server"),
+        "{output}"
+    );
+    assert!(!root.path().join("started").exists());
 }
 
 #[test]

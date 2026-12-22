@@ -16,7 +16,12 @@ const INSTRUCTIONS: &str = r#"Your only tool is bash. Each bash -c runs fresh in
 Context is append-only. Watch turn=tN and ctx= in tool results. To compact, print your handoff summary to stdout and exit 0 in the same call as: touch "$AGENT_COMPACT" (clear all active history) or echo tN > "$AGENT_COMPACT" (keep turns before tN). The handoff replaces the removed tail; remaining calls are skipped. Prior history is readable at "$AGENT_SESSION".
 Copy supported images, audio or video to "$AGENT_MEDIA/" to inspect them. For documents such as PDFs extract text or render pages to images with bash tools first."#;
 
-pub fn request(settings: &Settings, log: &Ledger) -> Result<Value> {
+pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
+    let mut instructions = INSTRUCTIONS.to_owned();
+    if mcp {
+        instructions
+            .push_str("\nUse `mcp list` and `mcp --help` in Bash to discover and call MCP tools.");
+    }
     let model = settings.model(&log.config)?;
     let input = log
         .active
@@ -26,7 +31,7 @@ pub fn request(settings: &Settings, log: &Ledger) -> Result<Value> {
     Ok(json!({
         "model":model.id,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
         "prompt_cache_key":log.id,"reasoning":{"effort":log.config.effort,"summary":"auto"},
-        "instructions":INSTRUCTIONS,"input":input,
+        "instructions":instructions,"input":input,
         "tools":[{"type":"function","name":"bash","description":"Execute a fresh bash -c command.","strict":false,
             "parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_sec":{"type":"number","exclusiveMinimum":0}},"required":["command"],"additionalProperties":false}}]
     }))

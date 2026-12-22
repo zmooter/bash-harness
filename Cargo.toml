@@ -1,3 +1,10 @@
+[workspace]
+members = ["crates/mcp-cli"]
+resolver = "3"
+
+[workspace.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+
 [package]
 name = "bash-harness"
 version = "0.1.0"
@@ -9,7 +16,8 @@ anyhow = "1"
 base64 = "0.22"
 futures-util = "0.3"
 nix = { version = "0.30", features = ["signal", "process"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
+mcp-cli = { path = "crates/mcp-cli" }
+reqwest.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"

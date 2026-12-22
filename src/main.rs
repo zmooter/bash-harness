@@ -1,5 +1,6 @@
 mod config;
 mod ledger;
+mod mcp;
 mod media;
 mod responses;
 mod shell;
@@ -33,6 +34,7 @@ struct Server {
     initialized: bool,
     rewind: bool,
     session: Option<SharedLog>,
+    broker: Option<mcp_cli::Broker>,
     worker: Option<Worker>,
 }
 
@@ -67,14 +69,13 @@ impl Server {
             .ok_or_else(|| v2::Error::session_not_found(sid).into())
     }
 
-    fn open(&mut self, method: &str, p: &Value) -> Result<Value> {
+    async fn open(&mut self, method: &str, p: &Value) -> Result<Value> {
         ensure!(self.worker.is_none(), "session busy");
-        // Accept client-provided MCP server lists without starting any servers.
+        let servers = mcp::servers(&p["mcpServers"])?;
         ensure!(
-            (p["mcpServers"].is_null() || p["mcpServers"].is_array())
-                && ["additionalDirectories", "configOptions"]
-                    .iter()
-                    .all(|&key| p[key].is_null() || p[key].as_array().is_some_and(Vec::is_empty))
+            ["additionalDirectories", "configOptions"]
+                .iter()
+                .all(|&key| p[key].is_null() || p[key].as_array().is_some_and(Vec::is_empty))
                 && p["systemPrompt"].is_null(),
             "unsupported session options"
         );
@@ -119,6 +120,15 @@ impl Server {
             }
             _ => unreachable!(),
         };
+        let broker = if servers.is_empty() {
+            None
+        } else {
+            Some(mcp_cli::Broker::start(
+                servers,
+                &log.cwd,
+                &std::env::current_exe()?,
+            )?)
+        };
         let events = self.events(&log);
         for notice in log.notices.drain(..) {
             events.notice(&notice);
@@ -130,6 +140,8 @@ impl Server {
         if method != "session/resume" {
             result["sessionId"] = log.id.clone().into();
         }
+        self.close().await?;
+        self.broker = broker;
         self.session = Some(Rc::new(RefCell::new(log)));
         Ok(result)
     }
@@ -144,7 +156,8 @@ impl Server {
             }
             events
         };
-        self.worker = Some(Worker::start(self.settings.clone(), log, events));
+        let mcp = self.broker.as_ref().map(mcp_cli::Broker::environment);
+        self.worker = Some(Worker::start(self.settings.clone(), log, events, mcp));
         Ok(())
     }
 
@@ -193,6 +206,9 @@ impl Server {
             worker.control.cancel.cancel();
             worker.done.await?;
         }
+        if let Some(broker) = self.broker.take() {
+            broker.shutdown().await;
+        }
         self.session = None;
         Ok(())
     }
@@ -210,12 +226,13 @@ impl Server {
             }
             return Ok(
                 json!({"protocolVersion":2,"info":{"name":"bash-harness","version":env!("CARGO_PKG_VERSION")},
-                "capabilities":{"session":{"prompt":caps,"delete":{},"fork":{},"title":{}}}}),
+                "capabilities":{"session":{"prompt":caps,"delete":{},"fork":{},"title":{},
+                    "mcp":{"stdio":{},"http":{}}}}}),
             );
         }
         ensure!(self.initialized, "initialize ACP v2 first");
         match method {
-            "session/new" | "session/fork" | "session/resume" => return self.open(method, p),
+            "session/new" | "session/fork" | "session/resume" => return self.open(method, p).await,
             "session/list" => {
                 let filter: v2::ListSessionsRequest = serde_json::from_value(p.clone())?;
                 return Ledger::list(
@@ -383,13 +400,24 @@ fn error(id: Value, error: v2::Error) {
     send(json!({"jsonrpc":"2.0","id":id,"error":error}));
 }
 
+fn main() -> Result<std::process::ExitCode> {
+    let mut args = std::env::args();
+    let executable = PathBuf::from(args.next().unwrap_or_default());
+    if executable.file_name().is_some_and(|s| s == "mcp") || args.next().as_deref() == Some("mcp") {
+        return mcp_cli::cli(&args.collect::<Vec<_>>());
+    }
+    serve()?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+async fn serve() -> Result<()> {
     let mut server = Server {
         settings: Rc::new(Settings::load()?),
         initialized: false,
         rewind: false,
         session: None,
+        broker: None,
         worker: None,
     };
     let (tx, mut rx) = mpsc::channel(32);
