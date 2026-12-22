@@ -916,6 +916,14 @@ fn streams_serial_tools_media_and_durable_fifo() {
     let first_result = input[4]["output"].as_str().unwrap();
     assert!(first_result.contains("full output:") && first_result.contains("[exit=0 |"));
     assert!(!first_result.contains("ctx=") && !first_result.contains("CONTEXT NEAR LIMIT"));
+    assert!(
+        input[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[image/png, ")
+    );
+    let media_label = input[5]["output"][1]["text"].as_str().unwrap();
+    assert!(media_label.starts_with("[test.png | image/png, ") && media_label.ends_with(".png]"));
     assert_eq!(input[5]["output"][2], input[0]["content"][1]);
     let text = input[5]["output"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("ok\n") && text.contains("[exit=0 |"));
@@ -1227,6 +1235,12 @@ fn compaction_checks_headroom_and_reseeds_with_media() {
     assert_eq!(
         fresh["input"][0]["content"][0]["text"],
         "Handoff from step 4:\nfresh\n"
+    );
+    assert!(
+        fresh["input"][0]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[new.png | image/png, ")
     );
     assert_eq!(
         fresh["input"][0]["content"][2],

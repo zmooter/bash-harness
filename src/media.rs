@@ -62,6 +62,7 @@ fn store(
     model: &Model,
     (ext, mime): (&str, &str),
     bytes: &[u8],
+    label: Option<&str>,
 ) -> Result<[Value; 2]> {
     let kind = mime.split_once('/').unwrap().0;
     ensure!(
@@ -91,10 +92,15 @@ fn store(
         "audio" => json!({"type":"input_audio","input_audio":{"data":uri,"format":ext}}),
         _ => json!({"type":"input_video","video_url":uri}),
     };
-    Ok([
-        json!({"type":"input_text","text":format!("[{mime}, {} bytes: {}]", bytes.len(), path.display())}),
-        part,
-    ])
+    let text = match label {
+        Some(label) => format!(
+            "[{label} | {mime}, {} bytes: {}]",
+            bytes.len(),
+            path.display()
+        ),
+        None => format!("[{mime}, {} bytes: {}]", bytes.len(), path.display()),
+    };
+    Ok([json!({"type":"input_text","text":text}), part])
 }
 
 pub fn prompt(settings: &Settings, model: &Model, blocks: &[Value]) -> Result<Value> {
@@ -123,7 +129,7 @@ pub fn prompt(settings: &Settings, model: &Model, blocks: &[Value]) -> Result<Va
                     data.len() <= settings.media_bytes.div_ceil(3).saturating_mul(4),
                     "media too large"
                 );
-                parts.extend(store(settings, model, format, &B64.decode(data)?)?);
+                parts.extend(store(settings, model, format, &B64.decode(data)?, None)?);
             }
             kind => bail!("unsupported block: {kind}; render documents to images or use bash"),
         }
@@ -162,7 +168,13 @@ pub fn collect(
                 "reduce file to {} bytes or less",
                 settings.media_bytes
             );
-            store(settings, model, format, &fs::read(&path)?)
+            store(
+                settings,
+                model,
+                format,
+                &fs::read(&path)?,
+                Some(&name.to_string_lossy()),
+            )
         };
         match ingest() {
             Ok(data) => parts.extend(data),
