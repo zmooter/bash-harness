@@ -55,21 +55,22 @@ impl Drop for Harness {
 
 impl Harness {
     fn launch(root: &Path) -> Self {
-        Self::launch_with_mcp(root, None)
+        Self::launch_with_env(root, &[])
     }
 
-    fn launch_with_mcp(root: &Path, allow: Option<&str>) -> Self {
-        Self::launch_with(root, allow, json!({"session":{"rewind":{}}}))
+    fn launch_with_env(root: &Path, env: &[(&str, &str)]) -> Self {
+        Self::launch_with(root, env, json!({"session":{"rewind":{}}}))
     }
 
-    fn launch_with(root: &Path, allow: Option<&str>, capabilities: Value) -> Self {
+    fn launch_with(root: &Path, env: &[(&str, &str)], capabilities: Value) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_bash-harness"));
-        command.env_remove("AGENT_MCP_ALLOW");
-        if let Some(names) = allow {
-            command.env("AGENT_MCP_ALLOW", names);
-        }
         let mut child = command
+            .env("HOME", root)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("AGENT_PROJECT_INSTRUCTIONS")
+            .env_remove("AGENT_MCP_ALLOW")
+            .envs(env.iter().copied())
             .env("AGENT_STATE_DIR", root)
             .env(
                 "OPENAI_BASE_URL",
@@ -238,6 +239,148 @@ fn call_with(name: &str, args: Value) -> Value {
 }
 
 #[test]
+fn guidance_is_scoped_and_pinned_across_session_history() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let global = home.join(".config/bash-harness/AGENTS.md");
+    let repo = home.join("worktree");
+    let cwd = repo.join("src/app");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    fs::create_dir_all(cwd.join("child")).unwrap();
+    fs::write(&global, "personal defaults").unwrap();
+    fs::write(home.join("AGENTS.md"), "outside repo").unwrap();
+    fs::write(repo.join(".git"), "gitdir: /elsewhere").unwrap();
+    fs::write(repo.join("AGENTS.md"), "repo conventions").unwrap();
+    fs::write(repo.join("src/AGENTS.md"), "source rules").unwrap();
+    fs::write(cwd.join("AGENTS.md"), "local rules").unwrap();
+    fs::write(cwd.join("child/AGENTS.md"), "below cwd").unwrap();
+
+    let mut h = Harness::launch(home);
+    h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
+    fs::remove_file(global).unwrap();
+    fs::write(cwd.join("AGENTS.md"), "changed rules").unwrap();
+    h.prompt("first");
+    let first = h.end();
+    let guidance = first["instructions"].as_str().unwrap();
+    let mut rest = guidance;
+    for text in [
+        "personal defaults",
+        "repo conventions",
+        "source rules",
+        "local rules",
+    ] {
+        rest = rest.split_once(text).unwrap().1;
+    }
+    for text in ["outside repo", "below cwd", "changed rules"] {
+        assert!(!guidance.contains(text));
+    }
+    assert!(guidance.contains(cwd.join("AGENTS.md").to_str().unwrap()));
+    assert!(!first["input"].to_string().contains("local rules"));
+
+    h.rpc("session/close", json!({}));
+    h.rpc("session/resume", json!({}));
+    h.prompt("remove");
+    let cursor = h.updates.last().unwrap()["cursorId"].clone();
+    assert_eq!(h.end()["instructions"], guidance);
+    h.rpc("session/rewind", json!({"cursorId":cursor}));
+    h.sid = h.rpc("session/fork", json!({"cwd":home}))["sessionId"].clone();
+    h.prompt("compact");
+    let fork = h.respond(json!([call_with(
+        "reset",
+        json!({"command":"echo summary", "compact_after":0})
+    )]));
+    assert_eq!(fork["instructions"], guidance);
+    let reset = h.end();
+    assert_eq!(reset["input"].as_array().unwrap().len(), 1);
+    assert_eq!(reset["instructions"], guidance);
+
+    h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
+    h.prompt("new session");
+    let updated = h.end();
+    let instructions = updated["instructions"].as_str().unwrap();
+    assert!(instructions.contains("changed rules"));
+    assert!(!instructions.contains("personal defaults"));
+}
+
+#[test]
+fn guidance_outside_git_is_local_and_project_loading_can_be_disabled() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let cwd = home.join("work");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(home.join("AGENTS.md"), "unrelated rules").unwrap();
+    fs::write(cwd.join("AGENTS.md"), "workspace rules").unwrap();
+    let mut h = Harness::launch(home);
+    h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
+    h.prompt("outside git");
+    let body = h.end();
+    let instructions = body["instructions"].as_str().unwrap();
+    assert!(instructions.contains("workspace rules"));
+    assert!(!instructions.contains("unrelated rules"));
+
+    let config = home.join("config");
+    fs::create_dir_all(config.join("bash-harness")).unwrap();
+    fs::write(config.join("bash-harness/AGENTS.md"), "global rules").unwrap();
+    let mut h = Harness::launch_with_env(
+        home,
+        &[
+            ("AGENT_PROJECT_INSTRUCTIONS", "0"),
+            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
+        ],
+    );
+    h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
+    h.prompt("global only");
+    let body = h.end();
+    let instructions = body["instructions"].as_str().unwrap();
+    assert!(instructions.contains("global rules"));
+    assert!(!instructions.contains("workspace rules"));
+}
+
+#[test]
+fn guidance_counts_toward_initial_usage_and_full_compaction_headroom() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("AGENTS.md"), "x".repeat(24_000)).unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("start");
+    let first = h.respond(json!([call_with(
+        "reset",
+        json!({"command":"printf '%03000d' 0", "compact_after":0})
+    )]));
+    assert!(message_status(&first["input"][0]).contains("CONTEXT NEAR LIMIT"));
+    assert!(
+        h.end()["input"][2]["output"]
+            .as_str()
+            .unwrap()
+            .contains("too large")
+    );
+}
+
+#[test]
+fn invalid_guidance_does_not_publish_a_partial_session() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let cwd = root.join("project");
+    fs::create_dir_all(cwd.join(".git")).unwrap();
+    let path = cwd.join("AGENTS.md");
+    let mut h = Harness::launch(root);
+    for bytes in [vec![0xff], vec![b'x'; 65537]] {
+        fs::write(&path, bytes).unwrap();
+        let reply = h.raw("session/new", json!({"cwd":cwd}));
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("AGENTS.md")
+        );
+    }
+    fs::remove_file(&path).unwrap();
+    fs::write(root.join("outside"), "not project guidance").unwrap();
+    std::os::unix::fs::symlink("../outside", path).unwrap();
+    assert!(h.raw("session/new", json!({"cwd":cwd}))["error"].is_object());
+    assert_eq!(h.rpc("session/list", json!({}))["sessions"], json!([]));
+}
+
+#[test]
 fn model_switch_updates_and_enforces_reasoning_options() {
     let root = tempdir().unwrap();
     let mut h = Harness::new(root.path());
@@ -394,7 +537,7 @@ fn mcp_http_passes_headers_and_arguments_and_reports_tool_errors() {
 #[test]
 fn mcp_filters_servers_and_rejects_ambiguous_or_unsupported_definitions() {
     let root = tempdir().unwrap();
-    let mut h = Harness::launch_with_mcp(root.path(), Some("allowed, other"));
+    let mut h = Harness::launch_with_env(root.path(), &[("AGENT_MCP_ALLOW", "allowed, other")]);
     let allowed = json!({"type":"http","name":"allowed","url":"https://example.invalid/mcp"});
     for bad in [
         json!([allowed, allowed]),
@@ -669,7 +812,7 @@ fn streams_serial_tools_media_and_durable_fifo() {
 fn cursor_updates_follow_client_capabilities_across_turns_and_replay() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let mut h = Harness::launch_with(root, None, json!({"session":{"promptSuggestions":{}}}));
+    let mut h = Harness::launch_with(root, &[], json!({"session":{"promptSuggestions":{}}}));
     h.sid = h.rpc("session/new", json!({"cwd":root}))["sessionId"].clone();
     let first = h.prompt("first");
     h.end();
@@ -699,7 +842,7 @@ fn cursor_updates_follow_client_capabilities_across_turns_and_replay() {
     );
     drop(h);
 
-    let mut h = Harness::launch_with(root, None, json!({"session":{"cursors":{}}}));
+    let mut h = Harness::launch_with(root, &[], json!({"session":{"cursors":{}}}));
     h.rpc("session/resume", replay);
     let cursor = h
         .updates

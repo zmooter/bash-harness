@@ -139,7 +139,7 @@ $AGENT_STATE_DIR/
 Because the harness targets the OpenAI Responses API exclusively, `session.jsonl` stores **verbatim Responses API items** wrapped in a thin metadata envelope, alongside a small set of session control records:
 
 - **`item` records**: Wrap a Responses API item (`message`, `reasoning`, `function_call`, `function_call_output`) with `turn` and `step` IDs, a `context` snapshot at completed boundaries, and ACP metadata (`message_id`, `cursor_id`, `idempotency_key`, `terminal_id`, `exit_code`, `spill_path`). Binary media parts reference `media://<sha256>.<ext>` rather than embedding base64 inline, keeping the JSONL small and greppable.
-- **Control records**: `meta` (session config and `cwd`), `title`, `config` (model/effort changes), `compact` (step ID, usage snapshot, cut-point and replacement seed `message`), `rewind` (permanent cursor truncation), and `turn_end` (stop reason and token usage).
+- **Control records**: `meta` (session config, `cwd`, and optional `AGENTS.md` guidance snapshot), `title`, `config` (model/effort changes), `compact` (step ID, usage snapshot, cut-point and replacement seed `message`), `rewind` (permanent cursor truncation), and `turn_end` (stop reason and token usage).
 
 ### Folding, Fork, Rewind & Recovery
 A single linear fold over `session.jsonl` produces both:
@@ -167,5 +167,7 @@ The harness communicates directly with a single stateless **Responses API** clie
 ## 10. System Prompt and Tool Schema
 
 The system prompt explains the session environment, the `step=` and `ctx=` signals, and what to preserve during compaction: outstanding requests, relevant findings, decisions, and remaining work. It adds MCP discovery instructions only when servers are available.
+
+At `session/new`, the harness appends global and project `AGENTS.md` guidance to the built-in instructions, ordered from broadest to most specific. The ledger stores the rendered text with its source paths in `meta`, outside the active step list. Resume, fork, rewind and `compact_after: 0` reuse the same guidance without consulting the filesystem. Context estimates include it when no retained usage snapshot is available. Referenced workflows are ordinary files read through Bash, not additional tools or automatically loaded prompt content.
 
 The Bash tool description explains the execution environment. Argument descriptions cover timeouts, inline output, and compaction semantics. The schema supplies numeric constraints and defaults directly from the runtime settings rather than repeating them in prose.

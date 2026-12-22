@@ -1,4 +1,5 @@
 mod config;
+mod guidance;
 mod ledger;
 mod mcp;
 mod media;

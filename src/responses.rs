@@ -83,6 +83,7 @@ pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
             "\nAccess host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.",
         );
     }
+    instructions.push_str(log.guidance());
     let model = settings.model(&log.config)?;
     let input = log
         .active
@@ -162,7 +163,8 @@ fn prefix_usage(settings: &Settings, log: &Ledger, prefix: &[usize]) -> usize {
     if let Some(context) = prefix.last().and_then(|&i| log.records[i].context()) {
         return context.used;
     }
-    prefix.iter().fold(512, |used, &i| {
+    let overhead = 512 + log.guidance().len().div_ceil(3);
+    prefix.iter().fold(overhead, |used, &i| {
         used.saturating_add(estimate(settings, &model_input(&log.records[i])))
     })
 }

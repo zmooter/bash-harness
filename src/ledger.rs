@@ -1,6 +1,6 @@
 use crate::{
     config::{Config, Settings},
-    id,
+    guidance, id,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,8 @@ pub enum Record {
     Meta {
         cwd: PathBuf,
         config: Config,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        guidance: String,
     },
     Title {
         title: String,
@@ -194,6 +196,7 @@ impl Ledger {
             prefix
         } else {
             vec![Record::Meta {
+                guidance: guidance::snapshot(settings, &cwd)?,
                 cwd,
                 config: settings.default.clone(),
             }]
@@ -291,7 +294,7 @@ impl Ledger {
         file: File,
         records: Vec<Record>,
     ) -> Result<Self> {
-        let Some(Record::Meta { cwd, config }) = records.first() else {
+        let Some(Record::Meta { cwd, config, .. }) = records.first() else {
             anyhow::bail!("missing session metadata")
         };
         let scratch = settings.root.join("scratch").join(&id);
@@ -319,6 +322,13 @@ impl Ledger {
             log.apply(rec);
         }
         Ok(log)
+    }
+
+    pub fn guidance(&self) -> &str {
+        let Record::Meta { guidance, .. } = &self.records[0] else {
+            unreachable!("fold requires session metadata")
+        };
+        guidance
     }
 
     fn apply(&mut self, rec: Record) {

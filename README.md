@@ -19,6 +19,7 @@ Configure an ACP v2 client to launch `target/release/bash-harness` with the envi
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API root; `/responses` is appended. A bare origin uses `/v1/responses`. |
 | `OPENAI_API_KEY` | unset | Bearer token. May be omitted for a local server that does not require authentication. |
 | `AGENT_STATE_DIR` | `$HOME/.local/state/bash-harness` | Private storage for sessions, scratch, shared media and spill logs. |
+| `AGENT_PROJECT_INSTRUCTIONS` | `1` | Set to `0` to skip project `AGENTS.md` discovery for new sessions. Global guidance still applies. |
 | `AGENT_MODELS` | required | Nonempty JSON list, even for one model. Set each `context_window` to match the endpoint. |
 | `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded size per attachment. |
 | `AGENT_MCP_ALLOW` | unset (all) | Comma-separated exact MCP server names. An empty value disables all servers. |
@@ -36,6 +37,34 @@ Text is always enabled. Only declare media supported by the endpoint for both pr
 Optional `audio` uses WAV or MP3 (`input_audio`), and `video` uses MP4 or WebM (`input_video` with `video_url`). Video is an extension to the ACP v2 preview and requires a compatible client and provider. Audio and video are checked by type, file signature and size, not fully decoded. Documents are not media blocks.
 
 HTTPS uses the operating system's trusted roots. Use separate `AGENT_STATE_DIR` values to keep sessions and media isolated across endpoints.
+
+## Session instructions (`AGENTS.md`)
+
+At `session/new`, the harness reads these files in order and adds their contents and source paths to the model's instructions:
+
+1. **Global:** `$XDG_CONFIG_HOME/bash-harness/AGENTS.md`, defaulting to `~/.config/bash-harness/AGENTS.md`.
+2. **Project:** `AGENTS.md` at the nearest Git root (a `.git` directory or file), then in each directory down to and including the session `cwd`. Outside Git, only `cwd/AGENTS.md` is considered for project guidance.
+
+More specific guidance takes precedence. For example, starting in `repo/backend` loads the global file, `repo/AGENTS.md`, then `repo/backend/AGENTS.md`. Changing directories in Bash does not trigger discovery. The model can read deeper files using Bash.
+
+**Start a new session to pick up edits.** The ledger stores a snapshot. Resume, rewind, fork (even with a different `cwd`) and full compaction preserve it. Sessions created without guidance stay that way.
+
+Only open trusted projects: the harness sends guidance to the model and Bash runs without a sandbox. Keep secrets out of these files. Missing files are skipped. Files must be regular UTF-8 files totaling at most 64 KiB, and project symlinks must resolve within the project. Invalid guidance fails session creation rather than silently dropping instructions.
+
+### Optional workflows
+
+You can list skills in `AGENTS.md` without a plugin or special syntax. For example:
+
+```markdown
+## Skills
+
+Read `~/.agents/skills/<skill-name>/SKILL.md` when the skill applies.
+
+- `web-search`: Search the web with the TinyFish API.
+- `council`: Confer with other models only when I explicitly ask to use the council skill.
+```
+
+The harness does not scan skill directories. The model reads the referenced files on demand through Bash, so only the index is part of the snapshot.
 
 ## Bash output and compaction
 

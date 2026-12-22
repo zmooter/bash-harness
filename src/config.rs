@@ -33,6 +33,8 @@ pub struct Config {
 
 pub struct Settings {
     pub root: PathBuf,
+    pub global_instructions: Option<PathBuf>,
+    pub project_instructions: bool,
     pub models: Vec<Model>,
     pub default: Config,
     pub media_bytes: usize,
@@ -103,7 +105,25 @@ impl Settings {
         } else {
             "/responses"
         };
+        let global_instructions = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .map(|home| home.join(".config"))
+            })
+            .map(|dir| dir.join("bash-harness/AGENTS.md"));
+        let project_instructions = match env::var_os("AGENT_PROJECT_INSTRUCTIONS") {
+            None => true,
+            Some(v) if v == "1" => true,
+            Some(v) if v == "0" => false,
+            _ => anyhow::bail!("AGENT_PROJECT_INSTRUCTIONS must be 0 or 1"),
+        };
         Ok(Self {
+            global_instructions,
+            project_instructions,
             root: fs::canonicalize(root)?,
             models,
             default: Config { model, effort },
