@@ -120,7 +120,7 @@ impl Turn<'_> {
                         self.events.notice(responses::CONTEXT_WARNING);
                     }
                 }
-                responses::request(self.settings, &log, self.mcp.is_some())?
+                responses::request(self.settings, &log)?
             };
             let response = tokio::select! {
                 biased;
@@ -150,6 +150,7 @@ impl Turn<'_> {
                             data.context = Some(StepUsage {
                                 used: self.used,
                                 size: model.context_window,
+                                footer: None,
                             });
                         }
                     }
@@ -310,7 +311,7 @@ impl Turn<'_> {
         }
         let data = Item {
             item,
-            context: last.then(|| StepUsage::with_footer(self.used, model.context_window)),
+            context: last.then(|| StepUsage::with_footer(step, self.used, model.context_window)),
             terminal_id: call.terminal_id,
             exit_code: out.code,
             spill_path: out.spill.map(|spill| spill.path),

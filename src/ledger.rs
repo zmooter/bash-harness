@@ -23,10 +23,19 @@ pub struct Submission {
     pub item: Value,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PromptPrefix {
+    pub instructions: String,
+    pub tools: Vec<Value>,
+    pub prompt_cache_key: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StepUsage {
     pub used: usize,
     pub size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub footer: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -56,8 +65,8 @@ pub enum Record {
     Meta {
         cwd: PathBuf,
         config: Config,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        guidance: String,
+        #[serde(flatten)]
+        prefix: PromptPrefix,
     },
     Title {
         title: String,
@@ -112,10 +121,10 @@ impl Record {
         }
     }
 
-    pub fn context(&self) -> Option<StepUsage> {
+    pub fn context(&self) -> Option<&StepUsage> {
         match self {
-            Self::Item { data, .. } => data.context,
-            Self::Compact { context, .. } => Some(*context),
+            Self::Item { data, .. } => data.context.as_ref(),
+            Self::Compact { context, .. } => Some(context),
             _ => None,
         }
     }
@@ -196,7 +205,7 @@ impl Ledger {
             prefix
         } else {
             vec![Record::Meta {
-                guidance: guidance::snapshot(settings, &cwd)?,
+                prefix: PromptPrefix::new(&sid, &guidance::snapshot(settings, &cwd)?),
                 cwd,
                 config: settings.default.clone(),
             }]
@@ -324,11 +333,11 @@ impl Ledger {
         Ok(log)
     }
 
-    pub fn guidance(&self) -> &str {
-        let Record::Meta { guidance, .. } = &self.records[0] else {
+    pub fn prefix(&self) -> &PromptPrefix {
+        let Record::Meta { prefix, .. } = &self.records[0] else {
             unreachable!("fold requires session metadata")
         };
-        guidance
+        prefix
     }
 
     fn apply(&mut self, rec: Record) {

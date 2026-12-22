@@ -1,7 +1,7 @@
 use crate::{
     config::{Model, Settings},
     id,
-    ledger::{Item, Ledger, Record, StepUsage},
+    ledger::{Item, Ledger, PromptPrefix, Record, StepUsage},
     media,
     shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, SPILL_LIMIT_MIB},
     wire::Events,
@@ -19,6 +19,7 @@ Environment:
 - "$AGENT_SESSION": Session transcript, including history before compaction.
 - "$AGENT_SCRATCH": Persistent session directory for temporary files and reusable scripts.
 - "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
+- If "$AGENT_MCP_SOCKET" is set, access host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.
 
 Monitor step= and ctx=. Each user message and each model response including all its tool results is one step. When compacting, preserve outstanding requests, relevant findings, decisions, and remaining work."#;
 
@@ -26,18 +27,31 @@ pub const CONTEXT_WARNING: &str =
     "CONTEXT NEAR LIMIT: use compact_after now or finish with a final answer.";
 
 impl StepUsage {
-    pub fn with_footer(used: usize, size: usize) -> Self {
-        Self {
+    // Store the rendered footer once so upgrades cannot change historical input.
+    pub fn with_footer(step: u64, used: usize, size: usize) -> Self {
+        let mut context = Self {
             used: used.saturating_add(32),
             size,
+            footer: None,
+        };
+        let mut text = format!(
+            "[step={step} | ctx={}/{} ({}%)]",
+            context.used,
+            size,
+            context.percent()
+        );
+        if context.near_limit() {
+            text = format!("{CONTEXT_WARNING}\n{text}");
         }
+        context.footer = Some(text);
+        context
     }
 
-    fn percent(self) -> usize {
+    fn percent(&self) -> usize {
         self.used.saturating_mul(100) / self.size
     }
 
-    pub fn near_limit(self) -> bool {
+    pub fn near_limit(&self) -> bool {
         self.percent() >= 85
     }
 }
@@ -45,7 +59,7 @@ impl StepUsage {
 // Project the stored snapshot without changing the original user or provider messages.
 pub fn model_input(record: &Record) -> Value {
     let mut item = record.input().clone();
-    let Some(context) = record.context() else {
+    let Some(footer) = record.context().and_then(|c| c.footer.as_deref()) else {
         return item;
     };
     let field = if item["role"] == "user" {
@@ -55,46 +69,29 @@ pub fn model_input(record: &Record) -> Value {
     } else {
         return item;
     };
-    let mut status = format!(
-        "[step={} | ctx={}/{} ({}%)]",
-        record.step().unwrap(),
-        context.used,
-        context.size,
-        context.percent()
-    );
-    if context.near_limit() {
-        status = format!("{CONTEXT_WARNING}\n{status}");
-    }
     match &mut item[field] {
         Value::String(text) => {
             text.push('\n');
-            text.push_str(&status);
+            text.push_str(footer);
         }
-        Value::Array(parts) => parts.push(json!({"type":"input_text","text":status})),
+        Value::Array(parts) => parts.push(json!({"type":"input_text","text":footer})),
         _ => unreachable!("expected message content or tool output"),
     }
     item
 }
 
-pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
-    let mut instructions = INSTRUCTIONS.to_owned();
-    if mcp {
-        instructions.push_str(
-            "\nAccess host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.",
-        );
+impl PromptPrefix {
+    pub fn new(sid: &str, guidance: &str) -> Self {
+        Self {
+            instructions: format!("{INSTRUCTIONS}{guidance}"),
+            tools: vec![bash_tool()],
+            prompt_cache_key: sid.to_owned(),
+        }
     }
-    instructions.push_str(log.guidance());
-    let model = settings.model(&log.config)?;
-    let input = log
-        .active
-        .iter()
-        .map(|&i| media::hydrate(settings, model, model_input(&log.records[i])))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(json!({
-        "model":model.id,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
-        "prompt_cache_key":log.id,"reasoning":{"effort":log.config.effort,"summary":"auto"},
-        "instructions":instructions,"input":input,
-        "tools":[{"type":"function","name":"bash","strict":false,
+}
+
+fn bash_tool() -> Value {
+    json!({"type":"function","name":"bash","strict":false,
             "description":"Run a fresh bash -c in the session working directory with stdin from /dev/null. Calls in a batch run sequentially. Background jobs can outlive the call; redirect their output and clean them up when done.",
             "parameters":{"type":"object","properties":{
                 "command":{"type":"string","description":"Bash command to execute."},
@@ -104,7 +101,22 @@ pub fn request(settings: &Settings, log: &Ledger, mcp: bool) -> Result<Value> {
                     "description":format!("Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and path to a log containing up to the first {SPILL_LIMIT_MIB} MiB. Zero suppresses inline output.")},
                 "compact_after":{"type":"integer","minimum":0,
                     "description":"Keep history through this completed active step (0 keeps none). Replace the rest with combined output and media. Requires exit 0 and complete output within max_inline_bytes. Success skips remaining calls in this batch."}
-            },"required":["command"],"additionalProperties":false}}]
+            },"required":["command"],"additionalProperties":false}})
+}
+
+pub fn request(settings: &Settings, log: &Ledger) -> Result<Value> {
+    let prefix = log.prefix();
+    let model = settings.model(&log.config)?;
+    let input = log
+        .active
+        .iter()
+        .map(|&i| media::hydrate(settings, model, model_input(&log.records[i])))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({
+        "model":model.id,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
+        "prompt_cache_key":prefix.prompt_cache_key,"reasoning":{"effort":log.config.effort,"summary":"auto"},
+        "instructions":prefix.instructions,"input":input,
+        "tools":prefix.tools,
     }))
 }
 
@@ -163,7 +175,9 @@ fn prefix_usage(settings: &Settings, log: &Ledger, prefix: &[usize]) -> usize {
     if let Some(context) = prefix.last().and_then(|&i| log.records[i].context()) {
         return context.used;
     }
-    let overhead = 512 + log.guidance().len().div_ceil(3);
+    let prompt = log.prefix();
+    let tool_bytes: usize = prompt.tools.iter().map(|tool| tool.to_string().len()).sum();
+    let overhead = (prompt.instructions.len() + tool_bytes).div_ceil(3);
     prefix.iter().fold(overhead, |used, &i| {
         used.saturating_add(estimate(settings, &model_input(&log.records[i])))
     })
@@ -171,6 +185,7 @@ fn prefix_usage(settings: &Settings, log: &Ledger, prefix: &[usize]) -> usize {
 
 pub fn prompt_usage(settings: &Settings, model: &Model, log: &Ledger, item: &Value) -> StepUsage {
     StepUsage::with_footer(
+        log.step + 1,
         prefix_usage(settings, log, &log.active).saturating_add(estimate(settings, item)),
         model.context_window,
     )
@@ -191,7 +206,7 @@ pub fn seed(
     let seed = json!({"type":"message","role":"user","content":content});
     let used =
         prefix_usage(settings, log, &log.active[..keep]).saturating_add(estimate(settings, &seed));
-    let context = StepUsage::with_footer(used, model.context_window);
+    let context = StepUsage::with_footer(log.step, used, model.context_window);
     ensure!(
         context.used <= model.context_window - model.context_window.div_ceil(10),
         "prefix and handoff too large; use an earlier cut or shorter summary"

@@ -47,7 +47,9 @@ At `session/new`, the harness reads these files in order and adds their contents
 
 Project guidance takes precedence over global guidance. For example, starting in `repo/backend` loads the global file and `repo/backend/AGENTS.md`, never `repo/AGENTS.md`. The harness does not inspect Git metadata or search parent directories or subdirectories. Changing directories in Bash does not trigger discovery.
 
-**Start a new session to pick up edits.** The ledger stores a snapshot. Resume, rewind, fork (even with a different `cwd`) and full compaction preserve it. Sessions created without guidance stay that way.
+**Start a new session to pick up edits.** The ledger saves the complete system prompt, Bash tool schema and prompt cache key at session creation. Resume, rewind, fork (even with a different `cwd`) and full compaction preserve them. Forks get a new session ID but share the original cache key. Historical context footers are also saved verbatim.
+
+Ledgers created before the full prompt was stored cannot be resumed or forked. The harness does not guess missing instructions.
 
 Only open trusted projects: the harness sends guidance to the model and Bash runs without a sandbox. Keep secrets out of these files. Missing files are skipped. Files must be regular UTF-8 files totaling at most 64 KiB, and project symlinks must resolve within the session working directory. Invalid guidance fails session creation rather than silently dropping instructions.
 
@@ -116,7 +118,7 @@ printf '%s' '{"query":"example"}' | mcp call search find -
 
 Output is JSON. `call` takes an object (default `{}`) and prints the MCP result, including `content` and any `structuredContent`. A tool result with `isError: true` is printed with exit status 1. Connection and protocol errors go to stderr with a nonzero status. Bash's normal output limits, spill files and cancellation apply.
 
-`list` does not connect. The first `tools`, `describe` or `call` initializes that server. Connections persist across Bash commands until the session closes or switches. Definitions and live connections are not stored in the ledger: supply them again on resume or fork. The harness adds only a CLI discovery hint, not server instructions or schemas. Client prompt text passes through unchanged.
+`list` does not connect. The first `tools`, `describe` or `call` initializes that server. Connections persist across Bash commands until the session closes or switches. Definitions and live connections are not stored in the ledger: supply them again on resume or fork. The system prompt always includes the same hint to check `$AGENT_MCP_SOCKET` before using `mcp`. Changing servers does not change the prompt or tool schema. Client prompt text passes through unchanged.
 
 ## ACP exchange
 

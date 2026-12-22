@@ -238,6 +238,79 @@ fn call_with(name: &str, args: Value) -> Value {
     json!({"type":"function_call","call_id":name,"name":"bash","arguments":args.to_string()})
 }
 
+fn assert_same_prefix(original: &Value, replay: &Value) {
+    for key in ["instructions", "tools", "prompt_cache_key"] {
+        // Also check tool property order, which JSON object equality ignores.
+        assert_eq!(original[key].to_string(), replay[key].to_string(), "{key}");
+    }
+}
+
+#[test]
+fn resume_and_fork_reuse_the_recorded_prefix_not_the_current_template() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut h = Harness::new(root);
+    h.prompt("first");
+    let first = h.end();
+    let sid = h.sid.clone();
+    drop(h);
+
+    let path = root.join(format!("sessions/{}.jsonl", sid.as_str().unwrap()));
+    let mut records: Vec<Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_same_prefix(&first, &records[0]);
+    assert_eq!(
+        records[1]["context"]["footer"],
+        message_status(&first["input"][0])
+    );
+    assert!(
+        first["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("$AGENT_MCP_SOCKET")
+    );
+
+    // Simulate a ledger written by a build with different model-facing text.
+    records[0]["instructions"] = json!("Original instructions.\n");
+    records[0]["tools"][0]["description"] = json!("Original tool description.");
+    records[1]["context"]["footer"] = json!("Original footer.");
+    let mut file = fs::File::create(&path).unwrap();
+    for record in &records {
+        writeln!(file, "{record}").unwrap();
+    }
+    drop(file);
+
+    let mut h = Harness::launch(root);
+    h.sid = sid.clone();
+    h.rpc(
+        "session/resume",
+        json!({"mcpServers":[{
+            "type":"http", "name":"demo", "url":"https://example.invalid/mcp"
+        }]}),
+    );
+    h.prompt("resume");
+    let resumed = h.respond(json!([call("discover", "mcp list")]));
+    assert_same_prefix(&records[0], &resumed);
+    assert_eq!(message_status(&resumed["input"][0]), "Original footer.");
+    let result = h.end();
+    let history = result["input"].as_array().unwrap();
+    assert!(
+        history.last().unwrap()["output"]
+            .as_str()
+            .unwrap()
+            .contains("demo")
+    );
+    h.sid = h.rpc("session/fork", json!({}))["sessionId"].clone();
+    assert_ne!(h.sid, sid);
+    h.prompt("fork");
+    let fork = h.end();
+    assert_same_prefix(&records[0], &fork);
+    assert_eq!(&fork["input"].as_array().unwrap()[..history.len()], history);
+}
+
 #[test]
 fn guidance_is_scoped_and_pinned_across_session_history() {
     let dir = tempdir().unwrap();
@@ -280,7 +353,7 @@ fn guidance_is_scoped_and_pinned_across_session_history() {
     h.rpc("session/resume", json!({}));
     h.prompt("remove");
     let cursor = h.updates.last().unwrap()["cursorId"].clone();
-    assert_eq!(h.end()["instructions"], guidance);
+    assert_same_prefix(&first, &h.end());
     h.rpc("session/rewind", json!({"cursorId":cursor}));
     h.sid = h.rpc("session/fork", json!({"cwd":home}))["sessionId"].clone();
     h.prompt("compact");
@@ -288,10 +361,10 @@ fn guidance_is_scoped_and_pinned_across_session_history() {
         "reset",
         json!({"command":"echo summary", "compact_after":0})
     )]));
-    assert_eq!(fork["instructions"], guidance);
+    assert_same_prefix(&first, &fork);
     let reset = h.end();
     assert_eq!(reset["input"].as_array().unwrap().len(), 1);
-    assert_eq!(reset["instructions"], guidance);
+    assert_same_prefix(&first, &reset);
 
     h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
     h.prompt("new session");
@@ -478,11 +551,17 @@ fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
     assert!(!Path::new(socket.trim()).exists());
     h.rpc("session/resume", json!({"cwd":root.path()}));
     h.prompt("no servers");
+    let resumed = h.respond(json!([call(
+        "check",
+        "[[ ! -v AGENT_MCP_SOCKET ]] && echo disconnected"
+    )]));
+    assert_same_prefix(&body, &resumed);
+    h.end();
     assert!(
-        !h.end()["instructions"]
-            .as_str()
+        h.terminal_outputs()
+            .last()
             .unwrap()
-            .contains("mcp list")
+            .starts_with("disconnected")
     );
 }
 
@@ -1144,6 +1223,7 @@ fn fork_rewind_and_torn_line_recovery() {
     );
     h.prompt("branch");
     let branch = h.end();
+    assert_same_prefix(&before, &branch);
     assert!(message_status(&branch["input"][4]).contains("[step=4 | ctx="));
     assert_eq!(
         branch["input"].as_array().unwrap()[..4],
@@ -1179,6 +1259,7 @@ fn fork_rewind_and_torn_line_recovery() {
     assert!(root.join("workspace").exists());
     assert_ne!(h.prompt("remove"), removed);
     let rewound = h.end();
+    assert_same_prefix(&before, &rewound);
     assert!(message_status(&rewound["input"][4]).contains("[step=6 | ctx="));
     let listed = h.rpc("session/list", json!({}));
     assert_eq!(listed["sessions"][0]["title"], "original");
