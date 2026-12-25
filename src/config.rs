@@ -19,9 +19,14 @@ pub struct Model {
     pub modalities: Vec<String>,
     #[serde(default = "default_efforts")]
     pub efforts: Vec<String>,
+    default_effort: Option<String>,
 }
 
 impl Model {
+    fn default_effort(&self) -> &str {
+        self.default_effort.as_deref().unwrap_or(&self.efforts[0])
+    }
+
     pub fn supports(&self, kind: &str) -> bool {
         self.modalities.iter().any(|m| m == kind)
     }
@@ -89,6 +94,13 @@ impl Settings {
                 "invalid or duplicate reasoning effort for {}",
                 m.id
             );
+            if let Some(default) = &m.default_effort {
+                ensure!(
+                    m.efforts.contains(default),
+                    "default_effort {default:?} must be in efforts for {}",
+                    m.id
+                );
+            }
             ensure!(
                 m.modalities
                     .iter()
@@ -98,7 +110,7 @@ impl Settings {
         }
         let first = models.first().context("AGENT_MODELS cannot be empty")?;
         let model = first.id.clone();
-        let effort = first.efforts[0].clone();
+        let effort = first.default_effort().to_owned();
         let base =
             env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
         let base = base.trim_end_matches('/');
@@ -153,7 +165,7 @@ impl Settings {
                     .context("unknown model")?;
                 config.model = value.into();
                 if !model.efforts.contains(&config.effort) {
-                    config.effort = model.efforts[0].clone();
+                    config.effort = model.default_effort().to_owned();
                 }
             }
             "effort" if self.model(config)?.efforts.iter().any(|e| e == value) => {

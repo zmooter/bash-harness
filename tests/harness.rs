@@ -69,7 +69,6 @@ impl Harness {
             .env("HOME", root)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("AGENT_PROJECT_INSTRUCTIONS")
-            .env_remove("AGENT_MCP_ALLOW")
             .env("AGENT_STATE_DIR", root)
             .env(
                 "OPENAI_BASE_URL",
@@ -543,6 +542,49 @@ fn invalid_guidance_does_not_publish_a_partial_session() {
 }
 
 #[test]
+fn model_defaults_select_effort_without_reordering_or_overriding_supported_choices() {
+    let root = tempdir().unwrap();
+    let models = r#"[
+        {"id":"first","context_window":10000,"default_effort":"medium"},
+        {"id":"second","context_window":10000,"efforts":["none","high"],"default_effort":"high"}
+    ]"#;
+    let mut h = Harness::launch_with_env(root.path(), &[("AGENT_MODELS", models)]);
+    let new = h.rpc("session/new", json!({"cwd":root.path()}));
+    h.sid = new["sessionId"].clone();
+    let effort = &new["configOptions"][1];
+    assert_eq!(effort["currentValue"], "medium");
+    assert_eq!(effort["options"][0]["value"], "low");
+    h.prompt("start");
+    assert_eq!(h.end()["reasoning"]["effort"], "medium");
+
+    let select = |id: &str| json!({"type":"id","configId":"model","value":id});
+    let second = h.rpc("session/set_config_option", select("second"));
+    assert_eq!(second["configOptions"][1]["currentValue"], "high");
+    let first = h.rpc("session/set_config_option", select("first"));
+    assert_eq!(first["configOptions"][1]["currentValue"], "high");
+    h.rpc("session/close", json!({}));
+    h.rpc("session/resume", json!({"cwd":root.path()}));
+    h.prompt("resumed");
+    assert_eq!(h.end()["reasoning"]["effort"], "high");
+}
+
+#[test]
+fn unsupported_default_effort_is_rejected_at_startup() {
+    let root = tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_bash-harness"))
+        .env("AGENT_STATE_DIR", root.path())
+        .env("AGENT_MODELS", r#"[{"id":"limited","context_window":10000,"efforts":["low"],"default_effort":"high"}]"#)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("default_effort") && error.contains("limited"),
+        "{error}"
+    );
+}
+
+#[test]
 fn model_switch_updates_and_enforces_reasoning_options() {
     let root = tempdir().unwrap();
     let mut h = Harness::new(root.path());
@@ -707,14 +749,14 @@ fn mcp_http_passes_headers_and_arguments_and_reports_tool_errors() {
 }
 
 #[test]
-fn mcp_filters_servers_and_rejects_ambiguous_or_unsupported_definitions() {
+fn mcp_lists_all_configured_servers_and_rejects_invalid_definitions() {
     let root = tempdir().unwrap();
-    let mut h = Harness::launch_with_env(root.path(), &[("AGENT_MCP_ALLOW", "allowed, other")]);
-    let allowed = json!({"type":"http","name":"allowed","url":"https://example.invalid/mcp"});
+    let mut h = Harness::launch(root.path());
+    let remote = json!({"type":"http","name":"remote","url":"https://example.invalid/mcp"});
     for bad in [
-        json!([allowed, allowed]),
-        json!([{"type":"stdio","name":"allowed","command":"relative"}]),
-        json!([{"type":"unknown","name":"allowed"}]),
+        json!([remote, remote]),
+        json!([{"type":"stdio","name":"remote","command":"relative"}]),
+        json!([{"type":"unknown","name":"remote"}]),
     ] {
         assert_eq!(
             h.raw("session/new", json!({"cwd":root.path(),"mcpServers":bad}))["error"]["code"],
@@ -723,17 +765,17 @@ fn mcp_filters_servers_and_rejects_ambiguous_or_unsupported_definitions() {
     }
     h.sid = h.rpc(
         "session/new",
-        json!({"cwd":root.path(),"mcpServers":[allowed,
-            {"type":"stdio","name":"hidden","command":"/bin/bash","args":["-c","touch started"]}
+        json!({"cwd":root.path(),"mcpServers":[remote,
+            {"type":"stdio","name":"local","command":"/bin/bash","args":["-c","touch started"]}
         ]}),
     )["sessionId"]
         .clone();
     h.prompt("list");
-    h.respond(json!([call("check", "mcp list; mcp tools hidden")]));
+    h.respond(json!([call("check", "mcp list; mcp tools missing")]));
     let body = h.end();
     let output = body["input"][2]["output"].as_str().unwrap();
     assert!(
-        output.contains(r#"["allowed"]"#) && output.contains("disabled MCP server"),
+        output.contains(r#"["local","remote"]"#) && output.contains("unknown MCP server"),
         "{output}"
     );
     assert!(!root.path().join("started").exists());
@@ -1669,13 +1711,19 @@ fn bash_exit_leaves_background_jobs_running_without_waiting_for_pipe_eof() {
     let mut h = Harness::new(dir.path());
     h.prompt("background jobs");
     h.respond(json!([
-        call(
+        call_with(
             "open",
-            "(sleep 0.6; test -f next && touch inherited) & echo started"
+            json!({
+                "command":"(sleep 0.6; test -f next && touch inherited) & echo started; printf '%064d' 0",
+                "max_inline_bytes":32
+            })
         ),
-        call(
+        call_with(
             "redirected",
-            "touch next; (sleep 0.1; touch redirected) >log 2>&1 & exit 42"
+            json!({
+                "command":"touch next; (sleep 0.1; touch redirected) >log 2>&1 & echo done; exit 42",
+                "max_inline_bytes":0
+            })
         ),
         call_with(
             "check",
@@ -1688,7 +1736,9 @@ fn bash_exit_leaves_background_jobs_running_without_waiting_for_pipe_eof() {
     let input = h.end()["input"].clone();
     let first = input[4]["output"].as_str().unwrap();
     assert!(first.starts_with("started\n") && first.contains("[exit=0 |"));
-    assert!(input[5]["output"].as_str().unwrap().contains("[exit=42 |"));
+    assert!(first.contains("; partial log: "));
+    let redirected = input[5]["output"].as_str().unwrap();
+    assert!(redirected.contains("; full output: ") && redirected.contains("[exit=42 |"));
     assert!(input[6]["output"].as_str().unwrap().contains("[exit=0 |"));
 }
 
@@ -1725,7 +1775,7 @@ fn cancellation_scope_and_timeouts() {
     }
     let partial = body["input"][6]["output"].as_str().unwrap();
     assert!(partial.starts_with("started\n") && partial.contains("timed out after 0.25s"));
-    assert!(partial.contains("cleaned"));
+    assert!(partial.contains("cleaned") && partial.contains("; partial log: "));
     h.prompt("stop");
     h.respond(json!([
         call("long", "echo ready; sleep 30"),

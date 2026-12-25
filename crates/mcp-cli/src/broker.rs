@@ -116,7 +116,7 @@ impl Router {
     async fn connection(&self, name: &str) -> Result<Arc<Connection>> {
         self.servers
             .get(name)
-            .context("unknown or disabled MCP server; run mcp list")?
+            .context("unknown MCP server; run mcp list")?
             .connection(&self.cwd)
             .await
     }

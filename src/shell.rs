@@ -102,6 +102,16 @@ impl Output {
         Ok(summary)
     }
 
+    fn spill_label(&self, total: usize) -> String {
+        if total > SPILL_LIMIT {
+            format!("partial log (first {SPILL_LIMIT} bytes)")
+        } else if self.incomplete || self.code.is_none() {
+            "partial log".to_owned()
+        } else {
+            "full output".to_owned()
+        }
+    }
+
     pub fn abort_compaction(&mut self, settings: &Settings, reason: &anyhow::Error) {
         self.text = format!("Compaction aborted: {reason}");
         self.command_len = 0;
@@ -117,7 +127,7 @@ impl Output {
             return;
         };
         if let Some(path) = &self.spill_path {
-            let label = spill_label(total, self.incomplete || self.code.is_none());
+            let label = self.spill_label(total);
             self.text
                 .push_str(&format!("\n[{label}: {}]", path.display()));
         } else {
@@ -139,16 +149,6 @@ fn start_spill(settings: &Settings, bytes: &[u8]) -> Result<NamedTempFile> {
 
 fn finish_spill(file: NamedTempFile) -> Result<PathBuf> {
     Ok(file.keep()?.1)
-}
-
-fn spill_label(total: usize, incomplete: bool) -> String {
-    if total > SPILL_LIMIT {
-        format!("partial log (first {SPILL_LIMIT} bytes)")
-    } else if incomplete {
-        "partial log".to_owned()
-    } else {
-        "full output".to_owned()
-    }
 }
 
 fn model_text(bytes: &[u8]) -> String {
@@ -260,7 +260,7 @@ impl Capture {
         }
         let path = finish_spill(self.spill.expect("overflow created a spill"))?;
         let tail = trim_tail(self.bytes.make_contiguous());
-        let saved = spill_label(self.total, false);
+        let saved = out.spill_label(self.total);
         out.text = format!(
             "{}\n[truncated: showed {} of {} bytes; {saved}: {}]\n{}",
             model_text(&self.head),

@@ -1,8 +1,8 @@
 use acp::v2::McpServer;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use mcp_cli::Transport;
 use serde_json::Value;
-use std::{collections::BTreeMap, env};
+use std::collections::BTreeMap;
 
 pub fn servers(value: &Value) -> Result<BTreeMap<String, Transport>> {
     let mut servers = BTreeMap::new();
@@ -34,10 +34,6 @@ pub fn servers(value: &Value) -> Result<BTreeMap<String, Transport>> {
             servers.insert(name, transport).is_none(),
             "duplicate MCP server name"
         );
-    }
-    if let Some(allowed) = env::var_os("AGENT_MCP_ALLOW") {
-        let allowed = allowed.to_str().context("invalid AGENT_MCP_ALLOW")?;
-        servers.retain(|name, _| allowed.split(',').any(|entry| entry.trim() == name));
     }
     Ok(servers)
 }
