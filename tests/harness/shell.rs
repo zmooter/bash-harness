@@ -1,0 +1,239 @@
+use super::*;
+
+#[test]
+fn terminal_and_replay_use_the_final_inline_result_for_each_command() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("preview");
+    h.respond(&[
+        call_with(
+            "silent",
+            json!({"command":r"printf 'out\0'; printf err >&2; printf end", "max_inline_bytes":0}),
+        ),
+        call_with(
+            "preview",
+            json!({"command":"printf 'abc🌍middle🌍123456789'", "max_inline_bytes":16}),
+        ),
+        call(
+            "ordered",
+            r"printf 'a\0'; printf b >&2; printf c; printf d >&2",
+        ),
+        call_with(
+            "large",
+            json!({"command":"printf '%0262145d' 1", "max_inline_bytes":262145}),
+        ),
+    ]);
+    let body = h.end();
+    let expected = ["silent", "preview", "ordered", "large"].map(|id| tool_text(&body, id));
+    let [silent, preview, ordered, large] = expected;
+    assert!(silent.contains("showed 0 of 10 bytes") && !silent.contains("errend"));
+    assert!(
+        preview.starts_with("abc\n[truncated: showed 12 of 26 bytes"),
+        "{preview}"
+    );
+    assert!(preview.contains("]\n123456789") && !preview.contains('�'));
+    assert!(ordered.starts_with(r"a\0bcd"));
+    let large = large.lines().next().unwrap();
+    assert_eq!(large.len(), 262145);
+    assert!(large.ends_with('1'));
+    let path = spill_path(silent, "full output");
+    assert_eq!(fs::read(path).unwrap(), b"out\0errend");
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let check_terminal = |h: &Harness| {
+        let tool = h
+            .updates
+            .iter()
+            .position(|u| u["toolCallId"] == "silent")
+            .unwrap();
+        let terminal = &h.updates[tool]["content"][0]["terminalId"];
+        let start = h
+            .updates
+            .iter()
+            .position(|u| u["terminalId"] == *terminal)
+            .unwrap();
+        assert!(tool < start);
+        assert_eq!(h.terminal_outputs(), expected);
+    };
+    check_terminal(&h);
+    h.replay();
+    check_terminal(&h);
+}
+
+#[test]
+fn spill_limit_preserves_the_actual_tail_and_does_not_stop_the_command() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("lots of output");
+    h.respond(&[call_with("overflow", json!({
+        "command":"printf HEAD; head -c 40199993 /dev/zero | tr '\\0' x; printf END >&2; touch completed",
+        "max_inline_bytes":300
+    }))]);
+    let body = h.end();
+    let text = tool_text(&body, "overflow");
+    assert!(dir.path().join("completed").exists());
+    assert!(
+        text.starts_with("HEAD") && text.contains("END\n[exit=0"),
+        "{text}"
+    );
+    assert!(text.contains("showed 300 of 40200000 bytes"));
+    assert_eq!(h.terminal_outputs(), [text]);
+    let limit = 32 * 1024 * 1024;
+    let file = spill_path(text, &format!("partial log (first {limit} bytes)"));
+    assert_eq!(file.metadata().unwrap().len(), limit);
+    let mut start = [0; 4];
+    fs::File::open(file)
+        .unwrap()
+        .read_exact(&mut start)
+        .unwrap();
+    assert_eq!(&start, b"HEAD");
+    fs::remove_file(file).unwrap();
+    h.replay();
+    assert_eq!(h.terminal_outputs(), [text]);
+}
+
+#[test]
+fn malformed_images_are_rejected_before_entering_model_history() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut h = Harness::new(root);
+    let broken = B64.encode(b"\x89PNG\r\n\x1a\nbroken");
+    let invalid = h.raw(
+        "session/prompt",
+        json!({"prompt":[{"type":"image","mimeType":"image/png","data":broken}]}),
+    );
+    assert_eq!(invalid["error"]["code"], -32602);
+    assert_eq!(fs::read_dir(root.join("media")).unwrap().count(), 0);
+    h.prompt_image();
+    let first = h.respond(&[call(
+        "mixed",
+        r#"
+        cp media/*.png "$AGENT_MEDIA/good.png"
+        ln -s good.png "$AGENT_MEDIA/link.png"
+        mkfifo "$AGENT_MEDIA/pipe.png"
+        find "$AGENT_SCRATCH" -mindepth 1 -delete
+        echo "$AGENT_MEDIA" > drop-path
+        printf '\211PNG\r\n\032\nbroken' > "$AGENT_MEDIA/corrupt.png"
+    "#,
+    )]);
+    let after = h.end();
+    let output = &after["input"][3]["output"];
+    let diagnostics = output[0]["text"].as_str().unwrap();
+    assert!(diagnostics.contains("Media error (corrupt.png)"));
+    assert!(diagnostics.contains("Media error (link.png)"));
+    assert!(diagnostics.contains("Media error (pipe.png)"));
+    assert_eq!(output[2], first["input"][0]["content"][1]);
+    assert!(!after.to_string().contains(&broken));
+    let path = fs::read_to_string(root.join("drop-path")).unwrap();
+    assert!(!Path::new(path.trim_end()).exists());
+    assert_eq!(fs::read_dir(root.join("media")).unwrap().count(), 1);
+}
+
+#[test]
+fn bash_exit_leaves_background_jobs_running_without_waiting_for_pipe_eof() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("background jobs");
+    h.respond(&[
+        call_with(
+            "open",
+            json!({
+                "command":"(sleep 0.6; test -f next && touch inherited) & echo started; printf '%064d' 0",
+                "max_inline_bytes":32
+            })
+        ),
+        call_with(
+            "redirected",
+            json!({
+                "command":"touch next; (sleep 0.1; touch redirected) >log 2>&1 & echo done; exit 42",
+                "max_inline_bytes":0
+            })
+        ),
+        compact("partial", "sleep 0.5 & echo handoff", 0),
+        call_with(
+            "check",
+            json!({
+                "command":"until test -f inherited && test -f redirected; do sleep 0.01; done",
+                "timeout_sec":2
+            })
+        )
+    ]);
+    let body = h.end();
+    let first = tool_text(&body, "open");
+    assert!(first.starts_with("started\n") && first.contains("[exit=0 |"));
+    assert!(first.contains("; partial log: "));
+    let redirected = tool_text(&body, "redirected");
+    assert!(redirected.contains("; full output: ") && redirected.contains("[exit=42 |"));
+    let partial = tool_text(&body, "partial");
+    assert!(partial.starts_with("Compaction aborted: output pipe was left open"));
+    assert_eq!(
+        fs::read(spill_path(partial, "partial log")).unwrap(),
+        b"handoff\n"
+    );
+    assert!(tool_text(&body, "check").contains("[exit=0 |"));
+}
+
+#[test]
+fn cancellation_scope_and_timeouts() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("go");
+    let timeout = call_with(
+        "timeout",
+        // The TERM handler writes more than a pipe buffer before exiting.
+        json!({"command":r#"trap 'printf "%098304d" 0; echo cleaned' TERM; echo started; sleep 30 & wait"#,"timeout_sec":0.25}),
+    );
+    h.respond(&[
+        call("a", "echo ready; sleep 30"),
+        call("b", "echo ready; sleep 30"),
+        timeout,
+    ]);
+    h.until("toolCallId", "a");
+    h.rpc("tool_call/cancel", json!({"toolCallId":"a"}));
+    let tool = h.until("toolCallId", "b");
+    h.rpc(
+        "terminal/cancel",
+        json!({"terminalId":tool["content"][0]["terminalId"]}),
+    );
+    let body = h.end();
+    for id in ["a", "b"] {
+        assert!(tool_text(&body, id).contains("cancelled"));
+    }
+    let partial = tool_text(&body, "timeout");
+    assert!(partial.starts_with("started\n") && partial.contains("timed out after 0.25s"));
+    assert!(partial.contains("cleaned") && partial.contains("; partial log: "));
+    h.prompt("stop");
+    h.respond(&[
+        call("long", "echo ready; sleep 30"),
+        call("skip", "touch skipped"),
+    ]);
+    h.until("toolCallId", "long");
+    h.cancel();
+    assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
+    assert!(!dir.path().join("skipped").exists());
+    h.prompt("stream");
+    let _held = read_post(&h.provider, "/v1/responses");
+    h.cancel();
+    assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
+    h.prompt("inspect cancellations");
+    h.respond(&[call_with(
+        "history",
+        json!({"command":r#"cat "$AGENT_SESSION""#, "max_inline_bytes":65536}),
+    )]);
+    let body = h.end();
+    let lines = history_lines(&body, "history");
+    let timed_out = &lines[1]["calls"][2];
+    assert_eq!(timed_out["status"], "failed");
+    assert!(Path::new(timed_out["spill_path"].as_str().unwrap()).is_file());
+    assert_eq!(lines[4]["calls"][0]["status"], "cancelled");
+    assert_eq!(lines[4]["calls"][1]["status"], "skipped");
+    assert_eq!(lines[4]["stop_reason"], "cancelled");
+    assert!(lines[4].get("interrupted").is_none());
+    assert_eq!(lines[5]["role"], "user");
+    assert_eq!(lines[5]["stop_reason"], "cancelled");
+}

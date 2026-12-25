@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Cursor, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 use tempfile::NamedTempFile;
@@ -32,8 +33,7 @@ fn format(ext: &str) -> Result<(&'static str, &'static str)> {
 }
 
 fn validate(ext: &str, mime: &str, bytes: &[u8]) -> Result<()> {
-    if mime.starts_with("image/") {
-        let format = ImageFormat::from_mime_type(mime).context("unsupported image type")?;
+    if let Some(format) = ImageFormat::from_mime_type(mime) {
         let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
         let mut limits = Limits::default();
         limits.max_alloc = Some(128 * 1024 * 1024);
@@ -136,16 +136,21 @@ pub fn prompt(settings: &Settings, config: &Config, blocks: &[Value]) -> Result<
 }
 
 fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    let meta = path.symlink_metadata()?;
+    // Open with O_NOFOLLOW | O_NONBLOCK and inspect the opened fd so a
+    // concurrent background job cannot swap in a symlink or block on a FIFO.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
     ensure!(meta.is_file(), "copy a regular file instead");
     ensure!(
         meta.len() <= limit as u64,
         "reduce file to {limit} bytes or less"
     );
     // Bound the read itself: a background writer can still be appending.
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(limit.saturating_add(1) as u64)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(limit.saturating_add(1) as u64)
         .read_to_end(&mut bytes)?;
     ensure!(
         !bytes.is_empty() && bytes.len() <= limit,
@@ -154,23 +159,28 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn ingest(settings: &Settings, config: &Config, path: &Path) -> Result<[Value; 2]> {
+fn ingest(settings: &Settings, config: &Config, entry: &fs::DirEntry) -> Result<[Value; 2]> {
+    let kind = entry.file_type()?;
     ensure!(
-        !path.is_dir(),
+        !kind.is_dir(),
         "directory; place files directly in $AGENT_MEDIA"
     );
-    let ext = path
+    ensure!(kind.is_file(), "copy a regular file instead");
+    let name = entry.file_name();
+    let ext = Path::new(&name)
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     let format = format(&ext)?;
-    let bytes = read_file(path, settings.media_bytes)?;
-    let name = path
-        .file_name()
-        .context("missing filename")?
-        .to_string_lossy();
-    store(settings, config, format, &bytes, Some(&name))
+    let bytes = read_file(&entry.path(), settings.media_bytes)?;
+    store(
+        settings,
+        config,
+        format,
+        &bytes,
+        Some(&name.to_string_lossy()),
+    )
 }
 
 pub fn collect(
@@ -179,15 +189,16 @@ pub fn collect(
     dir: &Path,
     errors: &mut String,
 ) -> Result<Vec<Value>> {
-    let mut names = fs::read_dir(dir)?
-        .map(|e| e.map(|e| e.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    names.sort();
+    let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_cached_key(fs::DirEntry::file_name);
     let mut parts = Vec::new();
-    for name in names {
-        match ingest(settings, config, &dir.join(&name)) {
+    for entry in entries {
+        match ingest(settings, config, &entry) {
             Ok(data) => parts.extend(data),
-            Err(e) => errors.push_str(&format!("\nMedia error ({}): {e}", name.to_string_lossy())),
+            Err(e) => errors.push_str(&format!(
+                "\nMedia error ({}): {e}",
+                entry.file_name().to_string_lossy()
+            )),
         }
     }
     Ok(parts)

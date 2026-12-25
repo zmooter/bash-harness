@@ -168,10 +168,8 @@ fn is_utf8_cont(b: u8) -> bool {
 
 fn trim_head(bytes: &[u8], limit: usize) -> usize {
     let mut head = limit;
-    let mut backed = 0;
-    while head > 0 && backed < 3 && is_utf8_cont(bytes[head]) {
+    while head > limit.saturating_sub(3) && is_utf8_cont(bytes[head]) {
         head -= 1;
-        backed += 1;
     }
     if let Some(i) = bytes[..head].iter().rposition(|&b| b == b'\n')
         && i + 1 >= head / 2
@@ -397,8 +395,12 @@ impl Invocation {
             }
         }
         result.seconds = start.elapsed().as_secs_f64();
-        capture.finish(&mut result, args.compact_after.is_some());
-        if !result.cancelled {
+        let compact = args.compact_after.is_some();
+        capture.finish(&mut result, compact);
+        // Only command output belongs in the handoff, not harness diagnostics.
+        result.command_len = result.text.len();
+        // Don't decode and persist attachments that a failed cut will discard.
+        if !result.cancelled && (!compact || result.handoff().is_ok()) {
             result.media =
                 media::collect(settings, &self.config, media_dir.path(), &mut diagnostic)
                     .unwrap_or_else(|e| {
@@ -406,8 +408,6 @@ impl Invocation {
                         vec![]
                     });
         }
-        // Only command output belongs in the handoff, not harness diagnostics.
-        result.command_len = result.text.len();
         result.text.push_str(&diagnostic);
         Ok(result)
     }

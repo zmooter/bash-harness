@@ -1,7 +1,7 @@
 use crate::{
     config::Settings,
     id,
-    ledger::{Ledger, Record, Submission},
+    ledger::{Record, Submission},
     media, responses,
     turn::{SharedLog, Worker},
     wire::Events,
@@ -50,6 +50,7 @@ impl Session {
             let selection = model.selection(&log.config.effort);
             if selection != log.config {
                 log.configure(&self.settings, selection)?;
+                self.events.notices(&mut log);
             }
         }
         let item = media::prompt(
@@ -104,15 +105,14 @@ impl Session {
             "model {} no longer supports the saved context window or input types",
             model.id
         );
-        let footer = responses::step_footer(&log.config, log.step + 1, log.last_input_tokens());
-        // Fail before consuming the queue entry if an attachment cannot be read.
+        // Prepare both views before consuming the queue entry. Even a text
+        // prompt can depend on an unavailable attachment in the active prefix.
         let content = media::replay(&self.settings, &prompt.item)?;
         let mid = prompt.message_id.clone();
         let cursor = prompt.cursor_id.clone();
-        log.insert(prompt, footer)?;
-        if log.turn == 1 {
-            self.publish_options(&log);
-        }
+        let user = log.user_record(prompt);
+        let request = responses::request(&self.settings, &log, Some(&user))?;
+        log.append(user)?;
         self.events
             .update(json!({"sessionUpdate":"state_update","state":"running"}));
         self.events.user(&mid, Some(&cursor), content);
@@ -121,20 +121,9 @@ impl Session {
             self.log.clone(),
             self.events.clone(),
             self.broker.as_ref().map(mcp_cli::Broker::environment),
+            request,
         ));
         Ok(())
-    }
-
-    fn idle(&self) -> Result<std::cell::RefMut<'_, Ledger>> {
-        ensure!(self.worker.is_none(), "session busy");
-        Ok(self.log.borrow_mut())
-    }
-
-    fn publish_options(&self, log: &Ledger) -> Value {
-        let options = log.options(&self.settings);
-        self.events
-            .update(json!({"sessionUpdate":"config_option_update","configOptions":options}));
-        options
     }
 
     pub fn configure(&self, p: &Value) -> Result<Value> {
@@ -143,21 +132,14 @@ impl Session {
             bail!("expected id value")
         };
         let mut log = self.log.borrow_mut();
-        let id = req.config_id.0.as_ref();
-        let current = match id {
-            "model" => &log.config.model,
-            "effort" => &log.config.effort,
-            _ => bail!("unknown option: {id}"),
-        };
-        if current == value.0.as_ref() {
-            return Ok(json!({"configOptions":log.options(&self.settings)}));
+        if let Some(config) = self
+            .settings
+            .select(&log.config, &req.config_id.0, &value.0)?
+        {
+            log.configure(&self.settings, config)?;
+            self.events.notices(&mut log);
         }
-        let config = self.settings.select(&log.config, id, &value.0)?;
-        log.configure(&self.settings, config)?;
-        for notice in log.notices.drain(..) {
-            self.events.notice(&notice);
-        }
-        Ok(json!({"configOptions":self.publish_options(&log)}))
+        Ok(json!({"configOptions":self.settings.options(&log.config)}))
     }
 
     pub fn rewind(&self, cursor: &str) -> Result<()> {
@@ -165,14 +147,10 @@ impl Session {
             self.events.rewind,
             "client did not advertise rewind support"
         );
-        let mut log = self.idle()?;
+        ensure!(self.worker.is_none(), "session busy");
+        let mut log = self.log.borrow_mut();
         log.rewind(&self.settings, cursor)?;
-        for notice in log.notices.drain(..) {
-            self.events.notice(&notice);
-        }
-        if log.turn == 0 {
-            self.publish_options(&log);
-        }
+        self.events.notices(&mut log);
         self.events
             .update(json!({"sessionUpdate":"session_rewound","cursorId":cursor}));
         Ok(())

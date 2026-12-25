@@ -1,0 +1,431 @@
+use super::*;
+
+#[test]
+fn resume_active_session_replays_without_relocking_or_interrupting_work() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    let id = h.prompt("first");
+    // A malformed frame must not close the session or cancel its worker.
+    h.child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"\xff\n")
+        .unwrap();
+    assert_eq!(h.read()["error"]["code"], -32700);
+    let resume = json!({"cwd":root.path(), "replayFrom":{"type":"start"}});
+    assert!(h.raw("session/resume", resume.clone())["error"].is_object());
+    let first = h.end();
+    h.rpc("session/set_title", json!({"title":"project"}));
+    let current = [
+        json!({"sessionUpdate":"session_info_update", "title":"project"}),
+        json!({"sessionUpdate":"usage_update", "used":8600, "size":10000}),
+        json!({"sessionUpdate":"state_update", "state":"idle"}),
+    ];
+    h.updates.clear();
+    h.rpc("session/resume", resume);
+    assert_eq!(h.updates.first().unwrap()["messageId"], id);
+    let end = h
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    assert_eq!(h.updates[end + 1..], current);
+    h.updates.clear();
+    h.rpc("session/resume", json!({"cwd":root.path()}));
+    assert_eq!(h.updates, current);
+    assert_eq!(h.prompt("first"), id);
+    h.prompt("second");
+    let second = h.end();
+    assert_eq!(
+        &second["input"].as_array().unwrap()[..2],
+        first["input"].as_array().unwrap()
+    );
+    assert_eq!(second["input"][2]["role"], "assistant");
+    assert_eq!(second["input"][4]["content"][0]["text"], "second");
+}
+
+#[test]
+fn streams_serial_tools_media_and_durable_fifo() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut h = Harness::new(root);
+    let sid = h.sid.clone();
+    let invalid = h.raw(
+        "session/prompt",
+        json!({"prompt":[{"type":"audio","mimeType":"audio/wav","data":"YQ=="}]}),
+    );
+    assert_eq!(invalid["error"]["code"], -32602);
+    h.prompt_image();
+    let queued = h.prompt("next");
+    assert_eq!(h.prompt("next"), queued);
+    let thought = json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[{"type":"summary_text","text":"plan"}]});
+    let first = h.respond(&[
+        thought.clone(),
+        call(
+            "write",
+            r#"test -f "$AGENT_SESSION" && echo ok > "$AGENT_SCRATCH/result"; cd /"#,
+        ),
+        call(
+            "read",
+            r#"
+            cat "$AGENT_SCRATCH/result"
+            cp media/*.png "$AGENT_MEDIA/test.png"
+            touch "$AGENT_MEDIA/bad.pdf"
+            mkdir "$AGENT_MEDIA/nested"
+        "#,
+        ),
+    ]);
+    assert_eq!(first["prompt_cache_key"], sid);
+    assert!(first.get("parallel_tool_calls").is_none());
+    let body = h.end();
+    let input = &body["input"];
+    assert_eq!(input[2], thought);
+    assert!(
+        input[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("[image/png, ")
+    );
+    let output = &input[6]["output"];
+    let media_label = output[1]["text"].as_str().unwrap();
+    assert!(media_label.starts_with("[test.png | image/png, ") && media_label.ends_with(".png]"));
+    assert_eq!(output[2], first["input"][0]["content"][1]);
+    let text = output[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("ok\n") && text.contains("[exit=0 |"));
+    assert!(text.contains("Media error (bad.pdf): unsupported format"));
+    assert!(text.contains("Media error (nested): directory; place files directly in $AGENT_MEDIA"));
+    assert!(!text.contains(root.to_str().unwrap()));
+    assert_eq!(h.end()["input"][10]["content"][0]["text"], "next");
+    for update in [
+        "agent_message_chunk",
+        "agent_thought_chunk",
+        "agent_thought",
+    ] {
+        assert!(
+            h.updates.iter().any(|v| v["sessionUpdate"] == update),
+            "{update}"
+        );
+    }
+    let file = root.join(format!("sessions/{}.jsonl", sid.as_str().unwrap()));
+    let ledger = fs::read_to_string(file).unwrap();
+    assert!(ledger.contains("media://") && !ledger.contains(PNG));
+    assert_eq!(fs::read_dir(root.join("media")).unwrap().count(), 1);
+    let mut second = Harness::launch(root, &[]);
+    assert!(
+        second
+            .raw("session/resume", json!({"sessionId":sid,"cwd":root}))
+            .get("error")
+            .is_some()
+    );
+    drop(h);
+    second.sid = sid;
+    second.rpc(
+        "session/resume",
+        json!({"cwd":root,"replayFrom":{"type":"start"}}),
+    );
+    assert_eq!(second.updates.last().unwrap()["state"], "idle");
+    assert_eq!(second.updates[0]["content"][0]["data"], PNG);
+    assert_eq!(second.prompt("next"), queued);
+}
+
+#[test]
+fn audio_and_video_round_trip_with_distinct_provider_encodings() {
+    let dir = tempdir().unwrap();
+    let models = r#"[{"id":"multi","modalities":["audio","video"],"context_window":10000}]"#;
+    let mut h = Harness::launch(dir.path(), &[("AGENT_MODELS", models)]);
+    h.rpc("session/new", json!({"cwd":dir.path()}));
+    let audio = B64.encode(b"RIFF0000WAVE");
+    let video = B64.encode(b"\0\0\0\x18ftypisom");
+    let prompt = json!([
+        {"type":"audio", "mimeType":"audio/wav", "data":audio},
+        {"type":"video", "mimeType":"video/mp4", "data":video}
+    ]);
+    h.rpc("session/prompt", json!({"prompt":prompt}));
+    let content = &h.end()["input"][0]["content"];
+    assert_eq!(
+        content[1]["input_audio"],
+        json!({"data":audio, "format":"wav"})
+    );
+    assert_eq!(
+        content[3]["video_url"],
+        format!("data:video/mp4;base64,{video}")
+    );
+    h.replay();
+    assert_eq!(h.updates[0]["content"], prompt);
+}
+
+#[test]
+fn cursor_updates_follow_client_capabilities_across_turns_and_replay() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut h = Harness::spawn(root, &[]);
+    assert_eq!(
+        h.raw("initialize", json!({"protocolVersion":1}))["error"]["code"],
+        -32022
+    );
+    h.initialize(json!({"rewind":{}}));
+    let init = h.initialize(json!({}));
+    assert!(init.capabilities.session.unwrap().fork.is_some());
+    h.rpc("session/new", json!({"cwd":root}));
+    let first = h.prompt("first");
+    h.end();
+    h.prompt("second");
+    h.respond(&[compact("cut", "echo handoff", 1)]);
+    h.end();
+    assert!(
+        h.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "compaction_update" && u["status"] == "completed")
+    );
+    let replay = json!({"sessionId":h.sid,"replayFrom":{"type":"start"}});
+    h.rpc("session/close", json!({}));
+    h.rpc("session/resume", replay.clone());
+    assert!(
+        h.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "replay_complete")
+    );
+    assert!(
+        !h.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "cursor_update")
+    );
+    drop(h);
+
+    let mut h = Harness::spawn(root, &[]);
+    h.initialize(json!({"cursors":{}}));
+    h.rpc("session/resume", replay);
+    let cursor = h
+        .updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "cursor_update")
+        .unwrap();
+    assert_eq!(cursor["anchor"]["messageId"], first);
+    assert_eq!(cursor["capabilities"], json!({"fork":{}}));
+}
+
+#[test]
+fn unavailable_queued_media_pauses_the_fifo_until_resume() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut h = Harness::new(root);
+    h.prompt("first");
+    let cursor = h.cursor();
+    let image = json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}],"idempotencyKey":"image"});
+    let queued = h.rpc("session/prompt", image.clone());
+    let media = root.join("media");
+    let missing = root.join("unmounted");
+    fs::rename(&media, &missing).unwrap();
+    h.end();
+    let notice = h.until("sessionUpdate", "notice");
+    assert!(notice["title"].as_str().unwrap().contains("queue paused"));
+    let error = h.raw("session/rewind", json!({"cursorId":cursor}));
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("queued prompts")
+    );
+    let last = h.prompt("last");
+    assert!(
+        h.raw(
+            "session/set_config_option",
+            json!({"configId":"model","type":"id","value":"text"})
+        )["error"]
+            .is_object()
+    );
+    h.rpc("session/close", json!({}));
+    fs::rename(&missing, &media).unwrap();
+    h.updates.clear();
+    h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    let end = h
+        .updates
+        .iter()
+        .position(|u| u["sessionUpdate"] == "replay_complete")
+        .unwrap();
+    assert_eq!(h.updates[end + 1]["sessionUpdate"], "usage_update");
+    assert_eq!(h.updates[end + 2]["state"], "running");
+    assert_eq!(h.updates[end + 3]["messageId"], queued["messageId"]);
+    assert_eq!(h.rpc("session/prompt", image), queued);
+    // The queued text prompt also depends on the image in the active prefix.
+    let (_stream, _, body) = read_post(&h.provider, "/v1/responses");
+    assert_eq!(body["input"][4]["content"][1]["type"], "input_image");
+    fs::rename(&media, &missing).unwrap();
+    h.cancel();
+    assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
+    let notice = h.until("sessionUpdate", "notice");
+    assert!(notice["title"].as_str().unwrap().contains("queue paused"));
+    assert!(!h.updates.iter().any(|u| u["messageId"] == last));
+    fs::rename(&missing, &media).unwrap();
+    h.rpc("session/resume", json!({}));
+    assert_eq!(h.end()["input"][6]["content"][0]["text"], "last");
+    assert_eq!(h.prompt("last"), last);
+}
+
+#[test]
+fn recovery_needs_a_newline_and_never_discards_a_corrupt_complete_record() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.rpc("session/set_title", json!({"title":"saved"}));
+    h.rpc("session/close", json!({}));
+    let path = dir
+        .path()
+        .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
+    let original = fs::read(&path).unwrap();
+    for partial in [
+        br#"{"type":"title","title":"torn"}"#.as_slice(),
+        b"{\"type\":\"title\",\"title\":\"\xf0\x9f",
+    ] {
+        fs::write(&path, [original.as_slice(), partial].concat()).unwrap();
+        assert_eq!(
+            h.rpc("session/list", json!({}))["sessions"][0]["title"],
+            "saved"
+        );
+        h.rpc("session/resume", json!({}));
+        h.rpc("session/close", json!({}));
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    let corrupt = [original.as_slice(), b"not json\n"].concat();
+    fs::write(&path, &corrupt).unwrap();
+    assert!(h.raw("session/resume", json!({}))["error"].is_object());
+    assert_eq!(fs::read(&path).unwrap(), corrupt);
+}
+
+#[test]
+fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("start");
+    h.respond(&[compact("compact", "echo keep", 0)]);
+    let before = h.respond(&[
+        call("one", "echo first"),
+        call("two", "sleep 30"),
+        call("never", "touch unexpected"),
+    ]);
+    h.until("toolCallId", "two");
+    h.rpc("session/set_title", json!({"title":"kept title"}));
+    let queued = h.prompt("next");
+    // Snapshot the ledger mid-batch; close normally so the child is reaped.
+    let path = dir
+        .path()
+        .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
+    let interrupted = fs::read(&path).unwrap();
+    h.rpc("session/close", json!({}));
+    fs::write(&path, &interrupted).unwrap();
+    h.updates.clear();
+    h.rpc("session/resume", json!({}));
+    let after = h.respond(&[call("inspect", r#"cat "$AGENT_SESSION""#)]);
+    let history = history_lines(&h.end(), "inspect");
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[1]["handoff"], "keep\n");
+    assert_eq!(history[2]["interrupted"], true);
+    assert_eq!(history[2]["stop_reason"], "cancelled");
+    assert_eq!(history[2]["calls"][0]["output"], "first\n");
+    assert_eq!(history[2]["calls"][1]["status"], "unknown");
+    assert_eq!(history[2]["calls"][2]["status"], "unknown");
+    assert_eq!(history[3]["text"], "next");
+    assert!(fs::read(&path).unwrap().starts_with(&interrupted));
+    assert!(h.updates.iter().any(|u| u["sessionUpdate"] == "notice"));
+    assert!(h.updates.iter().any(|u| u["messageId"] == queued));
+    assert!(!dir.path().join("unexpected").exists());
+    assert_eq!(after["input"].as_array().unwrap().len(), 4);
+    assert_eq!(after["input"][0], before["input"][0]);
+    assert_eq!(after["input"][2]["content"][0]["text"], "next");
+    // The interrupted step is still in the ledger; never reuse its number.
+    let footer = meter(&after["input"][3]);
+    assert!(footer.contains("Step 3 was interrupted"));
+    assert!(footer.ends_with("[step=4 | last_ctx=8600/10000 (86%)]"));
+    h.replay();
+    assert!(
+        !h.updates
+            .iter()
+            .any(|u| u["toolCallId"] == "one" || u["sessionUpdate"] == "notice")
+    );
+    assert_eq!(h.prompt("next"), queued);
+    assert_eq!(
+        h.rpc("session/list", json!({}))["sessions"][0]["title"],
+        "kept title"
+    );
+}
+
+#[test]
+fn rewind_does_not_overwrite_external_edits() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    let original = h.prompt("start");
+    let cursor = h.cursor();
+    h.end();
+    let path = dir
+        .path()
+        .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{}", json!({"type":"title","title":"external"})).unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(h.raw("session/rewind", json!({"cursorId":cursor}))["error"].is_object());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(h.prompt("start"), original);
+}
+
+#[test]
+fn fork_and_rewind_share_the_same_prefix_without_resurrecting_queued_prompts() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut h = Harness::new(root);
+    let sid = h.sid.clone();
+    h.rpc("session/set_title", json!({"title":"original"}));
+    h.prompt("retain");
+    h.respond(&[call(
+        "setup",
+        r#"touch workspace "$AGENT_SCRATCH/keep"; printf '\377'"#,
+    )]);
+    // The queue entry precedes the cut, but its user message does not.
+    let removed = h.prompt("remove");
+    h.end();
+    let cursor = h.until("sessionUpdate", "cursor_update")["cursorId"].clone();
+    let before = h.end();
+    h.rpc("session/fork", json!({"cursorId":cursor,"cwd":root}));
+    let scratch = root.join("scratch").join(h.sid.as_str().unwrap());
+    assert!(scratch.is_dir() && !scratch.join("keep").exists());
+    h.prompt("remove");
+    let branch = h.end();
+    assert_same_prefix(&before, &branch);
+    assert!(meter(&branch["input"][8]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
+    assert_eq!(
+        branch["input"].as_array().unwrap()[..7],
+        before["input"].as_array().unwrap()[..7]
+    );
+    h.rpc("session/delete", json!({}));
+    assert!(!scratch.exists());
+    h.sid = sid.clone();
+    let path = root.join(format!("sessions/{}.jsonl", sid.as_str().unwrap()));
+    h.rpc(
+        "session/resume",
+        json!({"cwd":root,"replayFrom":{"type":"start"}}),
+    );
+    h.rpc("session/rewind", json!({"cursorId":cursor}));
+    assert_eq!(
+        h.updates.last().unwrap()["sessionUpdate"],
+        "session_rewound"
+    );
+    let transcript = fs::read_to_string(&path).unwrap();
+    assert!(!transcript.contains(removed.as_str().unwrap()));
+    assert!(!transcript.contains(cursor.as_str().unwrap()));
+    assert!(fs::File::open(&path).unwrap().try_lock().is_err());
+    assert!(h.raw("session/rewind", json!({"cursorId":cursor}))["error"].is_object());
+    h.replay();
+    assert!(!h.updates.iter().any(|u| u["messageId"] == removed));
+    assert!(h.terminal_outputs()[0].starts_with("�\n[exit=0"));
+    assert!(root.join("workspace").exists());
+    assert!(
+        root.join("scratch")
+            .join(sid.as_str().unwrap())
+            .join("keep")
+            .exists()
+    );
+    assert_ne!(h.prompt("remove"), removed);
+    let rewound = h.end();
+    assert_eq!(rewound, branch);
+    let listed = h.rpc("session/list", json!({}));
+    assert_eq!(listed["sessions"][0]["title"], "original");
+}

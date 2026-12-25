@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
 };
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 pub struct Model {
     pub id: String,
     pub context_window: usize,
@@ -223,8 +223,11 @@ impl Settings {
         Ok(model)
     }
 
-    pub fn select(&self, current: &Config, id: &str, value: &str) -> Result<Config> {
+    // A client may reassert a saved choice, even if it's locked or unavailable.
+    pub fn select(&self, current: &Config, id: &str, value: &str) -> Result<Option<Config>> {
         match id {
+            "model" if current.model == value => Ok(None),
+            "effort" if current.effort == value => Ok(None),
             "model" => {
                 let model = self.lookup(value)?;
                 let effort = if model.efforts.contains(&current.effort) {
@@ -232,37 +235,42 @@ impl Settings {
                 } else {
                     model.default_effort()
                 };
-                Ok(model.selection(effort))
+                Ok(Some(model.selection(effort)))
             }
             "effort" => {
                 let config = self.lookup(&current.model)?.selection(value);
                 self.model(&config)?;
-                Ok(config)
+                Ok(Some(config))
             }
             _ => anyhow::bail!("unknown option: {id}"),
         }
     }
 
-    pub fn options(&self, config: &Config, locked: bool) -> Value {
-        let option = |v: &str| json!({"value":v,"name":v});
-        let mut models = vec![option(&config.model)];
-        let mut efforts = vec![option(&config.effort)];
-        if !locked {
-            models = self.models.iter().map(|m| option(&m.id)).collect();
-            if let Ok(model) = self.lookup(&config.model) {
-                efforts = model.efforts.iter().map(|e| option(e)).collect();
-                if !model.efforts.contains(&config.effort) {
-                    efforts.push(option(&config.effort));
-                }
-            } else {
-                models.push(option(&config.model));
+    // Clients also use these choices to discover models for *other* sessions.
+    // Enforce the lock on writes, never by shrinking the catalog on reads.
+    pub fn options(&self, config: &Config) -> Value {
+        fn choices<'a>(ids: impl Iterator<Item = &'a str>, current: &str) -> Vec<Value> {
+            let mut options: Vec<_> = ids.map(|id| json!({"value":id,"name":id})).collect();
+            // ACP requires currentValue to appear even if the catalog changed.
+            if !options.iter().any(|o| o["value"] == current) {
+                options.push(
+                    json!({"value":current,"name":current,"description":"Saved session value"}),
+                );
             }
+            options
         }
+        let models = self.models.iter().map(|m| m.id.as_str());
+        let efforts = self
+            .lookup(&config.model)
+            .into_iter()
+            .flat_map(|m| &m.efforts)
+            .map(String::as_str);
+        let description = "Choose before the first prompt. To change it later, start a new session or fork/rewind before that prompt.";
         json!([
-            {"configId":"model","name":"Model","category":"model","type":"select","currentValue":config.model,
-             "options":models},
-            {"configId":"effort","name":"Reasoning effort","category":"thought_level","type":"select","currentValue":config.effort,
-             "options":efforts}
+            {"configId":"model", "name":"Model", "category":"model", "description":description,
+             "type":"select", "currentValue":config.model, "options":choices(models, &config.model)},
+            {"configId":"effort", "name":"Reasoning effort", "category":"thought_level", "description":description,
+             "type":"select", "currentValue":config.effort, "options":choices(efforts, &config.effort)}
         ])
     }
 }

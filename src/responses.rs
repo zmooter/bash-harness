@@ -15,7 +15,7 @@ use std::{
     io,
     time::{Duration, SystemTime},
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
 use tokio_util::io::StreamReader;
 
 const INSTRUCTIONS: &str = r#"You are running in bash-harness on Linux. Your only tool is bash. The harness provides no sandbox. Use pwd and date for the current directory and time.
@@ -30,7 +30,8 @@ Each user prompt is one step. Each model response, including all its tool result
 
 Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing work. Ignore last_ctx immediately after compaction: it still reflects pre-compaction usage."#;
 
-pub fn step_footer(config: &Config, step: u64, tokens: usize) -> String {
+pub fn step_footer(config: &Config, step: u64, tokens: Option<usize>) -> String {
+    let tokens = tokens.unwrap_or(0);
     let size = config.context_window;
     let percent = tokens.saturating_mul(100) / size;
     format!("[step={step} | last_ctx={tokens}/{size} ({percent}%)]")
@@ -85,11 +86,15 @@ fn bash_tool() -> Value {
             },"required":["command"],"additionalProperties":false}})
 }
 
-pub fn request(settings: &Settings, log: &Ledger) -> Result<Value> {
+pub fn request(
+    settings: &Settings,
+    log: &Ledger,
+    pending: Option<&Record>,
+) -> Result<reqwest::Request> {
     let prefix = log.prefix();
     let mut input = Vec::with_capacity(log.active.len());
-    for &i in &log.active {
-        let record = &log.records[i];
+    let active = log.active.iter().map(|&i| &log.records[i]);
+    for record in active.chain(pending) {
         input.push(media::hydrate(
             settings,
             prefix.model_input(record).into_owned(),
@@ -109,7 +114,11 @@ pub fn request(settings: &Settings, log: &Ledger) -> Result<Value> {
     if let Some(limit) = settings.model(&log.config)?.max_output_tokens {
         body["max_output_tokens"] = limit.get().into();
     }
-    Ok(body)
+    let mut request = settings.http.post(&settings.endpoint).json(&body);
+    if let Some(key) = &settings.api_key {
+        request = request.bearer_auth(key);
+    }
+    request.build().context("Responses request failed")
 }
 
 // Only used to validate compaction. Count visible text, not JSON escaping,
@@ -221,34 +230,31 @@ struct Stream {
 }
 
 impl Stream {
-    fn can_retry(&self, error: &anyhow::Error) -> bool {
+    fn can_retry(&self, error: &io::Error) -> bool {
         // ACP chunks append. Once a delta has been sent, a fresh stream could
         // duplicate visible output. Only retry transport errors, not bad SSE.
-        self.ids.is_empty()
-            && error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() != io::ErrorKind::InvalidData)
+        self.ids.is_empty() && error.kind() != io::ErrorKind::InvalidData
     }
 
     fn event(&mut self, data: &str, events: &Events) -> Result<Option<Response>> {
+        let data = data.trim_end();
         ensure!(data != "[DONE]", "stream ended before response.completed");
         let mut event: Value = serde_json::from_str(data).context("invalid Responses event")?;
         let index = event["output_index"].as_u64().unwrap_or_default() as usize;
         let kind = event["type"].as_str().unwrap_or_default();
+        let mut delta = |thought| {
+            if let Some(text) = event["delta"].as_str() {
+                let mid = self.ids.entry(index).or_insert_with(id);
+                events.delta(mid, thought, text);
+            }
+        };
         match kind {
-            "response.output_text.delta"
-            | "response.refusal.delta"
-            | "response.reasoning_summary_text.delta"
-            | "response.reasoning_text.delta" => {
-                if let Some(delta) = event["delta"].as_str() {
-                    let mid = self.ids.entry(index).or_insert_with(id);
-                    events.delta(mid, kind.contains("reasoning"), delta);
-                }
-                Ok(None)
+            "response.output_text.delta" | "response.refusal.delta" => delta(false),
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                delta(true)
             }
             "response.output_item.done" => {
                 self.done.insert(index, event["item"].take());
-                Ok(None)
             }
             "error" | "response.failed" => bail!(
                 "Responses API: {}",
@@ -259,10 +265,11 @@ impl Stream {
             ),
             "response.completed" | "response.incomplete" => {
                 let incomplete = kind == "response.incomplete";
-                self.finish(event["response"].take(), incomplete).map(Some)
+                return self.finish(event["response"].take(), incomplete).map(Some);
             }
-            _ => Ok(None),
+            _ => {}
         }
+        Ok(None)
     }
 
     // Take the final response by value: its output can carry large encrypted reasoning.
@@ -315,46 +322,46 @@ fn error_message(value: &Value) -> Option<&str> {
     value["error"]["message"].as_str()
 }
 
-pub async fn stream(settings: &Settings, body: Value, events: &Events) -> Result<Response> {
-    let mut req = settings.http.post(&settings.endpoint).json(&body);
-    drop(body);
-    if let Some(key) = &settings.api_key {
-        req = req.bearer_auth(key);
-    }
-    // Build once: cloning a buffered JSON request shares the serialized bytes,
-    // including any hydrated media. Never rebuild a step or rerun its tools.
-    let request = req.build().context("Responses request failed")?;
+pub async fn stream(
+    settings: &Settings,
+    request: reqwest::Request,
+    events: &Events,
+) -> Result<Response> {
+    // Cloning a buffered JSON request shares the serialized bytes, including
+    // hydrated media. Never rebuild a step or rerun its tools on retry.
     let mut backoff = settings.retry.backoff();
     loop {
         let req = request
             .try_clone()
             .context("cannot clone Responses request")?;
-        let delay = backoff.next();
-        let (delay, reason) = match settings.http.execute(req).await {
-            Err(e) => {
-                let Some(delay) = delay.filter(|_| e.is_request() || e.is_timeout()) else {
-                    return Err(e).context("Responses request failed");
-                };
+        let (delay, reason) = match (backoff.next(), settings.http.execute(req).await) {
+            (Some(delay), Err(e)) if e.is_request() || e.is_timeout() => {
                 (delay, "Responses request failed".to_owned())
             }
-            Ok(response) if !response.status().is_success() => {
-                let status = response.status();
+            (_, Err(e)) => return Err(e).context("Responses request failed"),
+            (delay, Ok(response)) if !response.status().is_success() => {
                 let Some(delay) = delay.and_then(|d| settings.retry.http_delay(&response, d))
                 else {
                     return Err(http_error(response).await);
                 };
-                (delay, format!("Responses HTTP {status}"))
+                (delay, format!("Responses HTTP {}", response.status()))
             }
-            Ok(response) => {
+            (delay, Ok(response)) => {
+                let bytes = response.bytes_stream().map_err(io::Error::other);
+                let mut lines = StreamReader::new(bytes).lines();
+                let mut data = String::new();
                 let mut stream = Stream::default();
-                let error = match read_stream(response, &mut stream, events).await {
-                    Ok(done) => return Ok(done),
-                    Err(e) => e,
-                };
-                let Some(delay) = delay.filter(|_| stream.can_retry(&error)) else {
-                    return Err(error);
-                };
-                (delay, "Responses stream disconnected".to_owned())
+                loop {
+                    if let Err(e) = read_event(&mut lines, &mut data).await {
+                        let Some(delay) = delay.filter(|_| stream.can_retry(&e)) else {
+                            return Err(e.into());
+                        };
+                        break (delay, "Responses stream disconnected".to_owned());
+                    }
+                    if let Some(done) = stream.event(&data, events)? {
+                        return Ok(done);
+                    }
+                }
             }
         };
         events.notice(&format!(
@@ -412,38 +419,28 @@ async fn http_error(response: reqwest::Response) -> anyhow::Error {
     anyhow!("Responses HTTP {status}: {message}")
 }
 
-async fn read_stream(
-    response: reqwest::Response,
-    stream: &mut Stream,
-    events: &Events,
-) -> Result<Response> {
-    let reader = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
-    let mut lines = BufReader::new(reader).lines();
-    let mut data = String::new();
-    // A blank line or end of stream dispatches the buffered SSE event.
-    loop {
-        let line = lines.next_line().await?;
-        match line.as_deref() {
-            Some(line) if line.starts_with("data:") => {
-                data.push_str(line["data:".len()..].trim_start());
-                data.push('\n');
-            }
-            Some("") | None if !data.is_empty() => {
-                if let Some(done) = stream.event(data.trim_end(), events)? {
-                    return Ok(done);
-                }
-                data.clear();
-            }
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Responses stream disconnected before completion",
-                )
-                .into());
-            }
-            Some(_) => {}
+// A blank line or EOF dispatches the buffered SSE event. Ignore other fields
+// and keep-alives; the Responses event type is in the JSON data itself.
+async fn read_event(
+    lines: &mut Lines<impl AsyncBufRead + Unpin>,
+    data: &mut String,
+) -> io::Result<()> {
+    data.clear();
+    while let Some(line) = lines.next_line().await? {
+        if let Some(value) = line.strip_prefix("data:") {
+            data.push_str(value.trim_start());
+            data.push('\n');
+        } else if line.is_empty() && !data.is_empty() {
+            break;
         }
     }
+    if data.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Responses stream disconnected before completion",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -464,21 +461,32 @@ mod tests {
             .context("no final response")
     }
 
+    #[tokio::test]
+    async fn sse_skips_keepalives_and_joins_data_until_a_blank_line_or_eof() {
+        let input = ": ping\r\n\r\nevent: response.created\r\ndata: first\r\ndata: second\r\n\r\ndata: [DONE]";
+        let mut lines = input.as_bytes().lines();
+        let mut data = String::new();
+        read_event(&mut lines, &mut data).await.unwrap();
+        assert_eq!(data.trim_end(), "first\nsecond");
+        read_event(&mut lines, &mut data).await.unwrap();
+        assert_eq!(data.trim_end(), "[DONE]");
+    }
+
     #[test]
-    fn backoff_doubles_before_jitter_and_stays_capped_for_large_retry_counts() {
+    fn backoff_doubles_before_jitter_and_stays_capped() {
         let policy = RetryPolicy {
-            max_retries: 1_000_000,
+            max_retries: 128, // More doublings than fit in a machine word.
             initial_delay_ms: 1_000,
             max_delay_ms: 60_000,
         };
         let mut delays = policy.backoff();
-        for base in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000] {
+        let ramp = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
+        for i in 0..policy.max_retries {
+            let base = ramp.get(i).copied().unwrap_or(60_000);
             let ms = delays.next().unwrap().as_millis();
             assert!((base / 2..=base).contains(&ms));
         }
-        let (index, last) = policy.backoff().enumerate().last().unwrap();
-        assert_eq!(index, policy.max_retries - 1);
-        assert!((30_000..=60_000).contains(&last.as_millis()));
+        assert_eq!(delays.next(), None);
     }
 
     #[test]

@@ -33,9 +33,17 @@ fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+// ACP permits renegotiation until the first non-initialize request.
+#[derive(PartialEq)]
+enum Phase {
+    New,
+    Initialized,
+    Active,
+}
+
 struct Server {
     settings: Rc<Settings>,
-    initialized: bool,
+    phase: Phase,
     cursors: bool,
     rewind: bool,
     session: Option<Session>,
@@ -73,6 +81,11 @@ impl Server {
             .ok_or_else(|| v2::Error::session_not_found(sid).into())
     }
 
+    fn share(&self, mut log: Ledger) -> SharedLog {
+        self.events(&log).notices(&mut log);
+        RefCell::new(log).into()
+    }
+
     // Reuse the active ledger rather than trying to lock the same file twice.
     fn load(&self, sid: &str) -> Result<SharedLog> {
         if let Some(session) = &self.session
@@ -80,19 +93,16 @@ impl Server {
         {
             return Ok(session.log.clone());
         }
-        let mut log = Ledger::open(&self.settings, sid)?;
-        let events = self.events(&log);
-        for notice in log.notices.drain(..) {
-            events.notice(&notice);
-        }
-        Ok(RefCell::new(log).into())
+        Ok(self.share(Ledger::open(&self.settings, sid)?))
     }
 
-    fn open_log(&self, method: &str, p: &Value) -> Result<SharedLog> {
-        let settings = &self.settings;
-        match method {
-            "session/new" => {
-                Ok(RefCell::new(Ledger::create(settings, directory(p)?, None)?).into())
+    fn open_log(&self, method: &str, p: &Value, cwd: PathBuf) -> Result<SharedLog> {
+        let log = match method {
+            "session/new" => Ledger::create(&self.settings, cwd)?,
+            "session/fork" => {
+                let cursor: Option<&str> = serde::Deserialize::deserialize(&p["cursorId"])?;
+                let source = self.load(string(p, "sessionId")?)?;
+                source.borrow().fork(&self.settings, cwd, cursor)?
             }
             "session/resume" => {
                 ensure!(
@@ -100,28 +110,15 @@ impl Server {
                     "unsupported replayFrom"
                 );
                 let log = self.load(string(p, "sessionId")?)?;
-                if !p["cwd"].is_null() {
-                    ensure!(
-                        directory(p)? == log.borrow().cwd,
-                        "resume cwd must match saved session"
-                    );
-                }
-                Ok(log)
-            }
-            "session/fork" => {
-                let source = self.load(string(p, "sessionId")?)?;
-                let source = source.borrow();
-                let cwd = if p["cwd"].is_null() {
-                    source.cwd.clone()
-                } else {
-                    directory(p)?
-                };
-                let cursor: Option<&str> = serde::Deserialize::deserialize(&p["cursorId"])?;
-                let fork = Ledger::create(settings, cwd, Some((&source, cursor)))?;
-                Ok(RefCell::new(fork).into())
+                ensure!(
+                    cwd == log.borrow().cwd,
+                    "resume cwd must match saved session"
+                );
+                return Ok(log);
             }
             _ => unreachable!(),
-        }
+        };
+        Ok(self.share(log))
     }
 
     async fn open(&mut self, method: &str, p: &Value) -> Result<Value> {
@@ -137,23 +134,25 @@ impl Server {
                 && p["systemPrompt"].is_null(),
             "unsupported session options"
         );
-        let log = self.open_log(method, p)?;
-        let settings = &self.settings;
-        let resume = method == "session/resume";
-        let events = self.events(&log.borrow());
+        // Finish fallible broker setup before publishing a new ledger.
+        let cwd = directory(p)?;
         let broker = if servers.is_empty() {
             None
         } else {
             Some(mcp_cli::Broker::start(
                 servers,
-                &log.borrow().cwd,
+                &cwd,
                 &std::env::current_exe()?,
             )?)
         };
-        if resume && !p["replayFrom"].is_null() {
-            events.replay(settings, &log.borrow())?;
+        let log = self.open_log(method, p, cwd)?;
+        let settings = &self.settings;
+        let resume = method == "session/resume";
+        let events = self.events(&log.borrow());
+        if resume {
+            events.resume(settings, &log.borrow(), !p["replayFrom"].is_null())?;
         }
-        let mut result = json!({"configOptions":log.borrow().options(settings)});
+        let mut result = json!({"configOptions":settings.options(&log.borrow().config)});
         if !resume {
             result["sessionId"] = events.sid.clone().into();
         }
@@ -208,11 +207,11 @@ impl Server {
             )
             .into());
         }
-        ensure!(!self.initialized, "already initialized");
+        ensure!(self.phase != Phase::Active, "already initialized");
         let session = &p["capabilities"]["session"];
         self.rewind = session["rewind"].is_object();
         self.cursors = self.rewind || session["cursors"].is_object();
-        self.initialized = true;
+        self.phase = Phase::Initialized;
         let mut prompt = json!({});
         for model in &self.settings.models {
             for kind in &model.modalities {
@@ -233,7 +232,8 @@ impl Server {
         if method == "initialize" {
             return self.initialize(p);
         }
-        ensure!(self.initialized, "initialize ACP v2 first");
+        ensure!(self.phase != Phase::New, "initialize ACP v2 first");
+        self.phase = Phase::Active;
         match method {
             "session/new" | "session/fork" | "session/resume" => return self.open(method, p).await,
             "session/list" => {
@@ -261,9 +261,7 @@ impl Server {
                         title: title.into(),
                     })?;
                 if let Ok(session) = self.active(p) {
-                    session
-                        .events
-                        .update(json!({"sessionUpdate":"session_info_update","title":title}));
+                    session.events.title(title);
                 }
                 return Ok(json!({"title":title}));
             }
@@ -284,8 +282,8 @@ impl Server {
         Ok(json!({}))
     }
 
-    async fn receive(&mut self, line: &str) {
-        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+    async fn receive(&mut self, line: &[u8]) {
+        let Ok(msg) = serde_json::from_slice::<Value>(line) else {
             return error(Value::Null, v2::Error::parse_error());
         };
         let method = msg["method"].as_str().unwrap_or_default();
@@ -345,24 +343,31 @@ fn main() -> Result<std::process::ExitCode> {
 async fn serve() -> Result<()> {
     let mut server = Server {
         settings: Rc::new(Settings::load()?),
-        initialized: false,
+        phase: Phase::New,
         cursors: false,
         rewind: false,
         session: None,
     };
     let (tx, mut rx) = mpsc::channel(32);
     std::thread::spawn(move || {
-        for line in io::stdin().lock().lines().map_while(Result::ok) {
+        // Decode each JSON frame independently. Invalid UTF-8 is a parse
+        // error for that frame, not the end of the client connection.
+        for line in io::stdin().lock().split(b'\n') {
             if tx.blocking_send(line).is_err() {
                 break;
             }
         }
     });
+    let mut interrupt = signal(SignalKind::interrupt())?;
     let mut term = signal(SignalKind::terminate())?;
     loop {
         tokio::select! {
             line = rx.recv() => match line {
-                Some(line) => server.receive(&line).await,
+                Some(Ok(line)) => server.receive(&line).await,
+                Some(Err(error)) => {
+                    server.close().await?;
+                    return Err(error).context("reading ACP stdin");
+                }
                 None => break,
             },
             result = server.run_turn() => {
@@ -372,7 +377,7 @@ async fn serve() -> Result<()> {
                     server.close().await?;
                 }
             }
-            _ = tokio::signal::ctrl_c() => break,
+            _ = interrupt.recv() => break,
             _ = term.recv() => break,
         }
     }

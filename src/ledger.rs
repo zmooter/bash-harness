@@ -2,7 +2,7 @@ use crate::{
     config::{Config, Settings},
     guidance,
     history::Transcript,
-    id,
+    id, responses,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     fs::{self, File},
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{self, BufRead, BufReader, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, FileExt, MetadataExt},
     path::{Path, PathBuf},
 };
@@ -144,7 +144,6 @@ impl Record {
 
 pub struct Ledger {
     pub id: String,
-    path: PathBuf,
     transcript: Transcript,
     pub scratch: PathBuf,
     file: File,
@@ -203,8 +202,7 @@ fn scan(file: &File, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<Optio
     Ok(None)
 }
 
-fn stage(path: &Path, records: &[Record]) -> Result<NamedTempFile> {
-    let dir = path.parent().unwrap();
+fn stage(dir: &Path, records: &[Record]) -> Result<NamedTempFile> {
     let mut tmp = NamedTempFile::new_in(dir)?;
     tmp.as_file().try_lock()?;
     {
@@ -230,41 +228,30 @@ impl Ledger {
             .collect()
     }
 
-    pub fn create(
-        settings: &Settings,
-        cwd: PathBuf,
-        source: Option<(&Self, Option<&str>)>,
-    ) -> Result<Self> {
+    pub fn create(settings: &Settings, cwd: PathBuf) -> Result<Self> {
         let sid = id();
-        let path = settings.root.join("sessions").join(format!("{sid}.jsonl"));
-        let records = if let Some((src, cursor)) = source {
-            let end = match cursor {
-                Some(cid) => src.cursor(cid)?,
-                None => src.records.len(),
-            };
-            let mut prefix = src.branch_prefix(end);
-            if let Record::Meta { cwd: original, .. } = &mut prefix[0] {
-                *original = cwd;
-            }
-            prefix
-        } else {
-            vec![Record::Meta {
-                prefix: PromptPrefix::new(
-                    &sid,
-                    guidance::snapshot(settings, &cwd)?,
-                    &settings.default,
-                ),
-                cwd,
-                config: settings.default.clone(),
-            }]
+        let meta = Record::Meta {
+            prefix: PromptPrefix::new(&sid, guidance::snapshot(settings, &cwd)?, &settings.default),
+            cwd,
+            config: settings.default.clone(),
         };
-        let file = stage(&path, &records)?.persist(&path)?;
-        File::open(path.parent().unwrap())?.sync_all()?;
-        Self::fold(settings, sid, path, file, records)
+        Self::publish(settings, sid, vec![meta], None)
+    }
+
+    pub fn fork(&self, settings: &Settings, cwd: PathBuf, cursor: Option<&str>) -> Result<Self> {
+        let end = match cursor {
+            Some(cid) => self.cursor(cid)?,
+            None => self.records.len(),
+        };
+        let mut prefix = self.branch_prefix(end);
+        if let Record::Meta { cwd: original, .. } = &mut prefix[0] {
+            *original = cwd;
+        }
+        Self::publish(settings, id(), prefix, None)
     }
 
     pub fn open(settings: &Settings, sid: &str) -> Result<Self> {
-        let (path, file) = locked(&settings.root, sid)?;
+        let (_, file) = locked(&settings.root, sid)?;
         let mut records = Vec::new();
         let torn = scan(&file, |line| {
             records.push(serde_json::from_slice(line)?);
@@ -274,7 +261,7 @@ impl Ledger {
             file.set_len(end)?;
             file.sync_data()?;
         }
-        let mut log = Self::fold(settings, sid.into(), path, file, records)?;
+        let mut log = Self::fold(settings, sid.into(), file, records)?;
         if torn.is_some() {
             log.notices.push("Trimmed a torn ledger line".into());
         }
@@ -296,13 +283,7 @@ impl Ledger {
         Ok(log)
     }
 
-    fn fold(
-        settings: &Settings,
-        id: String,
-        path: PathBuf,
-        file: File,
-        records: Vec<Record>,
-    ) -> Result<Self> {
+    fn fold(settings: &Settings, id: String, file: File, records: Vec<Record>) -> Result<Self> {
         let Some(Record::Meta { cwd, config, .. }) = records.first() else {
             anyhow::bail!("missing session metadata")
         };
@@ -313,7 +294,6 @@ impl Ledger {
             .create(&scratch)?;
         let mut log = Self {
             id,
-            path,
             transcript: Transcript::default(),
             end: file.metadata()?.len(),
             file,
@@ -336,7 +316,7 @@ impl Ledger {
 
     // Compaction shortens active input, not the history of measurements. Rewind
     // removes both. A turn can also end with usage but no response items.
-    pub fn last_input_tokens(&self) -> usize {
+    pub fn last_input_tokens(&self) -> Option<usize> {
         self.history
             .iter()
             .rev()
@@ -345,7 +325,13 @@ impl Ledger {
                 Record::TurnEnd { usage, .. } => input_tokens(usage),
                 _ => None,
             })
-            .unwrap_or(0)
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.records.iter().rev().find_map(|record| match record {
+            Record::Title { title } => Some(title.as_str()),
+            _ => None,
+        })
     }
 
     pub fn prefix(&self) -> &PromptPrefix {
@@ -422,14 +408,30 @@ impl Ledger {
             .write_all_at(&line, self.end)
             .and_then(|_| self.file.sync_data())
         {
+            // Sync the truncation too: otherwise a crash could resurrect a
+            // record that was reported as failed and never applied.
             self.file
                 .set_len(self.end)
-                .context("failed to roll back ledger append")?;
+                .and_then(|()| self.file.sync_data())
+                .with_context(|| format!("failed to roll back ledger append after: {error}"))?;
             return Err(error.into());
         }
         self.end += line.len() as u64;
         self.apply(rec);
         Ok(())
+    }
+
+    // Publish live snapshots from the same saved items used for replay.
+    pub fn record_item(&mut self, step: u64, data: Item) -> Result<&Item> {
+        self.append(Record::Item {
+            turn: self.turn,
+            step,
+            data,
+        })?;
+        let Some(Record::Item { data, .. }) = self.records.last() else {
+            unreachable!("just appended an item")
+        };
+        Ok(data)
     }
 
     pub fn finish_turn(&mut self, reason: &str, usage: Value) -> Result<()> {
@@ -447,7 +449,9 @@ impl Ledger {
         })
     }
 
-    pub fn insert(&mut self, p: Submission, mut footer: String) -> Result<()> {
+    pub fn user_record(&self, p: Submission) -> Record {
+        let step = self.step + 1;
+        let mut footer = responses::step_footer(&self.config, step, self.last_input_tokens());
         // Recovery keeps the interrupted step number but removes it from active input.
         if self
             .active
@@ -467,11 +471,11 @@ impl Ledger {
             idempotency_key: p.idempotency_key,
             ..Item::default()
         };
-        self.append(Record::Item {
+        Record::Item {
             turn: self.turn + 1,
-            step: self.step + 1,
+            step,
             data,
-        })
+        }
     }
 
     pub fn duplicate(&self, key: &str) -> Option<&str> {
@@ -518,16 +522,14 @@ impl Ledger {
             .reader(&self.records, self.step, &settings.root)
     }
 
-    pub fn options(&self, settings: &Settings) -> Value {
-        settings.options(&self.config, self.turn != 0)
-    }
-
     // Before the first prompt there is no provider history to invalidate. Replace
     // the metadata and frozen instructions together, not as replayable switches.
     pub fn configure(&mut self, settings: &Settings, config: Config) -> Result<()> {
         ensure!(
             self.turn == 0,
-            "model and effort are locked after the first prompt"
+            "This session is locked to model {:?} and effort {:?}. Start a new session or fork/rewind before the first prompt to change them.",
+            self.config.model,
+            self.config.effort
         );
         let mut records = self.records.clone();
         records[0] = Record::Meta {
@@ -554,21 +556,35 @@ impl Ledger {
     }
 
     fn replace(&mut self, settings: &Settings, records: Vec<Record>) -> Result<()> {
-        // Fold before committing. Both inodes stay locked across the rename, and
-        // no fallible work separates the on-disk swap from the in-memory swap.
-        let dir = File::open(self.path.parent().unwrap())?;
-        let (file, tmp) = stage(&self.path, &records)?.into_parts();
-        let replacement = Self::fold(settings, self.id.clone(), self.path.clone(), file, records)?;
-        check_current(&self.file, &self.path)?;
-        self.check_length()?;
-        tmp.persist(&self.path)?;
-        *self = replacement;
-        if let Err(error) = dir.sync_all() {
-            self.notices.push(format!(
-                "Replaced ledger, but could not sync its directory: {error}"
+        *self = Self::publish(settings, self.id.clone(), records, Some(self))?;
+        Ok(())
+    }
+
+    // Create, fork, configure and rewind all publish a fully folded ledger.
+    // Keep both locks across replacement. After rename, never report failure
+    // to the caller: the new file is authoritative even if directory sync fails.
+    fn publish(
+        settings: &Settings,
+        sid: String,
+        records: Vec<Record>,
+        previous: Option<&Self>,
+    ) -> Result<Self> {
+        let dir = settings.root.join("sessions");
+        let path = dir.join(format!("{sid}.jsonl"));
+        let directory = File::open(&dir)?;
+        let (file, tmp) = stage(&dir, &records)?.into_parts();
+        let mut log = Self::fold(settings, sid, file, records)?;
+        if let Some(old) = previous {
+            check_current(&old.file, &path)?;
+            old.check_length()?;
+        }
+        tmp.persist(&path)?;
+        if let Err(error) = directory.sync_all() {
+            log.notices.push(format!(
+                "Published ledger, but could not sync its directory: {error}"
             ));
         }
-        Ok(())
+        Ok(log)
     }
 
     pub fn list(root: &Path, filter: Option<&Path>) -> Result<Value> {
@@ -587,7 +603,13 @@ impl Ledger {
             }
             let mut title = None;
             let mut cwd = None;
-            scan(&File::open(&path)?, |line| {
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                // Another process can delete a session while we list.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            scan(&file, |line| {
                 if let Ok(info) = serde_json::from_slice::<Info>(line) {
                     if info.cwd.is_some() {
                         cwd = info.cwd;
@@ -611,9 +633,10 @@ impl Ledger {
 
     pub fn delete(root: &Path, sid: &str) -> Result<()> {
         let (path, _lock) = locked(root, sid)?;
-        let scratch = root.join("scratch").join(sid);
-        if scratch.exists() {
-            fs::remove_dir_all(scratch)?;
+        // Keep the ledger until its scratch is gone, so a failure can be retried.
+        match fs::remove_dir_all(root.join("scratch").join(sid)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
         fs::remove_file(path)?;
         Ok(())

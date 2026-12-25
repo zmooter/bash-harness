@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result};
 use futures_util::{FutureExt, future::LocalBoxFuture};
 use serde_json::{Value, json};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, fmt::Write, rc::Rc};
 use tokio_util::sync::CancellationToken;
 
 pub type SharedLog = Rc<RefCell<Ledger>>;
@@ -51,6 +51,7 @@ impl Worker {
         log: SharedLog,
         events: Events,
         mcp: Option<mcp_cli::Environment>,
+        first_request: reqwest::Request,
     ) -> Self {
         let control = Rc::new(Control::default());
         let turn = Turn {
@@ -63,7 +64,7 @@ impl Worker {
         };
         Self {
             control,
-            done: turn.run().boxed_local(),
+            done: turn.run(first_request).boxed_local(),
         }
     }
 }
@@ -78,9 +79,9 @@ struct Turn {
 }
 
 impl Turn {
-    async fn run(mut self) -> Result<()> {
+    async fn run(mut self, first_request: reqwest::Request) -> Result<()> {
         // Leave a failed step open for recovery rather than sealing a partial batch.
-        let result = self.generate().await.and_then(|reason| {
+        let result = self.generate(first_request).await.and_then(|reason| {
             self.log.borrow_mut().finish_turn(reason, self.usage)?;
             Ok(reason)
         });
@@ -100,13 +101,14 @@ impl Turn {
         result.map(|_| ())
     }
 
-    async fn generate(&mut self) -> Result<&'static str> {
+    async fn generate(&mut self, first_request: reqwest::Request) -> Result<&'static str> {
+        let mut request = Ok(first_request);
         let cancel = self.control.cancel.clone();
         loop {
             let response = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok("cancelled"),
-                result = self.request() => match result {
+                result = async { responses::stream(&self.settings, request?, &self.events).await } => match result {
                     Ok(response) => response,
                     Err(e) => {
                         self.events.notice(&format!("{e:#}"));
@@ -126,37 +128,34 @@ impl Turn {
             if reason != "end_turn" {
                 return Ok(reason);
             }
+            request = responses::request(&self.settings, &self.log.borrow(), None);
         }
-    }
-
-    async fn request(&self) -> Result<responses::Response> {
-        let body = responses::request(&self.settings, &self.log.borrow())?;
-        responses::stream(&self.settings, body, &self.events).await
     }
 
     // Save the entire provider response before running any of its calls.
     fn record_response(&mut self, response: responses::Response) -> Result<Vec<Item>> {
         let mut log = self.log.borrow_mut();
-        let turn = log.turn;
         let step = log.step + 1;
         self.usage = response.usage;
         let measured = input_tokens(&self.usage);
-        let mut request = measured;
+        let mut items = response.items;
+        if let Some(first) = items.first_mut() {
+            first.input_tokens = measured;
+        }
         let mut calls = Vec::new();
-        let mut items = response.items.into_iter();
+        let mut items = items.into_iter();
         while let Some(mut data) = items.next() {
-            data.input_tokens = request.take();
-            if data.item["type"] == "function_call" {
-                calls.push(data.clone());
-            } else {
-                self.events.agent(&data);
-                if items.len() == 0 && calls.is_empty() {
-                    // A single-item response hasn't stored its usage yet.
-                    let tokens = measured.unwrap_or_else(|| log.last_input_tokens());
-                    data.footer = Some(responses::step_footer(&log.config, step, tokens));
-                }
+            let is_call = data.item["type"] == "function_call";
+            if !is_call && calls.is_empty() && items.len() == 0 {
+                let tokens = measured.or_else(|| log.last_input_tokens());
+                data.footer = Some(responses::step_footer(&log.config, step, tokens));
             }
-            log.append(Record::Item { turn, step, data })?;
+            let saved = log.record_item(step, data)?;
+            if is_call {
+                calls.push(saved.clone());
+            } else {
+                self.events.agent(saved);
+            }
         }
         if let Some(tokens) = measured {
             self.events.usage(tokens, log.config.context_window);
@@ -277,7 +276,6 @@ impl Turn {
 
     fn finish_call(&self, call: Item, out: Output, skipped: bool, last: bool) -> Result<()> {
         let mut log = self.log.borrow_mut();
-        let turn = log.turn;
         let step = log.step;
         let status = if out.cancelled {
             "cancelled"
@@ -289,12 +287,13 @@ impl Turn {
         let exit = out
             .code
             .map_or_else(|| status.to_owned(), |code| code.to_string());
-        let text = format!("{}\n[exit={exit} | {:.1}s]", out.text, out.seconds);
+        let mut text = out.text;
+        write!(text, "\n[exit={exit} | {:.1}s]", out.seconds)?;
         let output = if out.media.is_empty() {
             Value::String(text)
         } else {
-            let mut parts = vec![json!({"type":"input_text","text":text})];
-            parts.extend(out.media);
+            let mut parts = out.media;
+            parts.insert(0, json!({"type":"input_text","text":text}));
             Value::Array(parts)
         };
         let mut item = json!({"type":"function_call_output","call_id":call.item["call_id"]});
@@ -310,7 +309,6 @@ impl Turn {
             seconds: (!skipped).then_some(out.seconds),
             ..Item::default()
         };
-        log.append(Record::Item { turn, step, data })?;
-        self.events.finished(log.records.last().unwrap())
+        self.events.finished(log.record_item(step, data)?)
     }
 }

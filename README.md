@@ -1,18 +1,18 @@
 # bash-harness
 
-A Linux [ACP v2](https://agentclientprotocol.com/) server for the OpenAI Responses API. The model gets one tool, `bash`, and decides when to compact its context. An ACP client drives the session over stdio. There is no REPL.
+A Linux [ACP v2](https://agentclientprotocol.com/) server for the OpenAI Responses API. An ACP client drives the session over stdio. The model has one tool, `bash`, and decides when to compact its context. There is no REPL.
 
-**Run only with trusted clients and projects.** Bash inherits the server user's environment (including credentials), filesystem and network access. Clients can supply MCP executables and URLs. The harness has no sandbox or permission prompts. For isolation, run the whole server in a VM or container. Rewind changes the transcript, not workspace files.
+**Use only with trusted clients and projects.** Bash inherits the server user's environment (including credentials), filesystem and network access. Clients can supply MCP executables and URLs. There is no sandbox or permission prompt. For isolation, run the whole server in a VM or container.
 
 ## Run
 
-Build with stable Rust and put Bash on `PATH`. Session history uses Linux `memfd_create` and `/proc/self/fd`:
+Build with stable Rust. You need Bash on `PATH` and Linux with `memfd_create` and `/proc/self/fd`.
 
 ```sh
 cargo build --release --locked
 ```
 
-Configure your ACP client to launch the absolute path to `target/release/bash-harness`. In the client's environment, set `OPENAI_API_KEY` if needed and `AGENT_MODELS` to match your endpoint. Replace the example IDs and limits with real ones:
+Configure your ACP client to launch the absolute path to `target/release/bash-harness`. Set `OPENAI_API_KEY` if your endpoint requires it. Set `AGENT_MODELS` to a nonempty JSON array, replacing the example IDs and limits with real ones:
 
 ```sh
 export AGENT_MODELS='[
@@ -21,27 +21,27 @@ export AGENT_MODELS='[
 ]'
 ```
 
-- `AGENT_MODELS` must be a nonempty JSON array. Each model needs a unique `id` and a positive `context_window` in tokens. New sessions start with the first model.
-- `efforts` defaults to `["low","medium","high"]`. `default_effort` selects an entry without changing the display order; it defaults to the first. Choosing a model before the first prompt keeps the current effort if supported, otherwise uses the new model’s default.
-- `max_output_tokens` limits **one response, including reasoning**. Omit it to use the endpoint default. If a turn ends with `max_tokens` before an answer or tool call, check this limit.
+- Each model needs a unique `id` and a positive `context_window` in tokens. The first model is the default.
+- `efforts` defaults to `["low","medium","high"]`. `default_effort` selects an entry without reordering the list and defaults to the first. Switching models keeps the current effort if supported.
+- `max_output_tokens` limits **one response, including reasoning**. Omit it for the endpoint default. Check this limit if a turn ends with `max_tokens` before an answer or tool call.
 - Text is always enabled. List only [modalities](#media) supported in both prompts and tool outputs.
 
-| Other environment variables | Default | Purpose |
+| Other startup settings | Default | Purpose |
 | --- | --- | --- |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API root. The harness appends `/responses` or, for a bare origin, `/v1/responses`. |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API root. Append `/responses`, or `/v1/responses` for a bare origin. |
 | `OPENAI_API_KEY` | unset | Optional bearer token. |
-| `AGENT_STATE_DIR` | `$HOME/.local/state/bash-harness` | Sessions, scratch, shared media and output logs. Use separate directories for unrelated endpoints. |
+| `AGENT_STATE_DIR` | `$HOME/.local/state/bash-harness` | Sessions, scratch, shared media and spill logs. Use separate directories for unrelated endpoints. |
 | `AGENT_PROJECT_INSTRUCTIONS` | `1` | Set to `0` to disable project guidance, not global guidance. |
-| `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded size per attachment in bytes. |
-| `AGENT_MAX_RETRIES` | `2` | Retries per Responses API request, excluding the first attempt. `0` disables retries. |
-| `AGENT_RETRY_INITIAL_DELAY_MS` | `500` | Initial backoff in milliseconds, before jitter. |
-| `AGENT_RETRY_MAX_DELAY_MS` | `60000` | Maximum backoff and longest accepted `Retry-After` wait in milliseconds. |
+| `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded bytes per attachment. |
+| `AGENT_MAX_RETRIES` | `2` | Retries per Responses request. `0` disables retries. |
+| `AGENT_RETRY_INITIAL_DELAY_MS` | `500` | Initial backoff before jitter. Must be positive and no greater than the maximum. |
+| `AGENT_RETRY_MAX_DELAY_MS` | `60000` | Maximum backoff and longest accepted `Retry-After` wait. |
 
-**Request retries:** The harness retries transport failures, early disconnects and HTTP 408, 409, 429 or 5xx. Each wait is randomized between 50% and 100% of the current backoff, which doubles until capped. With the defaults, the two waits are 250–500 ms and 500–1,000 ms. A provider's `Retry-After` (seconds or HTTP date) overrides the wait. If it exceeds the configured maximum, the turn fails instead. The client gets an ACP `notice` before each retry. `session/cancel` interrupts the wait.
+### Retries
 
-The harness reads these settings at startup, not from the session transcript. Use nonnegative integers for retry counts and positive integers for delays. The initial delay must not exceed the maximum.
+Transport failures, early disconnects and HTTP 408, 409, 429 or 5xx are retryable **until the first text, refusal or reasoning chunk reaches the client**. Retries reuse the same request body and never rerun Bash. A provider may still bill for a disconnected attempt.
 
-Retries reuse the same request body and never rerun Bash commands. Once a text, refusal or reasoning chunk reaches the client, the harness reports a disconnect instead of retrying. A provider may still bill for an attempt that disconnected before returning output.
+Backoff doubles up to the cap. Each wait is randomized between half and all of the current delay. A provider's `Retry-After` (seconds or HTTP date) overrides the wait; a delay above the cap fails the turn. The client gets a `notice` before each retry. `session/cancel` interrupts the wait.
 
 ## ACP exchange
 
@@ -56,30 +56,33 @@ Stdin and stdout carry newline-delimited JSON-RPC 2.0 using the ACP v2 preview i
 
 Keep stdin open. A prompt returns a `messageId` without waiting for generation. Retry with the same `idempotencyKey` to avoid duplicate submissions. Read `session/update` notifications through the idle `state_update`. Chunks append; final snapshots replace content for the same ID. Terminal output is base64 encoded.
 
-One session is active at a time. While a turn runs, further prompts queue on disk in order. Open, fork or rewind while idle.
+### Session settings
 
-**Choose `model` and `effort` before the first prompt.** The first accepted prompt locks both to avoid replaying opaque reasoning with a different configuration. The client receives a `config_option_update` with just the selected values. Reasserting them is a no-op. Cancellation, compaction (even `compact_after: 0`), resume and forks with retained history do not unlock them. To choose again, start a new session or fork/rewind before the first prompt if its cursor is still active.
+**Choose `model` and `effort` before the first prompt.** The catalog stays visible for clients discovering models for new sessions. Once a prompt is accepted, the harness rejects changes in that conversation to avoid replaying opaque reasoning with a different configuration. Reasserting the saved values is harmless. Cancellation, compaction, resume and forks with retained history do not unlock them. To choose again, start a new session or fork/rewind before the first prompt.
 
-| Operation | Behavior |
+The first prompt also fixes the context window and input types. Expanding them on restart affects new conversations only. `max_output_tokens` remains adjustable. If the saved configuration is no longer supported, replay still works but generation fails rather than silently switching models. If the first request cannot be prepared, the queue pauses with a `notice`. Restore the configuration or missing attachment and resume. To continue without a stuck queue, fork the session.
+
+### Session operations
+
+Only one session is active. While a turn runs, further prompts queue on disk in order. Open, fork or rewind while idle.
+
+| Method | Behavior |
 | --- | --- |
-| `session/cancel` | Notification. Stop the foreground turn and proceed to the next queued prompt. |
-| `tool_call/cancel`, `terminal/cancel` | Requests. Stop only the matching command and let the model continue. |
+| `session/cancel` | Notification. Stop the foreground turn and start the next queued prompt. |
+| `tool_call/cancel`, `terminal/cancel` | Requests. Stop just the matching command and let the model continue. |
 | `session/close` | Cancel the turn and leave queued prompts for resume. |
-| `session/resume` | Send `sessionId` and `cwd`. Include `"replayFrom":{"type":"start"}` for full history through `replay_complete`; omit for no replay. A `state_update` precedes the response. |
-| `session/fork`, `session/rewind` | Pass `cursorId` to branch or rewind to just before a user message. Fork without a cursor copies through the end. Forks get fresh scratch and no queue, and can specify a different `cwd`. |
-| `session/list`, `session/set_title`, `session/delete` | Manage stored sessions. Delete removes the ledger and scratch, not shared media or spill logs. |
+| `session/resume` | Send `sessionId` and the saved `cwd`. Include `"replayFrom":{"type":"start"}` for full history through `replay_complete`; omit for no replay. Current title and measured usage (if known), then `state_update`, precede the response. |
+| `session/fork` | Send `sessionId` and `cwd` (which may differ). Copy through the end or up to a `cursorId`, with fresh scratch and no queue. |
+| `session/rewind` | Permanently cut the transcript at `cursorId`. Requires an empty queue. Keep the session ID, title, settings, cwd and scratch. **Workspace files are not rolled back.** |
+| `session/list`, `session/set_title`, `session/delete` | Manage saved sessions. Delete removes the ledger and scratch, not shared media or spill logs. |
 
-Advertise `capabilities.session.cursors: {}` for `cursor_update` notifications with forkable positions, or `rewind: {}` as above for both operations. Compaction expires cursors in the replaced history.
-
-**Rewind is an in-place fork.** It permanently removes the selected user message and all later turns from the session transcript. Step and turn numbers resume from the retained prefix. Rewinding to the first prompt starts again at step 1 with the original guidance. The session ID, title, model, effort, scratch directory and workspace are unchanged. Rewind requires an empty prompt queue. Use fork instead to keep both histories.
-
-The first prompt also fixes the context window and supported input types. A larger window or additional input types on restart apply to new conversations, not existing ones. `max_output_tokens` remains adjustable at startup. If the saved model or effort is unavailable or its capabilities have shrunk, you can still replay the conversation. Generation fails rather than switching settings. A `notice` explains a paused queue. Restore the configuration or missing attachment and resume; queued prompts stay in order.
+A cursor points **before** a user message. Advertise `capabilities.session.cursors: {}` for forkable `cursor_update` positions or `rewind: {}` as above for both operations. Compaction expires cursors in replaced history.
 
 ### Session guidance
 
 `session/new` snapshots global `$XDG_CONFIG_HOME/bash-harness/AGENTS.md` (default `~/.config/bash-harness/AGENTS.md`), then `AGENTS.md` directly in the working directory. Project guidance takes precedence. There is no Git, parent-directory or skills discovery. Reference additional files for the model to read through Bash.
 
-Missing files are skipped. Files must be regular UTF-8 files totaling at most 64 KiB. Project symlinks must resolve inside the working directory. Resume and fork reuse the snapshot, even if a fork changes directories. Start a new session to pick up edits.
+Missing files are skipped. Files must be regular UTF-8 files totaling at most 64 KiB. Project symlinks must resolve inside the working directory. Resume, rewind and fork reuse the snapshot, even if a fork changes directories.
 
 Guidance appears only in the model's copy of step 1's user message, before the prompt. It is not a system instruction or part of ACP replay. `compact_after: 0` drops it with the first prompt; include any still-relevant rules in the handoff.
 

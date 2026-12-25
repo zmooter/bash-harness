@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     io::{self, Write},
     path::Path,
 };
@@ -40,15 +41,26 @@ impl Events {
         self.update(json!({"sessionUpdate":"notice","severity":"warning","title":message}));
     }
 
+    // Recovery and ledger replacement can succeed with warnings.
+    pub fn notices(&self, log: &mut Ledger) {
+        for notice in log.notices.drain(..) {
+            self.notice(&notice);
+        }
+    }
+
+    pub fn title(&self, title: &str) {
+        self.update(json!({"sessionUpdate":"session_info_update", "title":title}));
+    }
+
     pub fn usage(&self, used: usize, size: usize) {
         self.update(json!({"sessionUpdate":"usage_update","used":used,"size":size}));
     }
 
     pub fn delta(&self, mid: &str, thought: bool, text: &str) {
-        self.update(
-            json!({"sessionUpdate":if thought {"agent_thought_chunk"} else {"agent_message_chunk"},
-            "messageId":mid,"content":{"type":"text","text":text}}),
-        );
+        self.update(json!({
+            "sessionUpdate": if thought { "agent_thought_chunk" } else { "agent_message_chunk" },
+            "messageId": mid, "content": {"type":"text", "text":text}
+        }));
     }
 
     pub fn user(&self, message_id: &str, cursor: Option<&str>, content: Vec<Value>) {
@@ -62,10 +74,10 @@ impl Events {
             if self.rewind {
                 caps["rewind"] = json!({});
             }
-            self.update(
-                json!({"sessionUpdate":"cursor_update","cursorId":cursor_id,"capabilities":caps,
-                "anchor":{"type":"user_message","messageId":message_id,"position":"before"}}),
-            );
+            self.update(json!({
+                "sessionUpdate": "cursor_update", "cursorId": cursor_id, "capabilities": caps,
+                "anchor": {"type":"user_message", "messageId":message_id, "position":"before"}
+            }));
         }
     }
 
@@ -87,7 +99,10 @@ impl Events {
             })
             .collect();
         if !parts.is_empty() {
-            self.update(json!({"sessionUpdate":if thought {"agent_thought"} else {"agent_message"},"messageId":data.message_id,"content":parts}));
+            self.update(json!({
+                "sessionUpdate": if thought { "agent_thought" } else { "agent_message" },
+                "messageId": data.message_id, "content": parts
+            }));
         }
     }
 
@@ -99,55 +114,73 @@ impl Events {
         };
         let command = args["command"].as_str().unwrap_or_default();
         // Link the terminal first so clients don't project it as a standalone command.
-        self.update(
-            json!({"sessionUpdate":"tool_call_update","toolCallId":data.item["call_id"],
-            "kind":"execute","name":"bash","title":command,"status":"in_progress","rawInput":args,
-            "content":[{"type":"terminal","terminalId":data.terminal_id}],"capabilities":caps}),
-        );
-        self.update(
-            json!({"sessionUpdate":"terminal_update","terminalId":data.terminal_id,
-            "command":command,"cwd":cwd,"capabilities":caps}),
-        );
+        self.update(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": data.item["call_id"],
+            "kind": "execute", "name": data.item["name"],
+            "title": command.trim_start().lines().next().unwrap_or("bash"),
+            "status": "in_progress", "rawInput": args, "capabilities": caps,
+            "content": [{"type":"terminal", "terminalId":data.terminal_id}]
+        }));
+        self.update(json!({
+            "sessionUpdate": "terminal_update", "terminalId": data.terminal_id,
+            "command": command, "cwd": cwd, "capabilities": caps
+        }));
     }
 
-    pub fn finished(&self, record: &Record) -> Result<()> {
-        let Record::Item { data, .. } = record else {
-            anyhow::bail!("expected a command result")
-        };
-        let Some(terminal) = data.terminal_id.as_deref() else {
-            anyhow::bail!("missing terminal ID in ledger")
-        };
+    pub fn finished(&self, data: &Item) -> Result<()> {
+        let terminal = data
+            .terminal_id
+            .as_deref()
+            .context("missing terminal ID in ledger")?;
         let text = match &data.item["output"] {
-            Value::String(text) => text.clone(),
-            Value::Array(parts) => parts
-                .iter()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
+            Value::String(text) => Cow::Borrowed(text.as_str()),
+            Value::Array(parts) => Cow::Owned(
+                parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
             _ => anyhow::bail!("invalid command output in ledger"),
         };
-        self.update(json!({"sessionUpdate":"terminal_output_chunk","terminalId":terminal,"data":B64.encode(&text)}));
-        self.update(
-            json!({"sessionUpdate":"terminal_update","terminalId":terminal,"capabilities":null,
-            "exitStatus":{"exitCode":data.exit_code}}),
-        );
+        self.update(json!({
+            "sessionUpdate": "terminal_output_chunk", "terminalId": terminal,
+            "data": B64.encode(text.as_bytes())
+        }));
+        self.update(json!({
+            "sessionUpdate": "terminal_update", "terminalId": terminal,
+            "capabilities": null, "exitStatus": {"exitCode":data.exit_code}
+        }));
         let status = match data.status.as_deref() {
             Some("skipped") => Some("cancelled"),
             status => status,
         };
-        self.update(
-            json!({"sessionUpdate":"tool_call_update","toolCallId":data.item["call_id"],
-            "status":status,"capabilities":null,"rawOutput":text}),
-        );
+        self.update(json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": data.item["call_id"],
+            "status": status, "capabilities": null, "rawOutput": text
+        }));
         Ok(())
     }
 
-    pub fn replay(&self, settings: &Settings, log: &Ledger) -> Result<()> {
+    pub fn resume(&self, settings: &Settings, log: &Ledger, replay: bool) -> Result<()> {
+        if replay {
+            self.replay(settings, log)?;
+        }
+        if let Some(title) = log.title() {
+            self.title(title);
+        }
+        if let Some(used) = log.last_input_tokens() {
+            self.usage(used, log.config.context_window);
+        }
+        Ok(())
+    }
+
+    fn replay(&self, settings: &Settings, log: &Ledger) -> Result<()> {
         for &i in &log.history {
             match &log.records[i] {
                 Record::Item { data, .. } => match data.item["type"].as_str() {
                     Some("function_call") => self.tool(data, &log.cwd, &arguments(data), false),
-                    Some("function_call_output") => self.finished(&log.records[i])?,
+                    Some("function_call_output") => self.finished(data)?,
                     _ if data.item["role"] == "user" => {
                         let mid = data.message_id.as_deref().context("missing message ID")?;
                         let cursor = data
