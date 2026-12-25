@@ -115,10 +115,13 @@ mcp list
 mcp tools docs
 mcp describe docs lookup
 mcp call docs lookup '{"topic":"installation"}'
+mcp call --full docs lookup '{"topic":"installation"}'
 printf '%s' '{"query":"example"}' | mcp call search find -
 ```
 
-`list` does not connect. Other commands connect on first use and reuse the connection within the session. Stdio servers run in the session directory with the inherited environment minus `OPENAI_API_KEY` and `AGENT_MCP_SOCKET`, plus client overrides. `call` takes a JSON object (default `{}`) and prints the JSON result. Tool errors (`isError: true`) exit 1; connection and protocol errors go to stderr.
+`list` does not connect. Other commands connect on first use and reuse the connection within the session. Stdio servers run in the session directory with the inherited environment minus `OPENAI_API_KEY` and `AGENT_MCP_SOCKET`, plus client overrides.
+
+`mcp call [--full] SERVER TOOL [JSON|-]` takes a JSON object (default `{}`, `-` reads stdin). It prints `structuredContent` when non-null, otherwise the `content` array of blocks. Use `--full` to print the complete MCP result instead. Tool errors (`isError: true`) follow the same output rules on stdout and exit 1. Connection and protocol errors go to stderr and exit 2.
 
 ## Development
 

@@ -677,7 +677,11 @@ fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
               *'"tools/list"'*) result='{"tools":[{"name":"count","inputSchema":{"type":"object"}}]}' ;;
               *'"tools/call"'*)
                 ((count++))
-                result=$(printf '{"content":[{"type":"text","text":"%s-%d"}]}' "$PREFIX" "$count") ;;
+                case "$line" in
+                  *'"fail":true'*) result='{"content":[{"type":"text","text":"failure"}],"structuredContent":{"code":42},"isError":true}' ;;
+                  *'"plain":true'*) result='{"content":[{"type":"text","text":"plain"}]}' ;;
+                  *) result=$(printf '{"content":[{"type":"text","text":"%s-%d"}],"structuredContent":{"count":%d}}' "$PREFIX" "$count" "$count") ;;
+                esac ;;
               *) exit 2 ;;
             esac
             printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
@@ -703,19 +707,40 @@ fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
     let socket = fs::read_to_string(root.path().join("socket")).unwrap();
     h.prompt("use");
     h.respond(json!([
+        call("tools", "mcp tools demo && mcp describe demo count"),
+        call("first", "mcp call demo count"),
+        call("second", "echo '{}' | mcp call --full demo count -"),
+        call("plain", r#"mcp call demo count '{"plain":true}'"#),
+        call("error", r#"mcp call demo count '{"fail":true}'"#),
         call(
-            "a",
-            "mcp tools demo && mcp describe demo count && mcp call demo count > first"
-        ),
-        call("b", "echo '{}' | mcp call demo count - > second")
+            "full-error",
+            r#"mcp call --full demo count '{"fail":true}'"#
+        )
     ]));
     let body = h.end();
     assert!(body.to_string().contains("inputSchema"));
     assert!(!body.to_string().contains("PRIVATE_GUIDANCE"));
-    for (file, expected) in [("first", "seen-1"), ("second", "seen-2")] {
-        let result: Value =
-            serde_json::from_slice(&fs::read(root.path().join(file)).unwrap()).unwrap();
-        assert_eq!(result["content"][0]["text"], expected);
+    for (id, expected, status) in [
+        ("first", json!({"count":1}), 0),
+        (
+            "second",
+            json!({"content":[{"type":"text","text":"seen-2"}],"structuredContent":{"count":2}}),
+            0,
+        ),
+        ("plain", json!([{"type":"text","text":"plain"}]), 0),
+        ("error", json!({"code":42}), 1),
+        (
+            "full-error",
+            json!({"content":[{"type":"text","text":"failure"}],"structuredContent":{"code":42},"isError":true}),
+            1,
+        ),
+    ] {
+        let output = tool_text(&body, id);
+        assert_eq!(
+            serde_json::from_str::<Value>(output.lines().next().unwrap()).unwrap(),
+            expected
+        );
+        assert!(output.contains(&format!("[exit={status} |")), "{output}");
     }
     let pid = fs::read_to_string(root.path().join("starts")).unwrap();
     let process = format!("/proc/{}", pid.trim().parse::<u32>().unwrap());
@@ -788,10 +813,11 @@ fn mcp_http_passes_headers_and_arguments_and_reports_tool_errors() {
     )]));
     let body = h.end();
     let output = tool_text(&body, "http");
-    assert!(
-        output.contains("not found") && output.contains("exit=1"),
-        "{output}"
+    assert_eq!(
+        serde_json::from_str::<Value>(output.lines().next().unwrap()).unwrap(),
+        json!([{"type":"text","text":"not found"}])
     );
+    assert!(output.contains("[exit=1 |"), "{output}");
     mock.join().unwrap();
 }
 
