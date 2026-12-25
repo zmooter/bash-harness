@@ -35,11 +35,19 @@ fn meter_always_shows_the_last_reported_input() {
         .collect();
     assert_eq!(updates, [8000, 8600]);
     h.prompt("next turn");
-    let changed = h.end();
+    let changed = h.respond(&[call("inspect", r#"cat "$AGENT_SESSION""#)]);
     assert_eq!(
         meter(changed["input"].as_array().unwrap().last().unwrap()),
         "[step=5 | last_ctx=8600/10000 (86%)]"
     );
+    // Unlike the meter, history only reports each response's own measurement.
+    let history = history_lines(&h.end(), "inspect");
+    assert_eq!(history.len(), 5);
+    assert!(history[0].get("input_tokens").is_none());
+    assert_eq!(history[1]["input_tokens"], 8000);
+    assert!(history[2].get("input_tokens").is_none());
+    assert_eq!(history[3]["input_tokens"], 8600);
+    assert!(history[4].get("input_tokens").is_none());
 }
 
 #[test]

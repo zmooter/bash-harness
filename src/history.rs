@@ -1,6 +1,10 @@
 //! Disposable Bash view. Only publish a step once the next step has started:
 //! then its results, handoff and any turn_end are all known.
-use crate::{ledger::Record, media::Part, shell::Status};
+use crate::{
+    ledger::{Record, input_tokens},
+    media::Part,
+    shell::Status,
+};
 use anyhow::{Context, Result};
 use nix::sys::memfd::{MFdFlags, memfd_create};
 use serde_json::{Value, json};
@@ -92,7 +96,10 @@ fn render(step: u64, turn: u64, records: &[Record], root: &Path) -> Result<Value
                 }
                 attachments(&mut line, &prompt.parts, root);
             }
-            Record::Response { items, .. } => {
+            Record::Response { items, usage, .. } => {
+                if let Some(tokens) = input_tokens(usage) {
+                    line["input_tokens"] = json!(tokens);
+                }
                 for data in items {
                     let item = &data.item;
                     if data.is_call() {

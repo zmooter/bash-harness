@@ -21,7 +21,7 @@ use tokio_util::io::StreamReader;
 const INSTRUCTIONS: &str = r#"You are running in bash-harness on Linux. Your only tool is bash. The harness provides no sandbox. Use pwd and date for the current directory and time.
 
 Environment:
-- "$AGENT_SESSION": Read-only JSONL history before the current step, including compacted steps. One step per line: step, turn, role, optional text, calls, handoff. Interrupted steps may have changed the workspace.
+- "$AGENT_SESSION": Read-only JSONL history before the current step, including compacted steps. One step per line: step, turn, role, optional text, calls, handoff. On assistant steps, input_tokens is the measured context before that response, when reported. Interrupted steps may have changed the workspace.
 - "$AGENT_SCRATCH": Persistent session directory for temporary files and reusable scripts.
 - "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
 - If "$AGENT_MCP_SOCKET" is set, access host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.

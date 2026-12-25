@@ -110,9 +110,11 @@ jq -r '.calls[]? | .command' "$AGENT_SESSION"
 
 ```jsonl
 {"step":1,"turn":1,"role":"user","text":"Check the tests."}
-{"step":2,"turn":1,"role":"assistant","calls":[{"command":"cargo test","status":"completed","exit":0,"seconds":1.2,"output":"ok\n"}]}
-{"step":3,"turn":1,"role":"assistant","text":"The tests passed.","stop_reason":"end_turn"}
+{"step":2,"turn":1,"role":"assistant","input_tokens":1250,"calls":[{"command":"cargo test","status":"completed","exit":0,"seconds":1.2,"output":"ok\n"}]}
+{"step":3,"turn":1,"role":"assistant","input_tokens":1380,"text":"The tests passed.","stop_reason":"end_turn"}
 ```
+
+On assistant steps, `input_tokens` measures the entire input **before** that response, excluding the response and its tool results. If the provider omits the count, the field is absent rather than carried forward from an earlier step.
 
 `text`, visible `reasoning` summaries, `media` paths and `calls` are optional. Calls include inline `output`, separate harness `diagnostics` when present, and a `spill_path` when available. A successful compaction puts its summary in `handoff` alongside `compact_after`, not in a second user message. The last step of a finished turn carries `stop_reason`. No queued prompts, encrypted reasoning, meters or current-batch results appear here.
 
