@@ -76,8 +76,7 @@ fn model_and_effort_lock_on_first_prompt_and_follow_retained_history() {
     assert_eq!(body["reasoning"]["effort"], "none");
     assert!(body.get("max_output_tokens").is_none());
     let instructions = body["instructions"].as_str().unwrap();
-    assert!(instructions.contains("Configured model: second"));
-    assert!(instructions.contains("Reasoning effort: none"));
+    assert!(instructions.starts_with("You are running as second in bash-harness on "));
     assert_eq!(
         h.raw(method, set("model", "first"))["error"]["code"],
         -32602
@@ -106,7 +105,7 @@ fn model_and_effort_lock_on_first_prompt_and_follow_retained_history() {
         fresh["instructions"]
             .as_str()
             .unwrap()
-            .contains("Configured model: first")
+            .starts_with("You are running as first in bash-harness on ")
     );
 }
 

@@ -3,7 +3,7 @@ use crate::{
     id,
     ledger::{Handoff, Ledger, PromptPrefix, Record, ResponseItem, input_tokens},
     media,
-    shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, Output, SPILL_LIMIT_MIB},
+    shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, Output},
     wire::Events,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -12,23 +12,63 @@ use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    io,
+    fs, io,
     time::{Duration, SystemTime},
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
 use tokio_util::io::StreamReader;
 
-const INSTRUCTIONS: &str = r#"You are running in bash-harness on Linux. Your only tool is bash. The harness provides no sandbox. Use pwd and date for the current directory and time.
+const INSTRUCTIONS: &str = r#"Environment:
+- "$AGENT_SESSION": Read-only JSONL history of prior steps (including compacted ones), one step per line.
+- "$AGENT_SCRATCH": Persistent session directory for temporary files and scripts.
+- "$AGENT_MEDIA": Copy supported media files here to inspect them.
+- "$AGENT_MCP_SOCKET": When set, use `mcp list` and `mcp --help` for host MCP tools.
 
-Environment:
-- "$AGENT_SESSION": Read-only JSONL history before the current step, including compacted steps. One step per line: step, turn, role, optional text, calls, handoff. On assistant steps, input_tokens is the measured context before that response, when reported. Interrupted steps may have changed the workspace.
-- "$AGENT_SCRATCH": Persistent session directory for temporary files and reusable scripts.
-- "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
-- If "$AGENT_MCP_SOCKET" is set, access host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.
+Each user prompt is a step; each model response with its tool results is another, followed by [step=… | last_ctx=…]. last_ctx is the input token count reported before the latest model response, so it does not yet include that response, its tool outputs, later prompts, or a just-completed compaction.
 
-Each user prompt is one step. Each model response, including all its tool results, is another. The harness adds [step=… | last_ctx=…] after each step. last_ctx is the last reported input token count.
+Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing (unless you just compacted)."#;
 
-Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing work. Ignore last_ctx immediately after compaction: it still reflects pre-compaction usage."#;
+fn os_name() -> String {
+    ["/etc/os-release", "/usr/lib/os-release"]
+        .into_iter()
+        .find_map(|path| fs::read_to_string(path).ok())
+        .and_then(|text| parse_pretty_name(&text))
+        .unwrap_or_else(|| "Linux".into())
+}
+
+fn parse_pretty_name(text: &str) -> Option<String> {
+    let mut value = None;
+    for line in text.lines() {
+        let Some(raw) = line.trim().strip_prefix("PRETTY_NAME=") else {
+            continue;
+        };
+        value = Some(unquote_os_release(raw));
+    }
+    value
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+}
+
+fn unquote_os_release(raw: &str) -> String {
+    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return inner.to_owned();
+    }
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\'
+                && let Some(escaped) = chars.next()
+            {
+                out.push(escaped);
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    raw.to_owned()
+}
 
 pub fn step_footer(config: &Config, step: u64, tokens: Option<usize>) -> String {
     let tokens = tokens.unwrap_or(0);
@@ -43,10 +83,11 @@ impl PromptPrefix {
             .chain(config.modalities.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(", ");
+        let os = os_name();
         Self {
             instructions: format!(
-                "{INSTRUCTIONS}\n\nConfigured model: {}\nReasoning effort: {}\nSupported inputs: {inputs}",
-                config.model, config.effort
+                "You are running as {} in bash-harness on {os} with no sandbox.\n\n{INSTRUCTIONS}\n\nSupported inputs: {inputs}",
+                config.model
             ),
             step_one_guidance,
             tools: vec![bash_tool()],
@@ -124,9 +165,9 @@ fn bash_tool() -> Value {
                 "timeout_sec":{"type":"number","exclusiveMinimum":0,"default":DEFAULT_TIMEOUT.as_secs(),
                     "description":"Time limit in seconds. A timeout terminates the process group and returns partial output."},
                 "max_inline_bytes":{"type":"integer","minimum":0,"default":DEFAULT_INLINE_BYTES,
-                    "description":format!("Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and path to a log containing up to the first {SPILL_LIMIT_MIB} MiB. Zero suppresses inline output.")},
+                    "description":"Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and path to a log file. Zero suppresses inline output."},
                 "compact_after":{"type":"integer","minimum":0,
-                    "description":"Keep history through this completed active step (0 keeps none). Replace the rest with a handoff consisting of the command's combined output and media. Requires exit 0 and complete output within max_inline_bytes. Failure returns the reason and a log path for any captured output when available, never a preview. Success skips remaining calls in this batch."}
+                    "description":"Keep history through this completed active step (0 keeps none). Replace the rest with a handoff consisting of the command's combined output and media. Requires exit 0 and complete output within max_inline_bytes. Success skips remaining calls in this batch."}
             },"required":["command"],"additionalProperties":false}})
 }
 
@@ -607,5 +648,32 @@ mod tests {
         assert_eq!(estimate(&item), 8 + 1);
         let media = json!({"output":[{"type":"input_image", "image_url":"media://example.png"}]});
         assert_eq!(estimate(&media), 8 + 2048);
+    }
+
+    #[test]
+    fn parses_os_release_pretty_name() {
+        assert_eq!(
+            parse_pretty_name("NAME=Fedora\nPRETTY_NAME=\"Fedora Linux 45 (WSL)\"\n").as_deref(),
+            Some("Fedora Linux 45 (WSL)")
+        );
+        assert_eq!(
+            parse_pretty_name("PRETTY_NAME='Debian \\ GNU/Linux'").as_deref(),
+            Some("Debian \\ GNU/Linux")
+        );
+        assert_eq!(
+            parse_pretty_name(r#"PRETTY_NAME="Custom \"OS\" \$1""#).as_deref(),
+            Some(r#"Custom "OS" $1"#)
+        );
+        assert_eq!(
+            parse_pretty_name("PRETTY_NAME=Alpine").as_deref(),
+            Some("Alpine")
+        );
+        assert_eq!(
+            parse_pretty_name("PRETTY_NAME=first\nPRETTY_NAME=second").as_deref(),
+            Some("second")
+        );
+        assert_eq!(parse_pretty_name("NAME=Linux\n"), None);
+        assert_eq!(parse_pretty_name("PRETTY_NAME=\"   \""), None);
+        assert_eq!(parse_pretty_name("PRETTY_NAME=\"bad\x07name\""), None);
     }
 }

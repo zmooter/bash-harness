@@ -30,8 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_INLINE_BYTES: usize = 32 * 1024;
-pub const SPILL_LIMIT_MIB: usize = 32;
-const SPILL_LIMIT: usize = SPILL_LIMIT_MIB * 1024 * 1024;
+const SPILL_LIMIT: usize = 32 * 1024 * 1024;
 const SIGTERM_GRACE: Duration = Duration::from_millis(150);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
