@@ -40,7 +40,9 @@ Switching models keeps the current effort if supported, otherwise it selects the
 
 `session/new` reads `$XDG_CONFIG_HOME/bash-harness/AGENTS.md` (default `~/.config/bash-harness/AGENTS.md`), then `AGENTS.md` directly in the session working directory. Project guidance takes precedence. There is no Git, parent directory or skills discovery. Reference additional files in the guidance for the model to read through Bash as needed.
 
-Missing files are skipped. Existing files must be regular UTF-8 files totaling at most 64 KiB. Project symlinks must resolve inside the working directory. **Start a new session to pick up edits.** Fork, resume, rewind and compaction retain the original instructions, even when a fork changes directories.
+The model receives this guidance as the first text block of **step 1’s user message**, before your prompt. It is not part of the system instructions or the ACP transcript. Keeping step 1 keeps the guidance. `compact_after: 0` drops it with the first prompt; include any still-relevant rules in the handoff.
+
+Missing files are skipped. Existing files must be regular UTF-8 files totaling at most 64 KiB. Project symlinks must resolve inside the working directory. Fork and resume use the original snapshot, even when a fork changes directories. **Start a new session to pick up edits.**
 
 ### Media
 
@@ -79,7 +81,7 @@ If a queued prompt cannot start, the server sends a `notice` and keeps the queue
 
 - **Timeout:** 120 seconds by default; positive fractions are allowed. Timeout and cancellation terminate the process group and preserve partial output. Background jobs can survive normal Bash exit. Redirect their output, save their PIDs and clean them up. Use `wait` for work that must finish within a call.
 - **Output:** The model and terminal receive combined stdout and stderr at completion. Above `max_inline_bytes` (default 32 KiB), they see the head, tail, byte counts and a private log path. Logs contain at most the first 32 MiB of raw output. Both regular and compaction logs are marked partial after a timeout, cancellation, incomplete pipe read or log truncation. `0` suppresses the preview, not diagnostics or the log path. Displayed text escapes NUL and replaces invalid UTF-8.
-- **Steps:** One prompt is a step. Each model response, including all its tool results, is another. The footer always shows the last provider-reported `usage.input_tokens` against the current model's window. It starts at `[step=1 | last_ctx=0/200000 (0%)]` for a 200K window. Neither the response nor later tool results are added to the count. ACP `usage_update` reports only measured counts.
+- **Steps:** One prompt is a step. Each model response, including all its tool results, is another. The harness sends the meter as a separate `developer` message after each prompt, tool batch or compaction handoff. It shows the last provider-reported `usage.input_tokens` against the current model's window. It starts at `[step=1 | last_ctx=0/200000 (0%)]` for a 200K window. Neither the response nor later tool results are added to the count. ACP `usage_update` reports only measured counts.
 - **Compaction:** The model is instructed to consider compacting at 85%, unless it just compacted. A handoff keeps the pre-compaction reading, e.g. `[step=48 | last_ctx=176200/200000 (88%)]`. The next reported input count shows the effect of compaction. There is no automatic summary or repeated threshold warning.
 
 To compact, print a handoff and name the last completed active step to **keep**. For example, after a prompt at step 1 and an exploratory batch at step 2:

@@ -31,8 +31,7 @@ fn read(path: &Path, root: Option<&Path>, remaining: u64) -> Result<String> {
     Ok(text)
 }
 
-// Save the rendered suffix, including source labels, so even a full compaction
-// or a fork in another directory keeps the same instructions.
+// Snapshot the model-only opening text of step 1, including source labels.
 pub fn snapshot(settings: &Settings, cwd: &Path) -> Result<String> {
     let mut guidance = String::new();
     let mut remaining = MAX_BYTES;
@@ -44,7 +43,7 @@ pub fn snapshot(settings: &Settings, cwd: &Path) -> Result<String> {
             return Ok(());
         }
         if guidance.is_empty() {
-            guidance.push_str("\n\nFollow the guidance below subject to the harness rules above. Project guidance takes precedence over global guidance.");
+            guidance.push_str("AGENTS.md guidance for this session. Project guidance takes precedence over global guidance.");
         }
         let scope = if root.is_some() { "Project" } else { "Global" };
         guidance.push_str(&format!("\n\n--- {scope}: {} ---\n", path.display()));
@@ -60,6 +59,9 @@ pub fn snapshot(settings: &Settings, cwd: &Path) -> Result<String> {
         if Some(&path) != settings.global_instructions.as_ref() {
             include(&path, Some(&cwd))?;
         }
+    }
+    if !guidance.is_empty() {
+        guidance.push_str("\n\n--- User request ---\n");
     }
     Ok(guidance)
 }

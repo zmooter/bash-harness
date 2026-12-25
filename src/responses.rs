@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io};
+use std::{borrow::Cow, collections::BTreeMap, io};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::io::StreamReader;
 
@@ -21,9 +21,9 @@ Environment:
 - "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
 - If "$AGENT_MCP_SOCKET" is set, access host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.
 
-Each user message and each model response including all its tool results is one step. last_ctx is the last reported request input token count (initially zero), excluding the response and subsequent tool results. On a handoff it still reflects the pre-compaction request.
+Each user message and each model response including all its tool results is one step. Developer messages report the step number and last_ctx. last_ctx is the last reported request input token count (initially zero), excluding the response and subsequent tool results. On a handoff it still reflects the pre-compaction request.
 
-Consider compacting at 85% unless you just compacted. Preserve outstanding requests, relevant findings, decisions, and remaining work."#;
+Consider compacting at 85% unless you just compacted. Preserve outstanding requests, relevant findings, decisions, and remaining work. If dropping step 1, carry forward only the guidance that still applies."#;
 
 pub fn step_footer(log: &Ledger, model: &Model, step: u64) -> StepEnd {
     let tokens = log.last_input_tokens();
@@ -36,37 +36,30 @@ pub fn step_footer(log: &Ledger, model: &Model, step: u64) -> StepEnd {
     }
 }
 
-// Project the stored snapshot without changing the original user or provider messages.
-pub fn model_input(record: &Record) -> Value {
-    let mut item = record.input().clone();
-    let Some(footer) = record.context().and_then(|c| c.footer.as_deref()) else {
-        return item;
-    };
-    let field = if item["role"] == "user" {
-        "content"
-    } else if item["type"] == "function_call_output" {
-        "output"
-    } else {
-        return item;
-    };
-    match &mut item[field] {
-        Value::String(text) => {
-            text.push('\n');
-            text.push_str(footer);
-        }
-        Value::Array(parts) => parts.push(json!({"type":"input_text","text":footer})),
-        _ => unreachable!("expected message content or tool output"),
-    }
-    item
-}
-
 impl PromptPrefix {
-    pub fn new(sid: &str, guidance: &str) -> Self {
+    pub fn new(sid: &str, step_one_guidance: String) -> Self {
         Self {
-            instructions: format!("{INSTRUCTIONS}{guidance}"),
+            instructions: INSTRUCTIONS.to_owned(),
+            step_one_guidance,
             tools: vec![bash_tool()],
             prompt_cache_key: sid.to_owned(),
         }
+    }
+
+    // Use the original step number, not the first active item: a handoff must
+    // never bring discarded guidance back. ACP reads the unmodified record.
+    fn model_input<'a>(&self, record: &'a Record) -> Cow<'a, Value> {
+        let mut item = Cow::Borrowed(record.input());
+        if record.step() == Some(1) && !self.step_one_guidance.is_empty() {
+            let content = item.to_mut()["content"]
+                .as_array_mut()
+                .expect("step 1 is a user prompt");
+            content.insert(
+                0,
+                json!({"type":"input_text", "text":self.step_one_guidance}),
+            );
+        }
+        item
     }
 }
 
@@ -86,11 +79,21 @@ fn bash_tool() -> Value {
 
 pub fn request(settings: &Settings, model: &Model, log: &Ledger) -> Result<Value> {
     let prefix = log.prefix();
-    let input = log
-        .active
-        .iter()
-        .map(|&i| media::hydrate(settings, model, model_input(&log.records[i])))
-        .collect::<Result<Vec<_>>>()?;
+    let mut input = Vec::with_capacity(log.active.len());
+    for &i in &log.active {
+        let record = &log.records[i];
+        input.push(media::hydrate(
+            settings,
+            model,
+            prefix.model_input(record).into_owned(),
+        )?);
+        if let Some(footer) = record.context().and_then(|c| c.footer.as_deref()) {
+            input.push(json!({
+                "type":"message", "role":"developer",
+                "content":[{"type":"input_text", "text":footer}]
+            }));
+        }
+    }
     let mut body = json!({
         "model":model.id,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
         "prompt_cache_key":prefix.prompt_cache_key,"reasoning":{"effort":log.config.effort,"summary":"auto"},
@@ -128,8 +131,10 @@ fn estimate(item: &Value, footer: Option<&str>) -> usize {
             _ => 0,
         }
     }
-    let text = bytes(item) + footer.map_or(0, str::len);
-    text.div_ceil(4) + 8 + 2048 * media::references(item).count()
+    let message = |len: usize| len.div_ceil(4) + 8;
+    message(bytes(item))
+        + footer.map_or(0, |text| message(text.len()))
+        + 2048 * media::references(item).count()
 }
 
 pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<u64> {
@@ -157,13 +162,14 @@ pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<u64> {
 fn prefix_usage(log: &Ledger, model: &Model, after: u64) -> usize {
     // The first discarded item can measure the retained prefix exactly. Otherwise
     // walk back to the nearest matching measurement, estimating the uncovered tail.
+    let prompt = log.prefix();
     let keep = log.through(after).len();
     let mut tail = 0usize;
     for (pos, &i) in log.active.iter().take(keep + 1).enumerate().rev() {
         let record = &log.records[i];
         if pos < keep {
             let footer = record.context().and_then(|c| c.footer.as_deref());
-            tail = tail.saturating_add(estimate(record.input(), footer));
+            tail = tail.saturating_add(estimate(&prompt.model_input(record), footer));
         }
         if let Record::Item { data, .. } = record
             && let Some(request) = &data.request
@@ -172,7 +178,6 @@ fn prefix_usage(log: &Ledger, model: &Model, after: u64) -> usize {
             return request.input_tokens.saturating_add(tail);
         }
     }
-    let prompt = log.prefix();
     let tool_bytes: usize = prompt.tools.iter().map(|tool| tool.to_string().len()).sum();
     tail.saturating_add((prompt.instructions.len() + tool_bytes).div_ceil(4))
 }
@@ -422,7 +427,8 @@ mod tests {
     fn compaction_estimates_visible_bytes_and_media_not_wire_encoding() {
         let item = json!({"type":"reasoning", "id":"x".repeat(5000),
             "encrypted_content":"y".repeat(10000), "summary":[{"text":"\n\n\n\n"}]});
-        assert_eq!(estimate(&item, Some("abcd")), 8 + 2);
+        assert_eq!(estimate(&item, None), 8 + 1);
+        assert_eq!(estimate(&item, Some("abcd")), (8 + 1) + (8 + 1));
         let media = json!({"output":[{"type":"input_image", "image_url":"media://example.png"}]});
         assert_eq!(estimate(&media, None), 8 + 2048);
     }

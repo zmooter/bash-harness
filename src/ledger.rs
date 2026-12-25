@@ -26,6 +26,8 @@ pub struct Submission {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PromptPrefix {
     pub instructions: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub step_one_guidance: String,
     pub tools: Vec<Value>,
     pub prompt_cache_key: String,
 }
@@ -225,7 +227,7 @@ impl Ledger {
             prefix
         } else {
             vec![Record::Meta {
-                prefix: PromptPrefix::new(&sid, &guidance::snapshot(settings, &cwd)?),
+                prefix: PromptPrefix::new(&sid, guidance::snapshot(settings, &cwd)?),
                 cwd,
                 config: settings.default.clone(),
             }]

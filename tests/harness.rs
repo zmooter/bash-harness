@@ -234,10 +234,22 @@ impl Harness {
     }
 }
 
-fn message_status(item: &Value) -> &str {
-    item["content"].as_array().unwrap().last().unwrap()["text"]
-        .as_str()
+fn meter(item: &Value) -> &str {
+    assert_eq!(item["type"], "message");
+    assert_eq!(item["role"], "developer");
+    assert_eq!(item["content"].as_array().unwrap().len(), 1);
+    assert_eq!(item["content"][0]["type"], "input_text");
+    item["content"][0]["text"].as_str().unwrap()
+}
+
+fn tool_text<'a>(body: &'a Value, call_id: &str) -> &'a str {
+    let result = body["input"]
+        .as_array()
         .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == call_id)
+        .unwrap();
+    result["output"].as_str().unwrap()
 }
 
 fn call(name: &str, command: &str) -> Value {
@@ -318,7 +330,7 @@ fn resume_active_session_replays_without_relocking_or_interrupting_work() {
     h.prompt("second");
     let second = h.end();
     assert_eq!(second["input"][0], first["input"][0]);
-    assert_eq!(second["input"][2]["content"][0]["text"], "second");
+    assert_eq!(second["input"][3]["content"][0]["text"], "second");
 }
 
 #[test]
@@ -338,10 +350,7 @@ fn resume_and_fork_reuse_the_recorded_prefix_not_the_current_template() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_same_prefix(&first, &records[0]);
-    assert_eq!(
-        records[1]["context"]["footer"],
-        message_status(&first["input"][0])
-    );
+    assert_eq!(records[1]["context"]["footer"], meter(&first["input"][1]));
     assert!(
         first["instructions"]
             .as_str()
@@ -370,15 +379,10 @@ fn resume_and_fork_reuse_the_recorded_prefix_not_the_current_template() {
     h.prompt("resume");
     let resumed = h.respond(json!([call("discover", "mcp list")]));
     assert_same_prefix(&records[0], &resumed);
-    assert_eq!(message_status(&resumed["input"][0]), "Original footer.");
+    assert_eq!(meter(&resumed["input"][1]), "Original footer.");
     let result = h.end();
     let history = result["input"].as_array().unwrap();
-    assert!(
-        history.last().unwrap()["output"]
-            .as_str()
-            .unwrap()
-            .contains("demo")
-    );
+    assert!(tool_text(&result, "discover").contains("demo"));
     h.sid = h.rpc("session/fork", json!({}))["sessionId"].clone();
     assert_ne!(h.sid, sid);
     h.prompt("fork");
@@ -388,7 +392,7 @@ fn resume_and_fork_reuse_the_recorded_prefix_not_the_current_template() {
 }
 
 #[test]
-fn guidance_is_scoped_and_pinned_across_session_history() {
+fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
     let dir = tempdir().unwrap();
     let home = dir.path();
     let global = home.join(".config/bash-harness/AGENTS.md");
@@ -410,7 +414,13 @@ fn guidance_is_scoped_and_pinned_across_session_history() {
     fs::write(cwd.join("AGENTS.md"), "changed rules").unwrap();
     h.prompt("first");
     let first = h.end();
-    let guidance = first["instructions"].as_str().unwrap();
+    assert_eq!(first["input"].as_array().unwrap().len(), 2);
+    assert_eq!(first["input"][0]["role"], "user");
+    let content = &first["input"][0]["content"];
+    assert_eq!(content.as_array().unwrap().len(), 2);
+    assert_eq!(content[0]["type"], "input_text");
+    assert_eq!(content[1], json!({"type":"input_text", "text":"first"}));
+    let guidance = content[0]["text"].as_str().unwrap();
     let (_, project) = guidance.split_once("personal defaults").unwrap();
     assert!(project.contains("local rules"));
     for text in [
@@ -423,40 +433,71 @@ fn guidance_is_scoped_and_pinned_across_session_history() {
         assert!(!guidance.contains(text));
     }
     assert!(guidance.contains(cwd.join("AGENTS.md").to_str().unwrap()));
-    assert!(!first["input"].to_string().contains("local rules"));
+    let instructions = first["instructions"].as_str().unwrap();
+    assert!(!instructions.contains("local rules") && !instructions.contains("personal defaults"));
 
     h.rpc("session/close", json!({}));
-    h.rpc("session/resume", json!({}));
+    h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    let prompts: Vec<_> = h
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "user_message")
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    for prompt in prompts {
+        assert_eq!(prompt["content"], json!([{"type":"text", "text":"first"}]));
+    }
     h.prompt("remove");
     let cursor = h.updates.last().unwrap()["cursorId"].clone();
-    assert_same_prefix(&first, &h.end());
+    let resumed = h.end();
+    assert_same_prefix(&first, &resumed);
+    assert_eq!(resumed["input"][0], first["input"][0]);
+    assert_eq!(
+        resumed["input"][3]["content"],
+        json!([{"type":"input_text", "text":"remove"}])
+    );
     h.rpc("session/rewind", json!({"cursorId":cursor}));
     h.sid = h.rpc("session/fork", json!({"cwd":home}))["sessionId"].clone();
     h.prompt("compact");
     let fork = h.respond(json!([call_with(
+        "retain",
+        json!({"command":"echo findings", "compact_after":1})
+    )]));
+    assert_same_prefix(&first, &fork);
+    assert_eq!(fork["input"][0], first["input"][0]);
+    let retained = h.respond(json!([call_with(
         "reset",
         json!({"command":"echo summary", "compact_after":0})
     )]));
-    assert_same_prefix(&first, &fork);
+    assert_eq!(retained["input"][0], first["input"][0]);
     let reset = h.end();
-    assert_eq!(reset["input"].as_array().unwrap().len(), 1);
+    assert_eq!(reset["input"].as_array().unwrap().len(), 2);
     assert_same_prefix(&first, &reset);
+    assert!(!reset.to_string().contains("local rules"));
+    assert!(!reset.to_string().contains("personal defaults"));
+    h.rpc("session/close", json!({}));
+    h.rpc("session/resume", json!({}));
+    h.prompt("continue");
+    let continued = h.end();
+    assert_eq!(continued["input"][0], reset["input"][0]);
+    assert!(!continued.to_string().contains("local rules"));
 
     h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
     h.prompt("new session");
     let updated = h.end();
-    let instructions = updated["instructions"].as_str().unwrap();
-    assert!(instructions.contains("changed rules"));
-    assert!(!instructions.contains("personal defaults"));
+    let guidance = updated["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(guidance.contains("changed rules"));
+    assert!(!guidance.contains("personal defaults"));
 
     // A missing local file must not cause fallback to a parent in the same repo.
     fs::remove_file(cwd.join("AGENTS.md")).unwrap();
     h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
     h.prompt("no local guidance");
     let body = h.end();
-    let instructions = body["instructions"].as_str().unwrap();
-    assert!(!instructions.contains("repo conventions"));
-    assert!(!instructions.contains("source rules"));
+    assert_eq!(
+        body["input"][0]["content"],
+        json!([{"type":"input_text", "text":"no local guidance"}])
+    );
 }
 
 #[test]
@@ -471,7 +512,7 @@ fn guidance_outside_git_is_local_and_project_loading_can_be_disabled() {
     h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
     h.prompt("outside git");
     let body = h.end();
-    let instructions = body["instructions"].as_str().unwrap();
+    let instructions = body["input"][0]["content"][0]["text"].as_str().unwrap();
     assert!(instructions.contains("workspace rules"));
     assert!(!instructions.contains("unrelated rules"));
 
@@ -488,31 +529,42 @@ fn guidance_outside_git_is_local_and_project_loading_can_be_disabled() {
     h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
     h.prompt("global only");
     let body = h.end();
-    let instructions = body["instructions"].as_str().unwrap();
+    let instructions = body["input"][0]["content"][0]["text"].as_str().unwrap();
     assert!(instructions.contains("global rules"));
     assert!(!instructions.contains("workspace rules"));
 }
 
 #[test]
-fn guidance_counts_toward_compaction_headroom_but_not_the_initial_meter() {
+fn guidance_counts_toward_compaction_headroom_only_when_step_one_is_kept() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("AGENTS.md"), "x".repeat(32_000)).unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("start");
-    let first = h.respond(json!([call_with(
+    // No provider measurement: the estimate must include the retained guidance.
+    let keep = call_with(
+        "keep",
+        json!({"command":"printf '%03000d' 0", "compact_after":1}),
+    );
+    let event = json!({"type":"response.completed", "response":{"output":[keep]}});
+    let first = h.send_events(&format!("data: {event}\n\n"));
+    assert_eq!(
+        meter(&first["input"][1]),
+        "[step=1 | last_ctx=0/10000 (0%)]"
+    );
+    let body = h.respond(json!([call_with(
         "reset",
         json!({"command":"printf '%03000d' 0", "compact_after":0})
     )]));
-    assert_eq!(
-        message_status(&first["input"][0]),
-        "[step=1 | last_ctx=0/10000 (0%)]"
-    );
-    let body = h.end();
-    let output = body["input"][2]["output"].as_str().unwrap();
+    let output = tool_text(&body, "keep");
     assert!(output.contains("too large") && !output.contains("0000000000"));
     assert_eq!(
         fs::read(compaction_log(output, "full output")).unwrap(),
         vec![b'0'; 3000]
+    );
+    let reset = h.end();
+    assert_eq!(
+        reset["input"][0]["content"][0]["text"],
+        format!("Handoff from step 3:\n{}", "0".repeat(3000))
     );
 }
 
@@ -646,12 +698,7 @@ fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
     assert!(body["instructions"].as_str().unwrap().contains("mcp list"));
     assert!(!body.to_string().contains("PREFIX"));
     let list = h.end();
-    assert!(
-        list["input"][2]["output"]
-            .as_str()
-            .unwrap()
-            .contains(r#"["demo"]"#)
-    );
+    assert!(tool_text(&list, "list").contains(r#"["demo"]"#));
     assert!(!root.path().join("starts").exists());
     let socket = fs::read_to_string(root.path().join("socket")).unwrap();
     h.prompt("use");
@@ -740,7 +787,7 @@ fn mcp_http_passes_headers_and_arguments_and_reports_tool_errors() {
         r#"mcp call local lookup '{"id":42}'"#
     )]));
     let body = h.end();
-    let output = body["input"][2]["output"].as_str().unwrap();
+    let output = tool_text(&body, "http");
     assert!(
         output.contains("not found") && output.contains("exit=1"),
         "{output}"
@@ -773,7 +820,7 @@ fn mcp_lists_all_configured_servers_and_rejects_invalid_definitions() {
     h.prompt("list");
     h.respond(json!([call("check", "mcp list; mcp tools missing")]));
     let body = h.end();
-    let output = body["input"][2]["output"].as_str().unwrap();
+    let output = tool_text(&body, "check");
     assert!(
         output.contains(r#"["local","remote"]"#) && output.contains("unknown MCP server"),
         "{output}"
@@ -807,16 +854,16 @@ fn terminal_and_replay_use_the_final_inline_result_for_each_command() {
         )
     ]));
     let input = h.end()["input"].clone();
-    let silent = input[5]["output"].as_str().unwrap();
+    let silent = input[6]["output"].as_str().unwrap();
     assert!(silent.contains("showed 0 of 10 bytes") && !silent.contains("errend"));
-    let preview = input[6]["output"].as_str().unwrap();
+    let preview = input[7]["output"].as_str().unwrap();
     assert!(
         preview.starts_with("abc\n[truncated: showed 12 of 26 bytes"),
         "{preview}"
     );
     assert!(preview.contains("]\n123456789") && !preview.contains('�'));
-    assert!(input[7]["output"].as_str().unwrap().starts_with(r"a\0bcd"));
-    let large = input[8]["output"].as_str().unwrap().lines().next().unwrap();
+    assert!(input[8]["output"].as_str().unwrap().starts_with(r"a\0bcd"));
+    let large = input[9]["output"].as_str().unwrap().lines().next().unwrap();
     assert_eq!(large.len(), 262145);
     assert!(large.ends_with('1'));
     let path = silent
@@ -856,7 +903,8 @@ fn terminal_and_replay_use_the_final_inline_result_for_each_command() {
         let outputs = h.terminal_outputs();
         assert_eq!(outputs.len(), 4);
         for (i, text) in outputs.iter().enumerate() {
-            assert_eq!(text, input[i + 5]["output"].as_str().unwrap());
+            assert!(!text.contains("[step="));
+            assert_eq!(text, input[i + 6]["output"].as_str().unwrap());
         }
     }
 }
@@ -871,7 +919,7 @@ fn spill_limit_preserves_the_actual_tail_and_does_not_stop_the_command() {
         "max_inline_bytes":300
     }))]));
     let body = h.end();
-    let text = body["input"][2]["output"].as_str().unwrap();
+    let text = tool_text(&body, "overflow");
     assert!(dir.path().join("completed").exists());
     assert!(
         text.starts_with("HEAD") && text.contains("END\n[exit=0"),
@@ -924,7 +972,7 @@ fn malformed_images_are_rejected_before_entering_model_history() {
     "#
     )]));
     let after = h.end();
-    let output = &after["input"][2]["output"];
+    let output = &after["input"][3]["output"];
     assert!(
         output[0]["text"]
             .as_str()
@@ -950,15 +998,16 @@ fn meter_always_shows_the_last_reported_input() {
         "output":[call("missing", "echo no-count")],"usage":{"total_tokens":9800}
     }});
     let next = h.send_events(&format!("data: {missing}\n\n"));
-    let result = next["input"][4]["output"].as_str().unwrap();
-    assert!(result.ends_with("[step=2 | last_ctx=8000/10000 (80%)]"));
-    assert!(!result.contains("CONTEXT NEAR LIMIT"));
+    let result = tool_text(&next, "small");
+    assert!(!result.contains("[step=") && !result.contains("CONTEXT NEAR LIMIT"));
+    assert_eq!(
+        meter(&next["input"][6]),
+        "[step=2 | last_ctx=8000/10000 (80%)]"
+    );
     let last = h.end();
-    assert!(
-        last["input"][6]["output"]
-            .as_str()
-            .unwrap()
-            .ends_with("[step=3 | last_ctx=8000/10000 (80%)]")
+    assert_eq!(
+        meter(&last["input"][9]),
+        "[step=3 | last_ctx=8000/10000 (80%)]"
     );
     let updates: Vec<_> = h
         .updates
@@ -974,7 +1023,7 @@ fn meter_always_shows_the_last_reported_input() {
     h.prompt("different model");
     let changed = h.end();
     assert_eq!(
-        message_status(changed["input"].as_array().unwrap().last().unwrap()),
+        meter(changed["input"].as_array().unwrap().last().unwrap()),
         "[step=5 | last_ctx=8600/10000 (86%)]"
     );
 }
@@ -1010,12 +1059,9 @@ fn streams_serial_tools_media_and_durable_fifo() {
     assert_eq!(first["tools"].as_array().unwrap().len(), 1);
     let input = h.end()["input"].clone();
     assert_eq!(input[0], first["input"][0]);
-    assert_eq!(input[1], thought);
-    assert_eq!(
-        message_status(&input[0]),
-        "[step=1 | last_ctx=0/10000 (0%)]"
-    );
-    let first_result = input[4]["output"].as_str().unwrap();
+    assert_eq!(input[2], thought);
+    assert_eq!(meter(&input[1]), "[step=1 | last_ctx=0/10000 (0%)]");
+    let first_result = input[5]["output"].as_str().unwrap();
     assert!(first_result.contains("full output:") && first_result.contains("[exit=0 |"));
     assert!(!first_result.contains("step=") && !first_result.contains("CONTEXT NEAR LIMIT"));
     assert!(
@@ -1024,19 +1070,20 @@ fn streams_serial_tools_media_and_durable_fifo() {
             .unwrap()
             .starts_with("[image/png, ")
     );
-    let media_label = input[5]["output"][1]["text"].as_str().unwrap();
+    let media_label = input[6]["output"][1]["text"].as_str().unwrap();
     assert!(media_label.starts_with("[test.png | image/png, ") && media_label.ends_with(".png]"));
-    assert_eq!(input[5]["output"][2], input[0]["content"][1]);
-    let text = input[5]["output"][0]["text"].as_str().unwrap();
+    assert_eq!(input[6]["output"][2], input[0]["content"][1]);
+    let text = input[6]["output"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("ok\n") && text.contains("[exit=0 |"));
     assert!(text.contains("Media error (bad.pdf): unsupported format"));
     assert!(text.contains("Media error (nested): directory; place files directly in $AGENT_MEDIA"));
     assert!(!text.contains(root.to_str().unwrap()));
-    let status = input[5]["output"][3]["text"].as_str().unwrap();
+    assert_eq!(input[6]["output"].as_array().unwrap().len(), 3);
+    let status = meter(&input[7]);
     assert_eq!(status, "[step=2 | last_ctx=8600/10000 (86%)]");
     let next = h.end();
-    assert_eq!(next["input"][7]["content"][0]["text"], "next");
-    assert!(message_status(&next["input"][7]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
+    assert_eq!(next["input"][9]["content"][0]["text"], "next");
+    assert!(meter(&next["input"][10]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
     for update in [
         "agent_message_chunk",
         "agent_thought_chunk",
@@ -1137,41 +1184,38 @@ fn compaction_can_keep_a_whole_batch_or_just_the_prompt_in_the_same_turn() {
     )]));
     let last = h.end();
 
+    let initial = initial["input"].as_array().unwrap();
+    assert_eq!(initial.len(), 2);
     assert_eq!(
-        message_status(&initial["input"][0]),
-        "[step=1 | last_ctx=0/10000 (0%)]"
+        initial[0]["content"],
+        json!([{"type":"input_text", "text":"Investigate"}])
     );
+    assert_eq!(meter(&initial[1]), "[step=1 | last_ctx=0/10000 (0%)]");
     let batch = batch["input"].as_array().unwrap();
-    assert!(!batch[3]["output"].as_str().unwrap().contains("step="));
-    assert!(
-        batch[4]["output"]
-            .as_str()
-            .unwrap()
-            .contains("[step=2 | last_ctx=8600/10000 (86%)]")
-    );
+    assert_eq!(&batch[..2], initial);
+    assert_eq!(batch.len(), 7);
+    for item in &batch[4..6] {
+        assert_eq!(item["type"], "function_call_output");
+        assert!(!item["output"].as_str().unwrap().contains("step="));
+    }
+    assert_eq!(meter(&batch[6]), "[step=2 | last_ctx=8600/10000 (86%)]");
     let retained = retained["input"].as_array().unwrap();
-    assert_eq!(&retained[..5], batch);
+    assert_eq!(&retained[..batch.len()], batch);
+    assert_eq!(meter(&retained[8]), "[step=3 | last_ctx=8600/10000 (86%)]");
+    assert_eq!(&reset["input"].as_array().unwrap()[..2], initial);
+    assert_eq!(reset["input"].as_array().unwrap().len(), 4);
+    assert_eq!(reset["input"][2]["role"], "user");
+    assert_eq!(reset["input"][2]["content"].as_array().unwrap().len(), 1);
     assert_eq!(
-        message_status(&retained[5]),
-        "[step=3 | last_ctx=8600/10000 (86%)]"
-    );
-    assert_eq!(reset["input"][0], initial["input"][0]);
-    assert_eq!(reset["input"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        reset["input"][1]["content"][0]["text"],
+        reset["input"][2]["content"][0]["text"],
         "Handoff from step 4:\nsummary\n"
     );
     assert_eq!(
-        message_status(&reset["input"][1]),
+        meter(&reset["input"][3]),
         "[step=4 | last_ctx=8600/10000 (86%)]"
     );
     assert!(!dir.path().join("unexpected").exists());
-    assert!(
-        last["input"][3]["output"]
-            .as_str()
-            .unwrap()
-            .contains("completed active step")
-    );
+    assert!(tool_text(&last, "expired").contains("completed active step"));
 
     h.rpc("session/close", json!({}));
     h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
@@ -1186,10 +1230,10 @@ fn compaction_can_keep_a_whole_batch_or_just_the_prompt_in_the_same_turn() {
     h.prompt("continue");
     let resumed = h.end();
     assert_eq!(
-        &resumed["input"].as_array().unwrap()[..4],
+        &resumed["input"].as_array().unwrap()[..7],
         last["input"].as_array().unwrap()
     );
-    assert!(message_status(&resumed["input"][5]).contains("[step=7 | last_ctx=8600/10000 (86%)]"));
+    assert!(meter(&resumed["input"][9]).contains("[step=7 | last_ctx=8600/10000 (86%)]"));
 }
 
 #[test]
@@ -1207,17 +1251,15 @@ fn full_handoff_shows_pre_compaction_usage_until_the_next_measurement() {
         "output":[call("next", "echo ok")], "usage":{"input_tokens":1234}
     }});
     let reset = h.send_events(&format!("data: {fresh}\n\n"));
-    assert_eq!(reset["input"].as_array().unwrap().len(), 1);
+    assert_eq!(reset["input"].as_array().unwrap().len(), 2);
     assert_eq!(
-        message_status(&reset["input"][0]),
+        meter(&reset["input"][1]),
         "[step=2 | last_ctx=8600/10000 (86%)]"
     );
     let after = h.end();
-    assert!(
-        after["input"][2]["output"]
-            .as_str()
-            .unwrap()
-            .ends_with("[step=3 | last_ctx=1234/10000 (12%)]")
+    assert_eq!(
+        meter(&after["input"][4]),
+        "[step=3 | last_ctx=1234/10000 (12%)]"
     );
     assert!(!h.updates.iter().any(|u| u["sessionUpdate"] == "notice"));
 }
@@ -1236,12 +1278,7 @@ fn compaction_uses_the_measurement_for_the_cut_not_the_latest_response() {
         json!({"command":"echo handoff", "compact_after":1})
     )]));
     let after = h.end();
-    assert!(
-        after["input"][4]["output"]
-            .as_str()
-            .unwrap()
-            .contains("too large")
-    );
+    assert!(tool_text(&after, "cut").contains("too large"));
 }
 
 #[test]
@@ -1255,9 +1292,10 @@ fn compaction_counts_unmeasured_tool_output_after_the_last_known_input() {
     let missing = json!({"type":"response.completed","response":{"output":[cut]}});
     h.send_events(&format!("data: {missing}\n\n"));
     let after = h.end();
-    let result = after["input"][4]["output"].as_str().unwrap();
-    assert!(
-        result.contains("too large") && result.ends_with("[step=3 | last_ctx=8600/10000 (86%)]")
+    assert!(tool_text(&after, "cut").contains("too large"));
+    assert_eq!(
+        meter(&after["input"][7]),
+        "[step=3 | last_ctx=8600/10000 (86%)]"
     );
 }
 
@@ -1276,9 +1314,9 @@ fn compaction_uses_snapshot_instead_of_counting_encrypted_reasoning_as_text() {
     )]));
     let after = h.end();
     let inputs = after["input"].as_array().unwrap();
-    assert_eq!(inputs.len(), 5);
-    assert_eq!(&inputs[..4], before["input"].as_array().unwrap());
-    let status = message_status(&inputs[4]);
+    assert_eq!(inputs.len(), 8);
+    assert_eq!(&inputs[..6], before["input"].as_array().unwrap());
+    let status = meter(&inputs[7]);
     assert_eq!(status, "[step=3 | last_ctx=8600/10000 (86%)]");
 }
 
@@ -1305,19 +1343,19 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
         ),
         call("skip", "touch skipped")
     ]));
-    let failed = retry["input"][4]["output"].as_str().unwrap();
+    let failed = tool_text(&retry, "fail");
     assert!(failed.starts_with("Compaction aborted: command exited with status 1\n"));
     assert!(failed.contains("\n[exit=1 |") && !failed.contains("diagnostic"));
     let file = compaction_log(failed, "full output");
     assert_eq!(fs::read(file).unwrap(), b"private\0\xffdiagnostic");
     let after = h.end();
-    assert_eq!(after["input"].as_array().unwrap().len(), 3);
+    assert_eq!(after["input"].as_array().unwrap().len(), 5);
     assert_eq!(
-        after["input"].as_array().unwrap()[..2],
-        prefix["input"].as_array().unwrap()[..2]
+        after["input"].as_array().unwrap()[..3],
+        prefix["input"].as_array().unwrap()[..3]
     );
     assert_eq!(
-        after["input"][2]["content"][0]["text"],
+        after["input"][3]["content"][0]["text"],
         "Handoff from step 5:\nhandoff\nstderr\ndone\n"
     );
     assert!(!dir.path().join("skipped").exists());
@@ -1351,7 +1389,7 @@ fn failed_compaction_saves_timeout_output_only_in_a_partial_log() {
         })
     )]));
     let body = h.end();
-    let output = body["input"][2]["output"].as_str().unwrap();
+    let output = tool_text(&body, "timeout");
     assert!(output.starts_with("Compaction aborted: Command timed out after 0.1s\n"));
     assert!(output.contains("\n[exit=failed |") && !output.contains("diagnostic"));
     let file = compaction_log(output, "partial log");
@@ -1386,12 +1424,12 @@ fn compaction_rejects_unfinished_steps_and_never_truncates_a_handoff() {
     assert!(!dir.path().join("unexpected").exists());
     assert_eq!(input[0], original["input"][0]);
     assert!(
-        input[4]["output"]
+        input[5]["output"]
             .as_str()
             .unwrap()
             .contains("completed step")
     );
-    let error = input[5]["output"].as_str().unwrap();
+    let error = input[6]["output"].as_str().unwrap();
     assert!(
         error.starts_with("Compaction aborted: handoff is 5 bytes")
             && error.contains("max_inline_bytes=4")
@@ -1403,7 +1441,7 @@ fn compaction_rejects_unfinished_steps_and_never_truncates_a_handoff() {
     );
     assert_eq!(fs::read_dir(dir.path().join("spills")).unwrap().count(), 1);
     assert!(
-        input[6]["output"]
+        input[7]["output"]
             .as_str()
             .unwrap()
             .starts_with("continued")
@@ -1422,7 +1460,7 @@ fn oversized_handoff_can_be_retried_from_its_spill() {
         })
     )]));
     let failed = h.end();
-    let output = failed["input"][2]["output"].as_str().unwrap();
+    let output = tool_text(&failed, "generate");
     let path = compaction_log(output, "full output");
     assert_eq!(path.metadata().unwrap().len(), 20003);
     h.prompt("retry");
@@ -1430,7 +1468,7 @@ fn oversized_handoff_can_be_retried_from_its_spill() {
         "command":format!("cat '{}'", path.display()), "compact_after":0, "max_inline_bytes":20003
     }))]));
     let handoff = h.end();
-    assert_eq!(handoff["input"].as_array().unwrap().len(), 1);
+    assert_eq!(handoff["input"].as_array().unwrap().len(), 2);
     assert_eq!(
         handoff["input"][0]["content"][0]["text"],
         format!("Handoff from step 5:\n{:020000}end", 1)
@@ -1450,18 +1488,18 @@ fn failed_compaction_keeps_the_original_error_if_spilling_fails() {
         call_with("empty", json!({"command":"exit 2", "compact_after":0}))
     ]));
     let input = h.end()["input"].clone();
-    let failed = input[4]["output"].as_str().unwrap();
+    let failed = input[5]["output"].as_str().unwrap();
     assert!(failed.starts_with(
         "Compaction aborted: command exited with status 7\n[Could not save command output]"
     ));
-    let long = input[5]["output"].as_str().unwrap();
+    let long = input[6]["output"].as_str().unwrap();
     assert!(
         long.starts_with("Compaction aborted: handoff is 60000 bytes")
             && long.contains("[Could not save command output]")
     );
     assert!(dir.path().join("completed").exists());
     assert!(
-        input[6]["output"]
+        input[7]["output"]
             .as_str()
             .unwrap()
             .starts_with("Compaction aborted: command exited with status 2\n[exit=2 |")
@@ -1483,12 +1521,7 @@ fn compaction_checks_headroom_and_reseeds_with_media() {
         "invalid",
         json!({"command":"touch unexpected", "compact_after":"all"})
     )]));
-    assert!(
-        retry["input"][2]["output"]
-            .as_str()
-            .unwrap()
-            .contains("too large")
-    );
+    assert!(tool_text(&retry, "oversize").contains("too large"));
     let kept = h.respond(json!([call_with(
         "reset",
         json!({
@@ -1497,15 +1530,10 @@ fn compaction_checks_headroom_and_reseeds_with_media() {
     )]));
     assert!(!dir.path().join("unexpected").exists());
     assert_eq!(kept["input"][0], original["input"][0]);
-    assert!(
-        kept["input"][4]["output"]
-            .as_str()
-            .unwrap()
-            .contains("Compaction aborted")
-    );
+    assert!(tool_text(&kept, "invalid").contains("Compaction aborted"));
     let fresh = h.end();
     assert_eq!(fs::read_dir(dir.path().join("spills")).unwrap().count(), 0);
-    assert_eq!(fresh["input"].as_array().unwrap().len(), 1);
+    assert_eq!(fresh["input"].as_array().unwrap().len(), 2);
     assert_eq!(
         fresh["input"][0]["content"][0]["text"],
         "Handoff from step 4:\nfresh\n"
@@ -1561,8 +1589,8 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
     assert_eq!(h.updates[end + 1]["state"], "running");
     assert_eq!(h.updates[end + 2]["messageId"], queued["messageId"]);
     assert_eq!(h.rpc("session/prompt", image), queued);
-    assert_eq!(h.end()["input"][2]["content"][1]["type"], "input_image");
-    assert_eq!(h.end()["input"][4]["content"][0]["text"], "last");
+    assert_eq!(h.end()["input"][3]["content"][1]["type"], "input_image");
+    assert_eq!(h.end()["input"][6]["content"][0]["text"], "last");
     assert_eq!(h.prompt("last"), last);
 }
 
@@ -1623,11 +1651,11 @@ fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
     assert!(h.updates.iter().any(|u| u["sessionUpdate"] == "notice"));
     assert!(h.updates.iter().any(|u| u["messageId"] == queued));
     assert!(!dir.path().join("unexpected").exists());
-    assert_eq!(after["input"].as_array().unwrap().len(), 2);
+    assert_eq!(after["input"].as_array().unwrap().len(), 4);
     assert_eq!(after["input"][0], before["input"][0]);
-    assert_eq!(after["input"][1]["content"][0]["text"], "next");
+    assert_eq!(after["input"][2]["content"][0]["text"], "next");
     assert_eq!(
-        message_status(&after["input"][1]),
+        meter(&after["input"][3]),
         "[step=3 | last_ctx=8600/10000 (86%)]"
     );
     assert_eq!(h.prompt("next"), queued);
@@ -1664,10 +1692,10 @@ fn fork_rewind_and_torn_line_recovery() {
     h.prompt("branch");
     let branch = h.end();
     assert_same_prefix(&before, &branch);
-    assert!(message_status(&branch["input"][4]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
+    assert!(meter(&branch["input"][7]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
     assert_eq!(
-        branch["input"].as_array().unwrap()[..4],
-        before["input"].as_array().unwrap()[..4]
+        branch["input"].as_array().unwrap()[..6],
+        before["input"].as_array().unwrap()[..6]
     );
     h.rpc("session/delete", json!({}));
     h.sid = sid.clone();
@@ -1700,7 +1728,7 @@ fn fork_rewind_and_torn_line_recovery() {
     assert_ne!(h.prompt("remove"), removed);
     let rewound = h.end();
     assert_same_prefix(&before, &rewound);
-    assert!(message_status(&rewound["input"][4]).contains("[step=6 | last_ctx=8600/10000 (86%)]"));
+    assert!(meter(&rewound["input"][7]).contains("[step=6 | last_ctx=8600/10000 (86%)]"));
     let listed = h.rpc("session/list", json!({}));
     assert_eq!(listed["sessions"][0]["title"], "original");
 }
@@ -1734,12 +1762,12 @@ fn bash_exit_leaves_background_jobs_running_without_waiting_for_pipe_eof() {
         )
     ]));
     let input = h.end()["input"].clone();
-    let first = input[4]["output"].as_str().unwrap();
+    let first = input[5]["output"].as_str().unwrap();
     assert!(first.starts_with("started\n") && first.contains("[exit=0 |"));
     assert!(first.contains("; partial log: "));
-    let redirected = input[5]["output"].as_str().unwrap();
+    let redirected = input[6]["output"].as_str().unwrap();
     assert!(redirected.contains("; full output: ") && redirected.contains("[exit=42 |"));
-    assert!(input[6]["output"].as_str().unwrap().contains("[exit=0 |"));
+    assert!(input[7]["output"].as_str().unwrap().contains("[exit=0 |"));
 }
 
 #[test]
@@ -1765,7 +1793,7 @@ fn cancellation_scope_and_timeouts() {
         json!({"terminalId":tool["content"][0]["terminalId"]}),
     );
     let body = h.end();
-    for i in [4, 5] {
+    for i in [5, 6] {
         assert!(
             body["input"][i]["output"]
                 .as_str()
@@ -1773,7 +1801,7 @@ fn cancellation_scope_and_timeouts() {
                 .contains("cancelled")
         );
     }
-    let partial = body["input"][6]["output"].as_str().unwrap();
+    let partial = body["input"][7]["output"].as_str().unwrap();
     assert!(partial.starts_with("started\n") && partial.contains("timed out after 0.25s"));
     assert!(partial.contains("cleaned") && partial.contains("; partial log: "));
     h.prompt("stop");

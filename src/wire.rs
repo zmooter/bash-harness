@@ -1,7 +1,7 @@
 use crate::{
     config::Settings,
     ledger::{Handoff, Item, Ledger, Record},
-    media, responses,
+    media,
 };
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -116,8 +116,8 @@ impl Events {
         let Some(terminal) = data.terminal_id.as_deref() else {
             anyhow::bail!("missing terminal ID in ledger")
         };
-        let text = match responses::model_input(record)["output"].take() {
-            Value::String(text) => text,
+        let text = match &data.item["output"] {
+            Value::String(text) => text.clone(),
             Value::Array(parts) => parts
                 .iter()
                 .filter_map(|p| p["text"].as_str())
