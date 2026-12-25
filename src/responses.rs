@@ -22,7 +22,6 @@ const INSTRUCTIONS: &str = r#"Environment:
 - "$AGENT_SESSION": Read-only JSONL history of prior steps (including compacted ones), one step per line.
 - "$AGENT_SCRATCH": Persistent session directory for temporary files and scripts.
 - "$AGENT_MEDIA": Copy supported media files here to inspect them.
-- "$AGENT_MCP_SOCKET": When set, use `mcp list` and `mcp --help` for host MCP tools.
 
 Each user prompt is a step; each model response with its tool results is another, followed by [step=… | last_ctx=…]. last_ctx is the input token count reported before the latest model response, so it does not yet include that response, its tool outputs, later prompts, or a just-completed compaction.
 

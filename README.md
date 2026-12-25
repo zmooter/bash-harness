@@ -2,7 +2,7 @@
 
 A Linux [ACP v2](https://agentclientprotocol.com/) server for the OpenAI Responses API. An ACP client drives the session over stdio. The model has one tool, `bash`, and decides when to compact its context. There is no REPL.
 
-**Use only with trusted clients and projects.** Bash inherits the server user's environment (including credentials), filesystem and network access. Clients can supply MCP executables and URLs. There is no sandbox or permission prompt. For isolation, run the whole server in a VM or container.
+**Use only with trusted clients and projects.** Bash inherits the server user's environment (including credentials), filesystem and network access. There is no sandbox or permission prompt. For isolation, run the whole server in a VM or container.
 
 ## Run
 
@@ -92,7 +92,6 @@ Guidance appears only in the model's copy of step 1's user message, before the p
 | `$AGENT_SESSION` | Read-only, in-memory JSONL history. One line per step before the current batch, including compacted steps. |
 | `$AGENT_SCRATCH` | Session directory for persistent scripts and temporary files. |
 | `$AGENT_MEDIA` | Per-call directory. Copy files here for the model to inspect. Removed after the call. |
-| `$AGENT_MCP_SOCKET` | Set when the client supplies [MCP servers](#mcp-from-bash). |
 
 **Timeout:** 120 seconds by default; positive fractions are allowed. Timeout and cancellation terminate the process group and preserve partial output. Background jobs can survive normal exit. Redirect their output, save their PIDs and clean them up. Use `wait` for work that must finish within a call.
 
@@ -147,41 +146,12 @@ This keeps the prompt and replaces the exploration with combined output and any 
 - **Success** requires exit 0, complete output within the inline budget and at least 10% estimated context headroom. The check is local. Success skips remaining calls in the batch.
 - **Failure** preserves history and reports the reason without previewing output or media. If there was output, the tool tries to save a private raw log with the same 32 MiB cap. Inspect or edit the log, or `cat` a complete log with a larger inline budget to retry.
 
-## MCP from Bash
-
-Supply `mcpServers` on each new, resumed or forked session. All supplied servers are available. Example with stdio (absolute executable path) and Streamable HTTP:
-
-```json
-{
-  "cwd": "/absolute/workspace",
-  "mcpServers": [
-    {"type":"stdio", "name":"docs", "command":"/opt/bin/docs-server", "args":["--stdio"], "env":[]},
-    {"type":"http", "name":"search", "url":"https://example.org/mcp", "headers":[]}
-  ]
-}
-```
-
-With at least one server configured, Bash gets `mcp` on `PATH` (equivalent to `bash-harness mcp`):
-
-```sh
-mcp list
-mcp tools docs
-mcp describe docs lookup
-mcp call docs lookup '{"topic":"installation"}'
-mcp call --full docs lookup '{"topic":"installation"}'
-printf '%s' '{"query":"example"}' | mcp call search find -
-```
-
-`list` does not connect. Other commands connect on first use and reuse the connection within the session. Stdio servers run in the session directory with the inherited environment minus `OPENAI_API_KEY` and `AGENT_MCP_SOCKET`, plus client overrides.
-
-`mcp call [--full] SERVER TOOL [JSON|-]` accepts an object (default `{}`, `-` reads stdin). It prints non-null `structuredContent`, otherwise the `content` array. Use `--full` for the complete result. Tool errors (`isError: true`) follow the same stdout rules and exit 1. CLI, connection and protocol errors go to stderr and exit 2.
-
 ## Development
 
 See [Design](DESIGN.md) for the turn loop, storage and recovery invariants. Tests use real Bash processes, disposable state directories and local mock endpoints. No provider credentials are needed.
 
 ```sh
-cargo fmt --all -- --check
-cargo test --locked --workspace
-cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 ```

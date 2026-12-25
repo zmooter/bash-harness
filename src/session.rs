@@ -11,30 +11,14 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::rc::Rc;
 
-// One owner for everything that must stop when the client switches sessions.
 pub struct Session {
     pub log: SharedLog,
     pub events: Events,
     pub worker: Option<Worker>,
-    pub broker: Option<mcp_cli::Broker>,
     pub settings: Rc<Settings>,
 }
 
 impl Session {
-    pub async fn close(self) -> Result<()> {
-        let result = match self.worker {
-            Some(worker) => {
-                worker.cancel();
-                worker.done.await
-            }
-            None => Ok(()),
-        };
-        if let Some(broker) = self.broker {
-            broker.shutdown().await;
-        }
-        result
-    }
-
     pub fn prompt(&mut self, p: &Value) -> Result<Value> {
         let key: Option<v2::IdempotencyKey> =
             serde::Deserialize::deserialize(&p["idempotencyKey"])?;
@@ -120,7 +104,6 @@ impl Session {
             self.settings.clone(),
             self.log.clone(),
             self.events.clone(),
-            self.broker.as_ref().map(mcp_cli::Broker::environment),
             request,
         ));
         Ok(())

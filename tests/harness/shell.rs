@@ -219,7 +219,7 @@ fn cancellation_scope_and_timeouts() {
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
     assert!(!dir.path().join("skipped").exists());
     h.prompt("stream");
-    let _held = read_post(&h.provider, "/v1/responses");
+    let _held = read_post(&h.provider);
     h.cancel();
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
     h.prompt("inspect cancellations");

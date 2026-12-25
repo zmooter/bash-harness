@@ -4,7 +4,7 @@ Give the model one tool, **Bash**. Linux already handles files, search, scriptin
 
 ## One foreground turn
 
-`main` polls ACP input and the turn on a single Tokio thread. A separate thread reads blocking stdin. A `Session` owns the locked ledger, optional MCP broker and optional `Worker`. The worker owns the turn future: when a client request wins `select!`, the running command or model stream must survive. Never hold a ledger borrow across an await.
+`main` polls ACP input and the turn on a single Tokio thread. A separate thread reads blocking stdin. A `Session` owns the locked ledger and an optional `Worker`. The worker owns the turn future: when a client request wins `select!`, the running command or model stream must survive. Never hold a ledger borrow across an await.
 
 A prompt starts a turn or joins a durable FIFO. Look up its idempotency key in both the queue and retained history, including compacted messages. Prepare the first request before insertion so missing attachments anywhere in active input cannot consume a queued prompt. The prompt record itself consumes a matching queue entry, so a crash cannot separate those writes. Cancellation advances the queue; closing leaves it for resume.
 
@@ -75,4 +75,3 @@ Keep the prompt byte-stable for provider caching and encrypted reasoning:
 
 - **Bash:** Parse and validate arguments and any cut before running the command. One process group and one combined pipe per call. On cancellation or timeout send `SIGTERM`, then `SIGKILL`. Allow 200 ms after exit for inherited writers to close the pipe. Capture raw output independently of compaction. Check exit, completeness and overflow before collecting handoff media. Only after the headroom check can raw bytes be discarded: a rejected handoff may need a spill. Keep the rolling tail independent of the capped raw log in `spills/`. A spill failure must not interrupt the command or mask its result.
 - **Media:** Prompts and calls share `media/<sha256>.<ext>` across forks. Store `media://` references in the ledger, not base64. Load bytes for provider requests and ACP user messages.
-- **MCP:** A session broker listens on a private Unix socket. `rmcp` manages connections. The broker selects the requested JSON and the short-lived `mcp` CLI copies it to Bash. Server definitions, instructions and schemas are neither injected into the prompt nor saved as session configuration.

@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn session_servers_are_not_advertised_or_accepted() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::spawn(root.path(), &[]);
+    let init = h.initialize(json!({}));
+    assert!(init.capabilities.session.unwrap().mcp.is_none());
+    h.rpc("session/new", json!({"cwd":root.path(), "mcpServers":[]}));
+    for method in ["session/new", "session/resume", "session/fork"] {
+        let params = json!({"cwd":root.path(), "mcpServers":[{
+            "type":"http", "name":"example", "url":"https://example.invalid"
+        }]});
+        assert_eq!(h.raw(method, params)["error"]["code"], -32602, "{method}");
+    }
+}
+
+#[test]
 fn resume_active_session_replays_without_relocking_or_interrupting_work() {
     let root = tempdir().unwrap();
     let mut h = Harness::new(root.path());
@@ -76,6 +91,8 @@ fn streams_serial_tools_media_and_durable_fifo() {
         "#,
         ),
     ]);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(first["tools"][0]["name"], "bash");
     assert_eq!(first["prompt_cache_key"], sid);
     assert!(first.get("parallel_tool_calls").is_none());
     let body = h.end();
@@ -249,7 +266,7 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
     assert_eq!(h.updates[end + 3]["messageId"], queued["messageId"]);
     assert_eq!(h.rpc("session/prompt", image), queued);
     // The queued text prompt also depends on the image in the active prefix.
-    let (_stream, _, body) = read_post(&h.provider, "/v1/responses");
+    let (_stream, body) = read_post(&h.provider);
     assert_eq!(body["input"][4]["content"][1]["type"], "input_image");
     fs::rename(&media, &missing).unwrap();
     h.cancel();

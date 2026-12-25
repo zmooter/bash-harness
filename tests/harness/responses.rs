@@ -29,7 +29,7 @@ fn early_disconnects_retry_with_fresh_stream_state() {
     let root = tempdir().unwrap();
     let mut h = Harness::new(root.path());
     h.prompt("start");
-    let (connection, _, body) = read_post(&h.provider, "/v1/responses");
+    let (connection, body) = read_post(&h.provider);
     drop(connection);
     let abandoned = json!({"type":"response.output_item.done", "output_index":1,
         "item":call("abandoned", "touch unexpected")});

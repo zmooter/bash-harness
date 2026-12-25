@@ -4,7 +4,6 @@ mod compaction;
 mod config;
 mod guidance;
 mod history;
-mod mcp;
 mod responses;
 mod session;
 mod shell;
@@ -27,17 +26,20 @@ use tempfile::tempdir;
 const WAIT: Duration = Duration::from_secs(6);
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
-fn read_post(listener: &TcpListener, path: &str) -> (TcpStream, Vec<String>, Value) {
+fn read_post(listener: &TcpListener) -> (TcpStream, Value) {
     listener.set_nonblocking(true).unwrap();
     let start = Instant::now();
     let mut stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(start.elapsed() < WAIT, "timed out waiting for POST {path}");
+                assert!(
+                    start.elapsed() < WAIT,
+                    "timed out waiting for POST /v1/responses"
+                );
                 thread::sleep(Duration::from_millis(5));
             }
-            Err(e) => panic!("accepting POST {path}: {e}"),
+            Err(e) => panic!("accepting POST /v1/responses: {e}"),
         }
     };
     stream.set_nonblocking(false).unwrap();
@@ -45,7 +47,7 @@ fn read_post(listener: &TcpListener, path: &str) -> (TcpStream, Vec<String>, Val
     let mut reader = BufReader::new(&mut stream);
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
-    assert!(first.starts_with(&format!("POST {path} ")), "{first}");
+    assert!(first.starts_with("POST /v1/responses "), "{first}");
     let headers: Vec<_> = reader
         .by_ref()
         .lines()
@@ -60,7 +62,7 @@ fn read_post(listener: &TcpListener, path: &str) -> (TcpStream, Vec<String>, Val
         .unwrap();
     let mut bytes = vec![0; len];
     reader.read_exact(&mut bytes).unwrap();
-    (stream, headers, serde_json::from_slice(&bytes).unwrap())
+    (stream, serde_json::from_slice(&bytes).unwrap())
 }
 
 struct Harness {
@@ -268,13 +270,13 @@ impl Harness {
     }
 
     fn send_events(&self, events: &str) -> Value {
-        let (mut stream, _, body) = read_post(&self.provider, "/v1/responses");
+        let (mut stream, body) = read_post(&self.provider);
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{events}", events.len()).unwrap();
         body
     }
 
     fn http_error(&self, status: u16, retry_after: &str, message: &str) -> Value {
-        let (mut stream, _, body) = read_post(&self.provider, "/v1/responses");
+        let (mut stream, body) = read_post(&self.provider);
         let error = json!({"error":{"message":message}}).to_string();
         write!(stream, "HTTP/1.1 {status} Error\r\nRetry-After: {retry_after}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{error}", error.len()).unwrap();
         body

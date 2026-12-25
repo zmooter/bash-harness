@@ -352,12 +352,7 @@ impl Drop for ProcessGroup {
 }
 
 impl Invocation {
-    pub async fn run(
-        &self,
-        settings: &Settings,
-        args: BashArgs<'_>,
-        mcp: Option<&mcp_cli::Environment>,
-    ) -> Result<Capture> {
+    pub async fn run(&self, settings: &Settings, args: BashArgs<'_>) -> Result<Capture> {
         let limit = args.timeout;
         let cap = args.max_inline_bytes;
         let spills = settings.root.join("spills");
@@ -369,10 +364,6 @@ impl Invocation {
         let (writer, mut out) = pipe::pipe()?;
         let writer = writer.into_blocking_fd()?;
         let mut command = Command::new("bash");
-        command.env_remove("AGENT_MCP_SOCKET");
-        if let Some(mcp) = mcp {
-            mcp.apply(&mut command);
-        }
         let fd = self.transcript.as_raw_fd();
         // SAFETY: only async-signal-safe fcntl in the child. The reader lives
         // through spawn. Neither it nor the writer leaks into unrelated execs.

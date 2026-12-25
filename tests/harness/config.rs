@@ -114,7 +114,7 @@ fn unavailable_settings_pause_the_queue_until_restored() {
     let root = tempdir().unwrap();
     let mut h = Harness::new(root.path());
     h.prompt_image();
-    let _held = read_post(&h.provider, "/v1/responses");
+    let _held = read_post(&h.provider);
     let queued = h.prompt("queued");
     let sid = h.sid.clone();
     drop(h);

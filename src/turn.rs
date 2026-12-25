@@ -50,7 +50,6 @@ impl Worker {
         settings: Rc<Settings>,
         log: SharedLog,
         events: Events,
-        mcp: Option<mcp_cli::Environment>,
         first_request: reqwest::Request,
     ) -> Self {
         let control = Rc::new(Control::default());
@@ -58,7 +57,6 @@ impl Worker {
             settings,
             log,
             events,
-            mcp,
             control: control.clone(),
             empty_usage: Value::Null,
         };
@@ -73,7 +71,6 @@ struct Turn {
     settings: Rc<Settings>,
     log: SharedLog,
     events: Events,
-    mcp: Option<mcp_cli::Environment>,
     control: Rc<Control>,
     empty_usage: Value,
 }
@@ -283,9 +280,7 @@ impl Turn {
             terminal: call.acp_id.clone(),
             cancel,
         });
-        let result = invocation
-            .run(&self.settings, args, self.mcp.as_ref())
-            .await;
+        let result = invocation.run(&self.settings, args).await;
         *self.control.target.borrow_mut() = None;
         result
     }

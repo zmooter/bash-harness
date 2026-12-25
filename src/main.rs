@@ -2,7 +2,6 @@ mod config;
 mod guidance;
 mod history;
 mod ledger;
-mod mcp;
 mod media;
 mod responses;
 mod session;
@@ -96,7 +95,8 @@ impl Server {
         Ok(self.share(Ledger::open(&self.settings, sid)?))
     }
 
-    fn open_log(&self, method: &str, p: &Value, cwd: PathBuf) -> Result<SharedLog> {
+    fn open_log(&self, method: &str, p: &Value) -> Result<SharedLog> {
+        let cwd = directory(p)?;
         let log = match method {
             "session/new" => Ledger::create(&self.settings, cwd)?,
             "session/fork" => {
@@ -121,31 +121,19 @@ impl Server {
         Ok(self.share(log))
     }
 
-    async fn open(&mut self, method: &str, p: &Value) -> Result<Value> {
+    fn open(&mut self, method: &str, p: &Value) -> Result<Value> {
         ensure!(
             self.session.as_ref().is_none_or(|s| s.worker.is_none()),
             "session busy"
         );
-        let servers = mcp::servers(&p["mcpServers"])?;
         ensure!(
-            ["additionalDirectories", "configOptions"]
+            ["additionalDirectories", "configOptions", "mcpServers"]
                 .iter()
                 .all(|&key| p[key].is_null() || p[key].as_array().is_some_and(Vec::is_empty))
                 && p["systemPrompt"].is_null(),
             "unsupported session options"
         );
-        // Finish fallible broker setup before publishing a new ledger.
-        let cwd = directory(p)?;
-        let broker = if servers.is_empty() {
-            None
-        } else {
-            Some(mcp_cli::Broker::start(
-                servers,
-                &cwd,
-                &std::env::current_exe()?,
-            )?)
-        };
-        let log = self.open_log(method, p, cwd)?;
+        let log = self.open_log(method, p)?;
         let settings = &self.settings;
         let resume = method == "session/resume";
         let events = self.events(&log.borrow());
@@ -160,10 +148,8 @@ impl Server {
             settings: settings.clone(),
             log,
             events,
-            broker,
             worker: None,
         };
-        self.close().await?;
         if resume {
             session.dequeue();
             if session.worker.is_none() {
@@ -177,8 +163,11 @@ impl Server {
     }
 
     async fn close(&mut self) -> Result<()> {
-        if let Some(session) = self.session.take() {
-            session.close().await?;
+        if let Some(session) = self.session.take()
+            && let Some(worker) = session.worker
+        {
+            worker.cancel();
+            worker.done.await?;
         }
         Ok(())
     }
@@ -222,8 +211,7 @@ impl Server {
             "protocolVersion": 2,
             "info": {"name":"bash-harness", "version":env!("CARGO_PKG_VERSION")},
             "capabilities": {"session": {
-                "prompt":prompt, "delete":{}, "fork":{}, "title":{},
-                "mcp":{"stdio":{}, "http":{}}
+                "prompt":prompt, "delete":{}, "fork":{}, "title":{}
             }}
         }))
     }
@@ -235,7 +223,7 @@ impl Server {
         ensure!(self.phase != Phase::New, "initialize ACP v2 first");
         self.phase = Phase::Active;
         match method {
-            "session/new" | "session/fork" | "session/resume" => return self.open(method, p).await,
+            "session/new" | "session/fork" | "session/resume" => return self.open(method, p),
             "session/list" => {
                 let filter: v2::ListSessionsRequest = serde::Deserialize::deserialize(p)?;
                 return Ledger::list(
@@ -329,18 +317,8 @@ fn error(id: Value, error: v2::Error) {
     send(json!({"jsonrpc":"2.0","id":id,"error":error}));
 }
 
-fn main() -> Result<std::process::ExitCode> {
-    let mut args = std::env::args();
-    let executable = PathBuf::from(args.next().unwrap_or_default());
-    if executable.file_name().is_some_and(|s| s == "mcp") || args.next().as_deref() == Some("mcp") {
-        return Ok(mcp_cli::cli(&args.collect::<Vec<_>>()));
-    }
-    serve()?;
-    Ok(std::process::ExitCode::SUCCESS)
-}
-
 #[tokio::main(flavor = "current_thread")]
-async fn serve() -> Result<()> {
+async fn main() -> Result<()> {
     let mut server = Server {
         settings: Rc::new(Settings::load()?),
         phase: Phase::New,
