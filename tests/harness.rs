@@ -85,6 +85,9 @@ impl Harness {
             .env("AGENT_MODELS", r#"[{"id":"vision","modalities":["image"],"context_window":10000,"max_output_tokens":8192},{"id":"text","context_window":10000,"efforts":["high","none"]}]"#)
             .env_remove("OPENAI_API_KEY")
             .env_remove("AGENT_MEDIA_BYTES")
+            .env_remove("AGENT_MAX_RETRIES")
+            .env_remove("AGENT_RETRY_INITIAL_DELAY_MS")
+            .env_remove("AGENT_RETRY_MAX_DELAY_MS")
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -236,6 +239,13 @@ impl Harness {
         body
     }
 
+    fn http_error(&self, status: u16, retry_after: &str, message: &str) -> Value {
+        let (mut stream, _, body) = read_post(&self.provider, "/v1/responses");
+        let error = json!({"error":{"message":message}}).to_string();
+        write!(stream, "HTTP/1.1 {status} Error\r\nRetry-After: {retry_after}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{error}", error.len()).unwrap();
+        body
+    }
+
     fn end(&mut self) -> Value {
         let body = self.respond(&[json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})]);
         assert_eq!(self.until("state", "idle")["stopReason"], "end_turn");
@@ -283,6 +293,163 @@ fn assert_same_prefix(original: &Value, replay: &Value) {
         // Also check tool property order, which JSON object equality ignores.
         assert_eq!(original[key].to_string(), replay[key].to_string(), "{key}");
     }
+}
+
+#[test]
+fn transient_http_errors_retry_only_the_current_request() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt_image();
+    h.respond(&[call("write", "echo once >> runs")]);
+    let body = h.http_error(429, "0", "rate limited");
+    // Retrying must not even need to rehydrate the attachment.
+    fs::remove_dir_all(root.path().join("media")).unwrap();
+    assert_eq!(h.http_error(503, "0", "unavailable"), body);
+    assert_eq!(h.end(), body);
+    assert_eq!(
+        fs::read_to_string(root.path().join("runs")).unwrap(),
+        "once\n"
+    );
+    assert_eq!(
+        h.updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "usage_update")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn early_disconnects_retry_with_fresh_stream_state() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("start");
+    let (connection, _, body) = read_post(&h.provider, "/v1/responses");
+    drop(connection);
+    let abandoned = json!({"type":"response.output_item.done", "output_index":1,
+        "item":call("abandoned", "touch unexpected")});
+    assert_eq!(h.send_events(&format!("data: {abandoned}\n\n")), body);
+    let item = json!({"type":"response.output_item.done", "output_index":0,
+        "item":{"type":"message","role":"assistant","content":[]}});
+    let done = json!({"type":"response.completed","response":{}});
+    assert_eq!(
+        h.send_events(&format!("data: {item}\n\ndata: {done}\n\n")),
+        body
+    );
+    assert_eq!(h.until("state", "idle")["stopReason"], "end_turn");
+    assert!(!root.path().join("unexpected").exists());
+}
+
+#[test]
+fn retries_are_bounded_and_report_the_final_error() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("temporary");
+    for status in [408, 409] {
+        h.http_error(status, "0", "temporary");
+        let notice = h.until("sessionUpdate", "notice");
+        assert!(notice["title"].as_str().unwrap().contains("retrying"));
+    }
+    h.http_error(502, "0", "still unavailable");
+    assert_eq!(
+        h.until("sessionUpdate", "notice")["title"],
+        "Responses HTTP 502 Bad Gateway: still unavailable"
+    );
+    assert_eq!(h.until("state", "idle")["stopReason"], "error");
+
+    for (status, delay) in [(401, "0"), (429, "3600")] {
+        h.prompt(&status.to_string());
+        h.http_error(status, delay, "stop");
+        let notice = h.until("sessionUpdate", "notice");
+        assert!(notice["title"].as_str().unwrap().ends_with(": stop"));
+        assert_eq!(h.until("state", "idle")["stopReason"], "error");
+    }
+}
+
+#[test]
+fn retry_settings_control_the_budget_and_provider_wait_limit() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::launch(
+        root.path(),
+        &[
+            ("AGENT_MAX_RETRIES", "3"),
+            ("AGENT_RETRY_INITIAL_DELAY_MS", "1"),
+            ("AGENT_RETRY_MAX_DELAY_MS", "10"),
+        ],
+    );
+    h.rpc("session/new", json!({"cwd":root.path()}));
+    h.prompt("custom");
+    for _ in 0..3 {
+        h.http_error(503, "invalid", "busy");
+    }
+    h.end();
+    h.prompt("too long");
+    h.http_error(429, "1", "wait");
+    assert_eq!(h.until("state", "idle")["stopReason"], "error");
+
+    let sid = h.sid.clone();
+    drop(h);
+    let mut h = Harness::launch(root.path(), &[("AGENT_MAX_RETRIES", "0")]);
+    h.sid = sid;
+    h.rpc("session/resume", json!({}));
+    h.prompt("disabled");
+    h.http_error(503, "0", "busy");
+    assert_eq!(h.until("state", "idle")["stopReason"], "error");
+}
+
+#[test]
+fn invalid_retry_settings_are_rejected_at_startup() {
+    let root = tempdir().unwrap();
+    for (name, value) in [
+        ("AGENT_MAX_RETRIES", "-1"),
+        ("AGENT_RETRY_INITIAL_DELAY_MS", "0"),
+        ("AGENT_RETRY_MAX_DELAY_MS", "invalid"),
+        ("AGENT_RETRY_MAX_DELAY_MS", "499"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bash-harness"))
+            .env("AGENT_STATE_DIR", root.path())
+            .env("AGENT_MODELS", r#"[{"id":"test","context_window":10000}]"#)
+            .env_remove("AGENT_MAX_RETRIES")
+            .env_remove("AGENT_RETRY_INITIAL_DELAY_MS")
+            .env_remove("AGENT_RETRY_MAX_DELAY_MS")
+            .env(name, value)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(name));
+    }
+}
+
+#[test]
+fn no_retry_after_visible_output_or_protocol_errors() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    for event in [
+        r#"{"type":"response.output_text.delta","delta":"part"}"#,
+        r#"{"type":"response.reasoning_text.delta","delta":"part"}"#,
+        r#"{"type":"response.failed","response":{"error":{"message":"bad"}}}"#,
+        "invalid json",
+    ] {
+        h.prompt(event);
+        h.send_events(&format!("data: {event}\n\n"));
+        let notice = h.until("sessionUpdate", "notice");
+        assert!(!notice["title"].as_str().unwrap().contains("retrying"));
+        assert_eq!(h.until("state", "idle")["stopReason"], "error");
+    }
+}
+
+#[test]
+fn cancellation_interrupts_retry_after_and_advances_queue() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("first");
+    h.prompt("queued");
+    h.http_error(429, "30", "busy");
+    let notice = h.until("sessionUpdate", "notice");
+    assert!(notice["title"].as_str().unwrap().contains("30.0s"));
+    h.cancel();
+    assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
+    assert_eq!(h.end()["input"][2]["content"][0]["text"], "queued");
 }
 
 #[test]

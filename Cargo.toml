@@ -14,7 +14,9 @@ edition = "2024"
 acp = { package = "agent-client-protocol-schema", version = "=1.26.0", default-features = false, features = ["unstable_protocol_v2", "unstable_session_fork", "unstable_session_rewind"] }
 anyhow = "1"
 base64 = "0.22"
+fastrand = "2"
 futures-util = "0.3"
+httpdate = "1"
 nix = { version = "0.30", features = ["signal", "process"] }
 mcp-cli = { path = "crates/mcp-cli" }
 reqwest.workspace = true

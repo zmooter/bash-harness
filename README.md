@@ -33,6 +33,15 @@ export AGENT_MODELS='[
 | `AGENT_STATE_DIR` | `$HOME/.local/state/bash-harness` | Sessions, scratch, shared media and output logs. Use separate directories for unrelated endpoints. |
 | `AGENT_PROJECT_INSTRUCTIONS` | `1` | Set to `0` to disable project guidance, not global guidance. |
 | `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded size per attachment in bytes. |
+| `AGENT_MAX_RETRIES` | `2` | Retries per Responses API request, excluding the first attempt. `0` disables retries. |
+| `AGENT_RETRY_INITIAL_DELAY_MS` | `500` | Initial backoff in milliseconds, before jitter. |
+| `AGENT_RETRY_MAX_DELAY_MS` | `60000` | Maximum backoff and longest accepted `Retry-After` wait in milliseconds. |
+
+**Request retries:** The harness retries transport failures, early disconnects and HTTP 408, 409, 429 or 5xx. Each wait is randomized between 50% and 100% of the current backoff, which doubles until capped. With the defaults, the two waits are 250–500 ms and 500–1,000 ms. A provider's `Retry-After` (seconds or HTTP date) overrides the wait. If it exceeds the configured maximum, the turn fails instead. The client gets an ACP `notice` before each retry. `session/cancel` interrupts the wait.
+
+The harness reads these settings at startup, not from the session transcript. Use nonnegative integers for retry counts and positive integers for delays. The initial delay must not exceed the maximum.
+
+Retries reuse the same request body and never rerun Bash commands. Once a text, refusal or reasoning chunk reaches the client, the harness reports a disconnect instead of retrying. A provider may still bill for an attempt that disconnected before returning output.
 
 ## ACP exchange
 

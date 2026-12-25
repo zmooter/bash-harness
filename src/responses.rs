@@ -1,15 +1,20 @@
 use crate::{
-    config::{Model, Settings},
+    config::{Model, RetryPolicy, Settings},
     id,
     ledger::{Handoff, Item, Ledger, PromptPrefix, Record},
     media,
     shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, Output, SPILL_LIMIT_MIB},
     wire::Events,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
-use std::{borrow::Cow, collections::BTreeMap, io};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    io,
+    time::{Duration, SystemTime},
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::io::StreamReader;
 
@@ -211,6 +216,15 @@ struct Stream {
 }
 
 impl Stream {
+    fn can_retry(&self, error: &anyhow::Error) -> bool {
+        // ACP chunks append. Once a delta has been sent, a fresh stream could
+        // duplicate visible output. Only retry transport errors, not bad SSE.
+        self.ids.is_empty()
+            && error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() != io::ErrorKind::InvalidData)
+    }
+
     fn event(&mut self, data: &str, events: &Events) -> Result<Option<Response>> {
         ensure!(data != "[DONE]", "stream ended before response.completed");
         let mut event: Value = serde_json::from_str(data).context("invalid Responses event")?;
@@ -302,22 +316,105 @@ pub async fn stream(settings: &Settings, body: Value, events: &Events) -> Result
     if let Some(key) = &settings.api_key {
         req = req.bearer_auth(key);
     }
-    let response = req.send().await.context("Responses request failed")?;
-    let status = response.status();
-    if !status.is_success() {
-        let text = response.text().await.unwrap_or_default();
-        let error = serde_json::from_str::<Value>(&text).unwrap_or_default();
-        let message = match error_message(&error) {
-            Some(message) => message,
-            None if text.trim().is_empty() => "request failed",
-            None => text.trim(),
+    // Build once: cloning a buffered JSON request shares the serialized bytes,
+    // including any hydrated media. Never rebuild a step or rerun its tools.
+    let request = req.build().context("Responses request failed")?;
+    let mut backoff = settings.retry.backoff();
+    loop {
+        let req = request
+            .try_clone()
+            .context("cannot clone Responses request")?;
+        let delay = backoff.next();
+        let (delay, reason) = match settings.http.execute(req).await {
+            Err(e) => {
+                let Some(delay) = delay.filter(|_| e.is_request() || e.is_timeout()) else {
+                    return Err(e).context("Responses request failed");
+                };
+                (delay, "Responses request failed".to_owned())
+            }
+            Ok(response) if !response.status().is_success() => {
+                let status = response.status();
+                let Some(delay) = delay.and_then(|d| settings.retry.http_delay(&response, d))
+                else {
+                    return Err(http_error(response).await);
+                };
+                (delay, format!("Responses HTTP {status}"))
+            }
+            Ok(response) => {
+                let mut stream = Stream::default();
+                let error = match read_stream(response, &mut stream, events).await {
+                    Ok(done) => return Ok(done),
+                    Err(e) => e,
+                };
+                let Some(delay) = delay.filter(|_| stream.can_retry(&error)) else {
+                    return Err(error);
+                };
+                (delay, "Responses stream disconnected".to_owned())
+            }
         };
-        bail!("Responses HTTP {status}: {message}");
+        events.notice(&format!(
+            "{reason}; retrying in {:.1}s",
+            delay.as_secs_f64()
+        ));
+        tokio::time::sleep(delay).await;
     }
+}
+
+impl RetryPolicy {
+    fn backoff(&self) -> impl Iterator<Item = Duration> {
+        let mut base = self.initial_delay_ms;
+        (0..self.max_retries).map(move |_| {
+            let ms = fastrand::usize(base.div_ceil(2)..=base);
+            base = base.saturating_mul(2).min(self.max_delay_ms);
+            Duration::from_millis(ms as u64)
+        })
+    }
+
+    fn http_delay(&self, response: &reqwest::Response, backoff: Duration) -> Option<Duration> {
+        if !matches!(response.status().as_u16(), 408 | 409 | 429 | 500..=599) {
+            return None;
+        }
+        let delay = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|value| retry_after(value, SystemTime::now()))
+            .unwrap_or(backoff);
+        // Don't retry earlier than requested or block the foreground turn indefinitely.
+        (delay <= Duration::from_millis(self.max_delay_ms as u64)).then_some(delay)
+    }
+}
+
+fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(now)
+        .ok()
+}
+
+async fn http_error(response: reqwest::Response) -> anyhow::Error {
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    let error = serde_json::from_str::<Value>(&text).unwrap_or_default();
+    let message = match error_message(&error) {
+        Some(message) => message,
+        None if text.trim().is_empty() => "request failed",
+        None => text.trim(),
+    };
+    anyhow!("Responses HTTP {status}: {message}")
+}
+
+async fn read_stream(
+    response: reqwest::Response,
+    stream: &mut Stream,
+    events: &Events,
+) -> Result<Response> {
     let reader = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
     let mut lines = BufReader::new(reader).lines();
     let mut data = String::new();
-    let mut stream = Stream::default();
     // A blank line or end of stream dispatches the buffered SSE event.
     loop {
         let line = lines.next_line().await?;
@@ -332,7 +429,13 @@ pub async fn stream(settings: &Settings, body: Value, events: &Events) -> Result
                 }
                 data.clear();
             }
-            None => bail!("Responses stream disconnected before completion"),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Responses stream disconnected before completion",
+                )
+                .into());
+            }
             Some(_) => {}
         }
     }
@@ -354,6 +457,36 @@ mod tests {
         Stream::default()
             .event(&event.to_string(), &events())?
             .context("no final response")
+    }
+
+    #[test]
+    fn backoff_doubles_before_jitter_and_stays_capped_for_large_retry_counts() {
+        let policy = RetryPolicy {
+            max_retries: 1_000_000,
+            initial_delay_ms: 1_000,
+            max_delay_ms: 60_000,
+        };
+        let mut delays = policy.backoff();
+        for base in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000] {
+            let ms = delays.next().unwrap().as_millis();
+            assert!((base / 2..=base).contains(&ms));
+        }
+        let (index, last) = policy.backoff().enumerate().last().unwrap();
+        assert_eq!(index, policy.max_retries - 1);
+        assert!((30_000..=60_000).contains(&last.as_millis()));
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_or_a_future_http_date() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let wait = Duration::from_secs(15);
+        assert_eq!(retry_after("15", now), Some(wait));
+        assert_eq!(
+            retry_after(&httpdate::fmt_http_date(now + wait), now),
+            Some(wait)
+        );
+        assert_eq!(retry_after(&httpdate::fmt_http_date(now - wait), now), None);
+        assert_eq!(retry_after("soon", now), None);
     }
 
     #[test]

@@ -38,6 +38,29 @@ pub struct Config {
     pub effort: String,
 }
 
+pub struct RetryPolicy {
+    pub max_retries: usize,
+    pub initial_delay_ms: usize,
+    pub max_delay_ms: usize,
+}
+
+impl RetryPolicy {
+    fn load() -> Result<Self> {
+        let max_retries = number("AGENT_MAX_RETRIES", 2)?;
+        let initial_delay_ms = size("AGENT_RETRY_INITIAL_DELAY_MS", 500)?;
+        let max_delay_ms = size("AGENT_RETRY_MAX_DELAY_MS", 60_000)?;
+        ensure!(
+            initial_delay_ms <= max_delay_ms,
+            "AGENT_RETRY_INITIAL_DELAY_MS must not exceed AGENT_RETRY_MAX_DELAY_MS"
+        );
+        Ok(Self {
+            max_retries,
+            initial_delay_ms,
+            max_delay_ms,
+        })
+    }
+}
+
 pub struct Settings {
     pub root: PathBuf,
     pub global_instructions: Option<PathBuf>,
@@ -48,16 +71,25 @@ pub struct Settings {
     pub endpoint: String,
     pub api_key: Option<String>,
     pub http: reqwest::Client,
+    pub retry: RetryPolicy,
 }
 
 fn default_efforts() -> Vec<String> {
     vec!["low".into(), "medium".into(), "high".into()]
 }
 
+fn number(name: &str, default: usize) -> Result<usize> {
+    match env::var(name) {
+        Err(env::VarError::NotPresent) => Ok(default),
+        value => value
+            .with_context(|| name.to_owned())?
+            .parse()
+            .with_context(|| format!("{name} must be a nonnegative integer")),
+    }
+}
+
 fn size(name: &str, default: usize) -> Result<usize> {
-    let n = env::var(name)
-        .map_or(Ok(default), |v| v.parse())
-        .with_context(|| name.to_owned())?;
+    let n = number(name, default)?;
     ensure!(n > 0, "{name} must be positive");
     Ok(n)
 }
@@ -161,6 +193,7 @@ impl Settings {
             endpoint: endpoint()?,
             api_key: env::var("OPENAI_API_KEY").ok().filter(|s| !s.is_empty()),
             http: reqwest::Client::builder().build()?,
+            retry: RetryPolicy::load()?,
         })
     }
 
