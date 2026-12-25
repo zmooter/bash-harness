@@ -1,7 +1,7 @@
 use crate::{
-    config::{Config, RetryPolicy, Settings},
+    config::{Config, Settings},
     id,
-    ledger::{Handoff, Item, Ledger, PromptPrefix, Record},
+    ledger::{Handoff, Ledger, PromptPrefix, Record, ResponseItem, input_tokens},
     media,
     shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, Output, SPILL_LIMIT_MIB},
     wire::Events,
@@ -54,18 +54,58 @@ impl PromptPrefix {
         }
     }
 
-    // Use the original step number, not the first active item: a handoff must
-    // never bring discarded guidance back. ACP reads the unmodified record.
-    fn model_input<'a>(&self, record: &'a Record) -> Cow<'a, Value> {
-        let mut item = Cow::Borrowed(record.input());
-        if record.step() == Some(1) && !self.step_one_guidance.is_empty() {
-            let content = item.to_mut()["content"]
-                .as_array_mut()
-                .expect("step 1 is a user prompt");
-            content.insert(0, input_text(&self.step_one_guidance));
+    // Requests and headroom estimates use exactly the same projection. Borrow
+    // opaque provider items so estimates never clone encrypted reasoning.
+    fn model_input<'a>(&self, record: &'a Record, prior: &[Record]) -> Result<Vec<Cow<'a, Value>>> {
+        let mut items = Vec::new();
+        match record {
+            Record::Prompt { prompt, step, .. } => {
+                let mut content = media::model_parts(&prompt.parts);
+                if *step == 1 && !self.step_one_guidance.is_empty() {
+                    content.insert(0, input_text(&self.step_one_guidance));
+                }
+                items.push(Cow::Owned(message(content)));
+            }
+            Record::Response {
+                items: response, ..
+            } => {
+                items.extend(response.iter().map(|data| Cow::Borrowed(&data.item)));
+            }
+            Record::Result { result, .. } => {
+                let mut item = json!({"type":"function_call_output", "call_id":result.call_id});
+                item["output"] = if result.output.media.is_empty() {
+                    Value::String(result.text())
+                } else {
+                    Value::Array(with_media(result.text(), &result.output))
+                };
+                items.push(Cow::Owned(item));
+            }
+            Record::Compact { handoff, .. } => {
+                items.push(Cow::Owned(seed(handoff, handoff.source(prior)?)))
+            }
+            _ => unreachable!("only active records have model input"),
         }
-        item
+        if let Some(footer) = record.footer() {
+            items.push(Cow::Owned(message(vec![input_text(footer)])));
+        }
+        Ok(items)
     }
+}
+
+fn message(content: Vec<Value>) -> Value {
+    let mut item = json!({"type":"message", "role":"user"});
+    item["content"] = Value::Array(content);
+    item
+}
+
+fn with_media(text: String, out: &Output) -> Vec<Value> {
+    let mut content = media::model_parts(&out.media);
+    content.insert(0, input_text(&text));
+    content
+}
+
+fn seed(handoff: &Handoff, out: &Output) -> Value {
+    message(with_media(handoff.summary(out), out))
 }
 
 fn input_text(text: &str) -> Value {
@@ -93,14 +133,16 @@ pub fn request(
 ) -> Result<reqwest::Request> {
     let prefix = log.prefix();
     let mut input = Vec::with_capacity(log.active.len());
-    let active = log.active.iter().map(|&i| &log.records[i]);
-    for record in active.chain(pending) {
-        input.push(media::hydrate(
-            settings,
-            prefix.model_input(record).into_owned(),
-        )?);
-        if let Some(footer) = record.footer() {
-            input.push(json!({"type":"message", "role":"user", "content":[input_text(footer)]}));
+    let active = log
+        .active
+        .iter()
+        .map(|&i| (&log.records[i], &log.records[..i]));
+    for (record, prior) in active.chain(pending.map(|r| (r, log.records.as_slice()))) {
+        for item in prefix.model_input(record, prior)? {
+            input.push(match item {
+                Cow::Borrowed(provider_item) => provider_item.clone(),
+                Cow::Owned(item) => media::hydrate(settings, item)?,
+            });
         }
     }
     let mut body = json!({
@@ -123,7 +165,7 @@ pub fn request(
 
 // Only used to validate compaction. Count visible text, not JSON escaping,
 // call IDs, encrypted reasoning, or base64 attachments.
-fn estimate(item: &Value, footer: Option<&str>) -> usize {
+fn estimate(item: &Value) -> usize {
     fn bytes(value: &Value) -> usize {
         match value {
             Value::String(text) => text.len(),
@@ -144,18 +186,12 @@ fn estimate(item: &Value, footer: Option<&str>) -> usize {
             _ => 0,
         }
     }
-    let message = |len: usize| len.div_ceil(4) + 8;
-    message(bytes(item))
-        + footer.map_or(0, |text| message(text.len()))
-        + 2048 * media::references(item).count()
+    bytes(item).div_ceil(4) + 8 + 2048 * media::references(item).count()
 }
 
-pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<u64> {
-    let step = after
-        .as_u64()
-        .context("compact_after must be a nonnegative integer")?;
+pub fn compact_boundary(log: &Ledger, step: u64) -> Result<()> {
     if step == 0 {
-        return Ok(0);
+        return Ok(());
     }
     ensure!(
         step < log.step,
@@ -169,10 +205,10 @@ pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<u64> {
         }),
         "compact_after must name a completed active step or be 0"
     );
-    Ok(step)
+    Ok(())
 }
 
-fn prefix_usage(log: &Ledger, after: u64) -> usize {
+fn prefix_usage(log: &Ledger, after: u64) -> Result<usize> {
     // The first discarded item can measure the retained prefix exactly. Otherwise
     // walk back to the nearest matching measurement, estimating the uncovered tail.
     let prompt = log.prefix();
@@ -181,43 +217,45 @@ fn prefix_usage(log: &Ledger, after: u64) -> usize {
     for (pos, &i) in log.active.iter().take(keep + 1).enumerate().rev() {
         let record = &log.records[i];
         if pos < keep {
-            let footer = record.footer();
-            tail = tail.saturating_add(estimate(&prompt.model_input(record), footer));
+            for item in prompt.model_input(record, &log.records[..i])? {
+                tail = tail.saturating_add(estimate(&item));
+            }
         }
-        if let Record::Item { data, .. } = record
-            && let Some(tokens) = data.input_tokens
+        if let Record::Response { usage, .. } = record
+            && let Some(tokens) = input_tokens(usage)
         {
-            return tokens.saturating_add(tail);
+            return Ok(tokens.saturating_add(tail));
         }
     }
     let tool_bytes: usize = prompt.tools.iter().map(|tool| tool.to_string().len()).sum();
-    tail.saturating_add((prompt.instructions.len() + tool_bytes).div_ceil(4))
+    Ok(tail.saturating_add((prompt.instructions.len() + tool_bytes).div_ceil(4)))
 }
 
-pub fn handoff(log: &Ledger, compact_after: u64, out: &Output) -> Result<Handoff> {
-    let summary = out.handoff()?;
-    let mut content = vec![input_text(&format!(
-        "Handoff from step {}:\n{summary}",
-        log.step
-    ))];
-    content.extend_from_slice(&out.media);
-    let seed = json!({"type":"message","role":"user","content":content});
-    let footer = step_footer(&log.config, log.step, log.last_input_tokens());
-    let used = prefix_usage(log, compact_after).saturating_add(estimate(&seed, Some(&footer)));
+pub fn handoff(
+    log: &Ledger,
+    compact_after: u64,
+    terminal_id: &str,
+    out: &Output,
+) -> Result<Handoff> {
+    let handoff = Handoff {
+        compact_after,
+        compaction_id: id(),
+        terminal_id: terminal_id.into(),
+        heading: format!("Handoff from step {}:\n", log.step),
+        footer: step_footer(&log.config, log.step, log.last_input_tokens()),
+    };
+    let used = prefix_usage(log, compact_after)?
+        .saturating_add(estimate(&seed(&handoff, out)))
+        .saturating_add(estimate(&input_text(&handoff.footer)));
     ensure!(
         used <= log.config.context_window - log.config.context_window.div_ceil(10),
         "prefix and handoff too large; use an earlier cut or shorter summary"
     );
-    Ok(Handoff {
-        compact_after,
-        compaction_id: id(),
-        seed,
-        footer,
-    })
+    Ok(handoff)
 }
 
 pub struct Response {
-    pub items: Vec<Item>,
+    pub items: Vec<ResponseItem>,
     pub usage: Value,
     pub reason: &'static str,
 }
@@ -284,22 +322,20 @@ impl Stream {
         let mut refused = false;
         let mut items = Vec::with_capacity(output.len());
         for (index, item) in output {
-            let mut data = Item::default();
-            match item["type"].as_str() {
+            let acp_id = match item["type"].as_str() {
                 Some("function_call") => {
                     ensure!(item["call_id"].is_string(), "missing call_id");
-                    data.terminal_id = Some(id());
+                    id()
                 }
                 Some("message" | "reasoning") => {
                     refused |= item["content"]
                         .as_array()
                         .is_some_and(|parts| parts.iter().any(|p| p["type"] == "refusal"));
-                    data.message_id = Some(self.ids.remove(&index).unwrap_or_else(id));
+                    self.ids.remove(&index).unwrap_or_else(id)
                 }
                 other => bail!("unsupported Responses output: {other:?}"),
-            }
-            data.item = item;
-            items.push(data);
+            };
+            items.push(ResponseItem { acp_id, item });
         }
         let reason = if refused
             || (incomplete && response["incomplete_details"]["reason"] == "content_filter")
@@ -329,7 +365,7 @@ pub async fn stream(
 ) -> Result<Response> {
     // Cloning a buffered JSON request shares the serialized bytes, including
     // hydrated media. Never rebuild a step or rerun its tools on retry.
-    let mut backoff = settings.retry.backoff();
+    let mut backoff = backoff(settings.max_retries);
     loop {
         let req = request
             .try_clone()
@@ -340,8 +376,7 @@ pub async fn stream(
             }
             (_, Err(e)) => return Err(e).context("Responses request failed"),
             (delay, Ok(response)) if !response.status().is_success() => {
-                let Some(delay) = delay.and_then(|d| settings.retry.http_delay(&response, d))
-                else {
+                let Some(delay) = delay.and_then(|d| http_delay(&response, d)) else {
                     return Err(http_error(response).await);
                 };
                 (delay, format!("Responses HTTP {}", response.status()))
@@ -372,29 +407,29 @@ pub async fn stream(
     }
 }
 
-impl RetryPolicy {
-    fn backoff(&self) -> impl Iterator<Item = Duration> {
-        let mut base = self.initial_delay_ms;
-        (0..self.max_retries).map(move |_| {
-            let ms = fastrand::usize(base.div_ceil(2)..=base);
-            base = base.saturating_mul(2).min(self.max_delay_ms);
-            Duration::from_millis(ms as u64)
-        })
-    }
+const MAX_DELAY_MS: u64 = 60_000;
 
-    fn http_delay(&self, response: &reqwest::Response, backoff: Duration) -> Option<Duration> {
-        if !matches!(response.status().as_u16(), 408 | 409 | 429 | 500..=599) {
-            return None;
-        }
-        let delay = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|value| retry_after(value, SystemTime::now()))
-            .unwrap_or(backoff);
-        // Don't retry earlier than requested or block the foreground turn indefinitely.
-        (delay <= Duration::from_millis(self.max_delay_ms as u64)).then_some(delay)
+fn backoff(max_retries: usize) -> impl Iterator<Item = Duration> {
+    let mut base = 500u64;
+    (0..max_retries).map(move |_| {
+        let ms = fastrand::u64(base.div_ceil(2)..=base);
+        base = (base * 2).min(MAX_DELAY_MS);
+        Duration::from_millis(ms)
+    })
+}
+
+fn http_delay(response: &reqwest::Response, backoff: Duration) -> Option<Duration> {
+    if !matches!(response.status().as_u16(), 408 | 409 | 429 | 500..=599) {
+        return None;
     }
+    let delay = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| retry_after(value, SystemTime::now()))
+        .unwrap_or(backoff);
+    // Don't retry earlier than requested or block the foreground turn indefinitely.
+    (delay <= Duration::from_millis(MAX_DELAY_MS)).then_some(delay)
 }
 
 fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
@@ -474,14 +509,9 @@ mod tests {
 
     #[test]
     fn backoff_doubles_before_jitter_and_stays_capped() {
-        let policy = RetryPolicy {
-            max_retries: 128, // More doublings than fit in a machine word.
-            initial_delay_ms: 1_000,
-            max_delay_ms: 60_000,
-        };
-        let mut delays = policy.backoff();
-        let ramp = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
-        for i in 0..policy.max_retries {
+        let mut delays = backoff(128);
+        let ramp = [500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
+        for i in 0..128 {
             let base = ramp.get(i).copied().unwrap_or(60_000);
             let ms = delays.next().unwrap().as_millis();
             assert!((base / 2..=base).contains(&ms));
@@ -515,7 +545,7 @@ mod tests {
         }
         let response = stream.finish(json!({"output":[]}), false).unwrap();
         assert_eq!(response.items[0].item["type"], "reasoning");
-        assert_eq!(response.items[1].message_id.as_deref(), Some("streamed"));
+        assert_eq!(response.items[1].acp_id, "streamed");
     }
 
     #[test]
@@ -570,9 +600,8 @@ mod tests {
     fn compaction_estimates_visible_bytes_and_media_not_wire_encoding() {
         let item = json!({"type":"reasoning", "id":"x".repeat(5000),
             "encrypted_content":"y".repeat(10000), "summary":[{"text":"\n\n\n\n"}]});
-        assert_eq!(estimate(&item, None), 8 + 1);
-        assert_eq!(estimate(&item, Some("abcd")), (8 + 1) + (8 + 1));
+        assert_eq!(estimate(&item), 8 + 1);
         let media = json!({"output":[{"type":"input_image", "image_url":"media://example.png"}]});
-        assert_eq!(estimate(&media, None), 8 + 2048);
+        assert_eq!(estimate(&media), 8 + 2048);
     }
 }

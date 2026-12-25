@@ -2,7 +2,10 @@ use crate::{
     config::{Config, Settings},
     guidance,
     history::Transcript,
-    id, responses,
+    id,
+    media::Part,
+    responses,
+    shell::Output,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -22,7 +25,7 @@ pub struct Submission {
     pub message_id: String,
     pub cursor_id: String,
     pub idempotency_key: Option<String>,
-    pub item: Value,
+    pub parts: Vec<Part>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -37,39 +40,73 @@ pub fn input_tokens(usage: &Value) -> Option<usize> {
     usage["input_tokens"].as_u64()?.try_into().ok()
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct Item {
+// Preserve the provider item verbatim. Its local ID identifies either an ACP
+// message or, for a function call, the associated terminal.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ResponseItem {
+    pub acp_id: String,
     pub item: Value,
-    // On the first response item: measures the active prefix *before* this item.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_tokens: Option<usize>,
-    // A rendered footer marks the last record of a complete step, even without usage.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub footer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub idempotency_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub terminal_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seconds: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub spill_path: Option<PathBuf>,
+}
+
+impl ResponseItem {
+    pub fn is_call(&self) -> bool {
+        self.item["type"] == "function_call"
+    }
+
+    pub fn arguments(&self) -> Value {
+        let raw = &self.item["arguments"];
+        match raw.as_str() {
+            Some(s) => serde_json::from_str(s).unwrap_or_default(),
+            None => raw.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CommandResult {
+    pub call_id: String,
+    pub terminal_id: String,
+    pub output: Output,
+    pub annotation: String,
+}
+
+impl CommandResult {
+    pub fn text(&self) -> String {
+        format!(
+            "{}{}{}",
+            self.output.text, self.output.diagnostics, self.annotation
+        )
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Handoff {
     pub compact_after: u64,
     pub compaction_id: String,
-    pub seed: Value,
+    pub terminal_id: String,
+    pub heading: String,
     pub footer: String,
+}
+
+impl Handoff {
+    // The result owns the text and attachments. A terminal ID survives branching
+    // (which removes queue records) and identifies the call even with skipped siblings.
+    pub fn source<'a>(&self, prior: &'a [Record]) -> Result<&'a Output> {
+        prior
+            .iter()
+            .rev()
+            .find_map(|record| match record {
+                Record::Result { result, .. } if result.terminal_id == self.terminal_id => {
+                    Some(&result.output)
+                }
+                _ => None,
+            })
+            .context("missing handoff result")
+    }
+
+    pub fn summary(&self, output: &Output) -> String {
+        format!("{}{}", self.heading, output.text)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -88,11 +125,26 @@ pub enum Record {
         #[serde(flatten)]
         prompt: Submission,
     },
-    Item {
+    Prompt {
         turn: u64,
         step: u64,
         #[serde(flatten)]
-        data: Item,
+        prompt: Submission,
+        footer: String,
+    },
+    Response {
+        turn: u64,
+        step: u64,
+        items: Vec<ResponseItem>,
+        usage: Value,
+        footer: Option<String>,
+    },
+    Result {
+        turn: u64,
+        step: u64,
+        #[serde(flatten)]
+        result: CommandResult,
+        footer: Option<String>,
     },
     Compact {
         turn: u64,
@@ -111,40 +163,38 @@ impl Record {
     // Set on the records that make up a turn, which are also the ACP history.
     fn turn(&self) -> Option<u64> {
         match self {
-            Self::Item { turn, .. } | Self::Compact { turn, .. } | Self::TurnEnd { turn, .. } => {
-                Some(*turn)
-            }
+            Self::Prompt { turn, .. }
+            | Self::Response { turn, .. }
+            | Self::Result { turn, .. }
+            | Self::Compact { turn, .. }
+            | Self::TurnEnd { turn, .. } => Some(*turn),
             _ => None,
         }
     }
 
     pub fn step(&self) -> Option<u64> {
         match self {
-            Self::Item { step, .. } | Self::Compact { step, .. } => Some(*step),
+            Self::Prompt { step, .. }
+            | Self::Response { step, .. }
+            | Self::Result { step, .. }
+            | Self::Compact { step, .. } => Some(*step),
             _ => None,
         }
     }
 
     pub fn footer(&self) -> Option<&str> {
         match self {
-            Self::Item { data, .. } => data.footer.as_deref(),
+            Self::Prompt { footer, .. } => Some(footer),
+            Self::Response { footer, .. } | Self::Result { footer, .. } => footer.as_deref(),
             Self::Compact { handoff, .. } => Some(&handoff.footer),
             _ => None,
-        }
-    }
-
-    pub fn input(&self) -> &Value {
-        match self {
-            Self::Item { data, .. } => &data.item,
-            Self::Compact { handoff, .. } => &handoff.seed,
-            _ => unreachable!("only items and seeds are active"),
         }
     }
 }
 
 pub struct Ledger {
     pub id: String,
-    transcript: Transcript,
+    transcript: Option<Transcript>,
     pub scratch: PathBuf,
     file: File,
     // The file holds exactly `records`, in `end` bytes.
@@ -218,7 +268,7 @@ fn stage(dir: &Path, records: &[Record]) -> Result<NamedTempFile> {
 }
 
 impl Ledger {
-    // A queued submission is already represented by its user item once consumed.
+    // A queued submission is already represented by its prompt once consumed.
     // Copying the queue record alone could resurrect a discarded prompt on resume.
     fn branch_prefix(&self, end: usize) -> Vec<Record> {
         self.records[..end]
@@ -294,7 +344,7 @@ impl Ledger {
             .create(&scratch)?;
         let mut log = Self {
             id,
-            transcript: Transcript::default(),
+            transcript: None,
             end: file.metadata()?.len(),
             file,
             scratch,
@@ -321,8 +371,9 @@ impl Ledger {
             .iter()
             .rev()
             .find_map(|&i| match &self.records[i] {
-                Record::Item { data, .. } => data.input_tokens,
-                Record::TurnEnd { usage, .. } => input_tokens(usage),
+                Record::Response { usage, .. } | Record::TurnEnd { usage, .. } => {
+                    input_tokens(usage)
+                }
                 _ => None,
             })
     }
@@ -352,28 +403,29 @@ impl Ledger {
     fn apply(&mut self, rec: Record) {
         let i = self.records.len();
         match &rec {
-            Record::Meta { .. } | Record::Title { .. } => {}
+            Record::Meta { .. }
+            | Record::Title { .. }
+            | Record::Response { .. }
+            | Record::Result { .. } => {}
             Record::Queued { prompt } => self.queue.push_back(prompt.clone()),
-            Record::Item { data, .. } => {
-                // Message IDs are unique, so only the queued prompt's own item matches.
+            Record::Prompt { prompt, .. } => {
+                // Message IDs are unique, so a prompt consumes only its own queue entry.
                 if let Some(head) = self.queue.front()
-                    && Some(&head.message_id) == data.message_id.as_ref()
+                    && head.message_id == prompt.message_id
                 {
                     self.queue.pop_front();
                 }
-                self.active.push(i);
             }
             Record::Compact { handoff, .. } => {
                 self.active
                     .truncate(self.through(handoff.compact_after).len());
-                self.active.push(i);
             }
             Record::TurnEnd { .. } => {
                 // A turn ends at its last complete step. Live turns only end there;
                 // recovery ends an interrupted one after a partial step.
                 let partial = |idx: &usize| {
                     let record = &self.records[*idx];
-                    matches!(record, Record::Item { .. }) && record.footer().is_none()
+                    record.step().is_some() && record.footer().is_none()
                 };
                 for view in [&mut self.active, &mut self.history] {
                     while view.pop_if(|idx| partial(idx)).is_some() {}
@@ -381,6 +433,7 @@ impl Ledger {
             }
         }
         if let Some(step) = rec.step() {
+            self.active.push(i);
             self.step = self.step.max(step);
         }
         if let Some(turn) = rec.turn() {
@@ -421,19 +474,6 @@ impl Ledger {
         Ok(())
     }
 
-    // Publish live snapshots from the same saved items used for replay.
-    pub fn record_item(&mut self, step: u64, data: Item) -> Result<&Item> {
-        self.append(Record::Item {
-            turn: self.turn,
-            step,
-            data,
-        })?;
-        let Some(Record::Item { data, .. }) = self.records.last() else {
-            unreachable!("just appended an item")
-        };
-        Ok(data)
-    }
-
     pub fn finish_turn(&mut self, reason: &str, usage: Value) -> Result<()> {
         // Only recovery may close a turn in the middle of a step.
         ensure!(
@@ -463,34 +503,23 @@ impl Ledger {
                 self.step
             );
         }
-        let data = Item {
-            item: p.item,
-            footer: Some(footer),
-            message_id: Some(p.message_id),
-            cursor_id: Some(p.cursor_id),
-            idempotency_key: p.idempotency_key,
-            ..Item::default()
-        };
-        Record::Item {
+        Record::Prompt {
             turn: self.turn + 1,
             step,
-            data,
+            prompt: p,
+            footer,
         }
     }
 
     pub fn duplicate(&self, key: &str) -> Option<&str> {
         self.queue
             .iter()
+            .chain(self.history.iter().filter_map(|&i| match &self.records[i] {
+                Record::Prompt { prompt, .. } => Some(prompt),
+                _ => None,
+            }))
             .find(|p| p.idempotency_key.as_deref() == Some(key))
             .map(|p| p.message_id.as_str())
-            .or_else(|| {
-                self.history.iter().find_map(|&i| match &self.records[i] {
-                    Record::Item { data, .. } if data.idempotency_key.as_deref() == Some(key) => {
-                        data.message_id.as_deref()
-                    }
-                    _ => None,
-                })
-            })
     }
 
     // Active step numbers are monotonic, but not necessarily contiguous.
@@ -505,7 +534,7 @@ impl Ledger {
         self.active[start..]
             .iter()
             .filter_map(|&i| match &self.records[i] {
-                Record::Item { data, .. } => Some((i, data.cursor_id.as_deref()?)),
+                Record::Prompt { prompt, .. } => Some((i, prompt.cursor_id.as_str())),
                 _ => None,
             })
     }
@@ -518,8 +547,14 @@ impl Ledger {
     }
 
     pub fn transcript(&mut self, settings: &Settings) -> Result<File> {
-        self.transcript
-            .reader(&self.records, self.step, &settings.root)
+        // Discard a partially written cache on any error; retry from the ledger.
+        let mut transcript = match self.transcript.take() {
+            Some(t) => t,
+            None => Transcript::new()?,
+        };
+        let reader = transcript.reader(&self.records, self.step, &settings.root)?;
+        self.transcript = Some(transcript);
+        Ok(reader)
     }
 
     // Before the first prompt there is no provider history to invalidate. Replace

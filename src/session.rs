@@ -53,7 +53,7 @@ impl Session {
                 self.events.notices(&mut log);
             }
         }
-        let item = media::prompt(
+        let parts = media::prompt(
             &self.settings,
             &log.config,
             p["prompt"].as_array().context("expected prompt blocks")?,
@@ -62,7 +62,7 @@ impl Session {
             message_id: id(),
             cursor_id: id(),
             idempotency_key: key.map(|k| k.as_ref().to_owned()),
-            item,
+            parts,
         };
         let result = json!({"messageId":prompt.message_id});
         if self.worker.is_some() || !log.queue.is_empty() {
@@ -107,7 +107,7 @@ impl Session {
         );
         // Prepare both views before consuming the queue entry. Even a text
         // prompt can depend on an unavailable attachment in the active prefix.
-        let content = media::replay(&self.settings, &prompt.item)?;
+        let content = media::replay(&self.settings, &prompt.parts)?;
         let mid = prompt.message_id.clone();
         let cursor = prompt.cursor_id.clone();
         let user = log.user_record(prompt);

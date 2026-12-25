@@ -18,23 +18,28 @@ fn bash_history_is_one_read_only_line_per_prior_step() {
         [[ $(readlink "$AGENT_SESSION") == /memfd:* ]]
         [[ $(stat -Lc '%a' "$AGENT_SESSION") == 400 ]]
         if { echo bad >&"${AGENT_SESSION##*/}"; } 2>/dev/null; then exit 1; fi
-        # Owner permissions alone do not prevent reopening /proc/self/fd/N.
-        chmod 600 "$AGENT_SESSION"
-        if { echo bad >> "$AGENT_SESSION"; } 2>/dev/null; then exit 1; fi
-        if { : > "$AGENT_SESSION"; } 2>/dev/null; then exit 1; fi
-        chmod 400 "$AGENT_SESSION"
+        stat -Lc '%i' "$AGENT_SESSION" > inode
         [[ $(wc -l < "$AGENT_SESSION") == 1 ]]
-        cat "$AGENT_SESSION"
+        cat <&"${AGENT_SESSION##*/}"
     "#;
     h.respond(&[
         json!({"type":"reasoning","encrypted_content":"secret","summary":[{"text":"visible"}]}),
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]}),
         call("check", checked),
-        call("again", inspect),
+        call("again", r#"cat <&"${AGENT_SESSION##*/}""#),
         call("media", r#"cp media/*.png "$AGENT_MEDIA/out.png"; printf 'a\nb'; exit 3"#),
     ]);
     let first = h.respond(&[
-        compact("compact", "printf handoff", 0),
+        compact(
+            "compact",
+            r#"
+            set -e
+            test "$(stat -Lc '%i' "$AGENT_SESSION")" = "$(cat inode)"
+            touch "$AGENT_MEDIA/bad.pdf"
+            printf handoff
+        "#,
+            0,
+        ),
         call("skip", "echo skipped"),
     ]);
     let user = history_lines(&first, "check");
@@ -42,7 +47,11 @@ fn bash_history_is_one_read_only_line_per_prior_step() {
     assert_eq!(user.len(), 1);
     assert_eq!(user[0]["text"], "one\ntwo");
     assert!(Path::new(user[0]["media"][0].as_str().unwrap()).is_file());
-    h.respond(&[call("inspect", inspect)]);
+    let after = h.respond(&[call("inspect", inspect)]);
+    assert_eq!(
+        after["input"][0]["content"][0]["text"],
+        "Handoff from step 3:\nhandoff"
+    );
     let history = history_lines(&h.end(), "inspect");
     assert_eq!(history.len(), 3);
     assert_eq!(history[0], user[0]);
@@ -57,6 +66,12 @@ fn bash_history_is_one_read_only_line_per_prior_step() {
     assert_eq!(history[2]["compact_after"], 0);
     assert_eq!(history[2]["handoff"], "handoff");
     assert!(history[2]["calls"][0].get("output").is_none());
+    assert!(
+        history[2]["calls"][0]["diagnostics"]
+            .as_str()
+            .unwrap()
+            .contains("Media error (bad.pdf)")
+    );
     assert_eq!(history[2]["calls"][1]["status"], "skipped");
     h.respond(&[call("queued", r#"tail -n 2 "$AGENT_SESSION""#)]);
     let next = h.end();
@@ -69,6 +84,20 @@ fn bash_history_is_one_read_only_line_per_prior_step() {
         queued,
         json!({"step":6,"turn":2,"role":"user","text":"queued"})
     );
+    h.replay();
+    let compacted = h
+        .updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "compaction_update")
+        .unwrap();
+    assert_eq!(
+        compacted["summary"][0]["text"],
+        after["input"][0]["content"][0]["text"]
+    );
+    // Dropping the interleaved queue record shifts indices but not the handoff source.
+    h.rpc("session/fork", json!({}));
+    h.prompt("fork");
+    assert_eq!(h.end()["input"][0], after["input"][0]);
 }
 
 #[test]

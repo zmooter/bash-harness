@@ -4,11 +4,7 @@ use super::*;
 fn invalid_configuration_fails_at_startup() {
     let root = tempdir().unwrap();
     for (name, value, expected) in [
-        (
-            "AGENT_RETRY_MAX_DELAY_MS",
-            "499",
-            "AGENT_RETRY_INITIAL_DELAY_MS",
-        ),
+        ("AGENT_MAX_RETRIES", "-1", "nonnegative"),
         (
             "AGENT_MODELS",
             r#"[{"id":"limited","context_window":10000,"efforts":["low"],"default_effort":"high"}]"#,

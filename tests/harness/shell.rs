@@ -116,6 +116,7 @@ fn malformed_images_are_rejected_before_entering_model_history() {
         cp media/*.png "$AGENT_MEDIA/good.png"
         ln -s good.png "$AGENT_MEDIA/link.png"
         mkfifo "$AGENT_MEDIA/pipe.png"
+        truncate -s 20971521 "$AGENT_MEDIA/large.png"
         find "$AGENT_SCRATCH" -mindepth 1 -delete
         echo "$AGENT_MEDIA" > drop-path
         printf '\211PNG\r\n\032\nbroken' > "$AGENT_MEDIA/corrupt.png"
@@ -125,6 +126,7 @@ fn malformed_images_are_rejected_before_entering_model_history() {
     let output = &after["input"][3]["output"];
     let diagnostics = output[0]["text"].as_str().unwrap();
     assert!(diagnostics.contains("Media error (corrupt.png)"));
+    assert!(diagnostics.contains("Media error (large.png): reduce file to 20971520 bytes"));
     assert!(diagnostics.contains("Media error (link.png)"));
     assert!(diagnostics.contains("Media error (pipe.png)"));
     assert_eq!(output[2], first["input"][0]["content"][1]);
@@ -236,4 +238,39 @@ fn cancellation_scope_and_timeouts() {
     assert!(lines[4].get("interrupted").is_none());
     assert_eq!(lines[5]["role"], "user");
     assert_eq!(lines[5]["stop_reason"], "cancelled");
+}
+
+#[test]
+fn invalid_bash_arguments_never_run_and_leave_the_batch_usable() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("check arguments");
+    h.respond(&[
+        call_with("timeout", json!({"command":"touch bad", "timeout_sec":0})),
+        call_with(
+            "limit",
+            json!({"command":"touch bad", "max_inline_bytes":-1}),
+        ),
+        call_with("cut", json!({"command":"touch bad", "compact_after":null})),
+        call_with(
+            "both",
+            json!({"command":"touch bad", "compact_after":0, "timeout_sec":"1"}),
+        ),
+        call("valid", "printf ok"),
+    ]);
+    let request = h.end();
+    assert!(!root.path().join("bad").exists());
+    for id in ["timeout", "limit"] {
+        assert!(tool_text(&request, id).starts_with("bash error:"));
+    }
+    for id in ["cut", "both"] {
+        assert!(tool_text(&request, id).starts_with("Compaction aborted:"));
+    }
+    assert!(tool_text(&request, "valid").starts_with("ok\n"));
+    let raw = h
+        .updates
+        .iter()
+        .find(|u| u["toolCallId"] == "both")
+        .unwrap();
+    assert_eq!(raw["rawInput"]["timeout_sec"], "1");
 }

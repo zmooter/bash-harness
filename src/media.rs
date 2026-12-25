@@ -2,6 +2,7 @@ use crate::config::{Config, Settings};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use image::{ImageFormat, ImageReader, Limits};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -11,6 +12,39 @@ use std::{
     path::Path,
 };
 use tempfile::NamedTempFile;
+
+const MEDIA_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    Text(String),
+    // Keep the frozen model-only label with its attachment, not in the user text.
+    Media { label: String, input: Value },
+}
+
+impl Part {
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Media { input, .. } => Some(reference(input)?.1),
+            Self::Text(_) => None,
+        }
+    }
+}
+
+pub fn model_parts(parts: &[Part]) -> Vec<Value> {
+    let mut content = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text(text) => content.push(json!({"type":"input_text", "text":text})),
+            Part::Media { label, input } => {
+                content.push(json!({"type":"input_text", "text":label}));
+                content.push(input.clone());
+            }
+        }
+    }
+    content
+}
 
 const FORMATS: &[(&str, &str)] = &[
     ("png", "image/png"),
@@ -63,7 +97,7 @@ fn store(
     (ext, mime): (&str, &str),
     bytes: &[u8],
     label: Option<&str>,
-) -> Result<[Value; 2]> {
+) -> Result<Part> {
     let kind = mime.split_once('/').unwrap().0;
     ensure!(
         config.modalities.iter().any(|m| m == kind),
@@ -71,9 +105,8 @@ fn store(
         config.model
     );
     ensure!(
-        !bytes.is_empty() && bytes.len() <= settings.media_bytes,
-        "media must contain 1..={} bytes",
-        settings.media_bytes
+        !bytes.is_empty() && bytes.len() <= MEDIA_BYTES,
+        "media must contain 1..={MEDIA_BYTES} bytes"
     );
     validate(ext, mime, bytes)?;
     let name = format!("{:x}.{ext}", Sha256::digest(bytes));
@@ -98,22 +131,25 @@ fn store(
         bytes.len(),
         path.display()
     );
-    Ok([json!({"type":"input_text","text":text}), part])
+    Ok(Part::Media {
+        label: text,
+        input: part,
+    })
 }
 
-pub fn prompt(settings: &Settings, config: &Config, blocks: &[Value]) -> Result<Value> {
+pub fn prompt(settings: &Settings, config: &Config, blocks: &[Value]) -> Result<Vec<Part>> {
     ensure!(!blocks.is_empty(), "empty prompt");
     let mut parts = Vec::new();
     for b in blocks {
         match b["type"].as_str().context("missing content type")? {
             "text" => {
                 let text = b["text"].as_str().context("missing text")?;
-                parts.push(json!({"type":"input_text","text":text}));
+                parts.push(Part::Text(text.into()));
             }
             "resource_link" => {
                 let name = b["name"].as_str().context("missing name")?;
                 let uri = b["uri"].as_str().context("missing URI")?;
-                parts.push(json!({"type":"input_text","text":format!("[{name}: {uri}]")}));
+                parts.push(Part::Text(format!("[{name}: {uri}]")));
             }
             kind @ ("image" | "audio" | "video") => {
                 let mime = b["mimeType"].as_str().context("missing mimeType")?;
@@ -123,19 +159,16 @@ pub fn prompt(settings: &Settings, config: &Config, blocks: &[Value]) -> Result<
                     .find(|(_, ty)| *ty == mime && mime.starts_with(kind))
                     .context("unsupported or mismatched mimeType")?;
                 let data = b["data"].as_str().context("missing base64 data")?;
-                ensure!(
-                    data.len() <= settings.media_bytes.div_ceil(3).saturating_mul(4),
-                    "media too large"
-                );
-                parts.extend(store(settings, config, format, &B64.decode(data)?, None)?);
+                ensure!(data.len() <= MEDIA_BYTES.div_ceil(3) * 4, "media too large");
+                parts.push(store(settings, config, format, &B64.decode(data)?, None)?);
             }
             kind => bail!("unsupported block: {kind}; render documents to images or use bash"),
         }
     }
-    Ok(json!({"type":"message","role":"user","content":parts}))
+    Ok(parts)
 }
 
-fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+fn read_file(path: &Path) -> Result<Vec<u8>> {
     // Open with O_NOFOLLOW | O_NONBLOCK and inspect the opened fd so a
     // concurrent background job cannot swap in a symlink or block on a FIFO.
     let file = fs::OpenOptions::new()
@@ -145,21 +178,21 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "copy a regular file instead");
     ensure!(
-        meta.len() <= limit as u64,
-        "reduce file to {limit} bytes or less"
+        meta.len() <= MEDIA_BYTES as u64,
+        "reduce file to {MEDIA_BYTES} bytes or less"
     );
     // Bound the read itself: a background writer can still be appending.
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(limit.saturating_add(1) as u64)
+    file.take((MEDIA_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     ensure!(
-        !bytes.is_empty() && bytes.len() <= limit,
-        "media must contain 1..={limit} bytes"
+        !bytes.is_empty() && bytes.len() <= MEDIA_BYTES,
+        "media must contain 1..={MEDIA_BYTES} bytes"
     );
     Ok(bytes)
 }
 
-fn ingest(settings: &Settings, config: &Config, entry: &fs::DirEntry) -> Result<[Value; 2]> {
+fn ingest(settings: &Settings, config: &Config, entry: &fs::DirEntry) -> Result<Part> {
     let kind = entry.file_type()?;
     ensure!(
         !kind.is_dir(),
@@ -173,7 +206,7 @@ fn ingest(settings: &Settings, config: &Config, entry: &fs::DirEntry) -> Result<
         .unwrap_or_default()
         .to_ascii_lowercase();
     let format = format(&ext)?;
-    let bytes = read_file(&entry.path(), settings.media_bytes)?;
+    let bytes = read_file(&entry.path())?;
     store(
         settings,
         config,
@@ -188,13 +221,13 @@ pub fn collect(
     config: &Config,
     dir: &Path,
     errors: &mut String,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<Part>> {
     let mut entries = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_cached_key(fs::DirEntry::file_name);
     let mut parts = Vec::new();
     for entry in entries {
         match ingest(settings, config, &entry) {
-            Ok(data) => parts.extend(data),
+            Ok(data) => parts.push(data),
             Err(e) => errors.push_str(&format!(
                 "\nMedia error ({}): {e}",
                 entry.file_name().to_string_lossy()
@@ -229,11 +262,8 @@ fn load(settings: &Settings, name: &str) -> Result<(&'static str, Vec<u8>)> {
         "invalid media hash"
     );
     let (_, mime) = format(ext)?;
-    let bytes = read_file(
-        &settings.root.join("media").join(name),
-        settings.media_bytes,
-    )
-    .with_context(|| format!("reading attachment {name}"))?;
+    let bytes = read_file(&settings.root.join("media").join(name))
+        .with_context(|| format!("reading attachment {name}"))?;
     Ok((mime, bytes))
 }
 
@@ -259,36 +289,18 @@ pub fn hydrate(settings: &Settings, mut item: Value) -> Result<Value> {
     Ok(item)
 }
 
-// Native attachments are preceded by a model-only path label. Neither the
-// ACP user message nor the history's text should treat it as user input.
-fn prompt_parts(parts: &[Value]) -> impl Iterator<Item = &Value> {
-    parts.iter().enumerate().filter_map(|(i, part)| {
-        parts
-            .get(i + 1)
-            .and_then(reference)
-            .is_none()
-            .then_some(part)
-    })
-}
-
-pub fn prompt_text(item: &Value) -> impl Iterator<Item = &str> {
-    prompt_parts(item["content"].as_array().map_or(&[][..], Vec::as_slice))
-        .filter_map(|part| part["text"].as_str())
-}
-
-pub fn replay(settings: &Settings, item: &Value) -> Result<Vec<Value>> {
-    let parts = item["content"]
-        .as_array()
-        .context("invalid user message in ledger")?;
+pub fn replay(settings: &Settings, parts: &[Part]) -> Result<Vec<Value>> {
     let mut blocks = Vec::new();
-    for part in prompt_parts(parts) {
-        if let Some((kind, name)) = reference(part) {
-            let (mime, bytes) = load(settings, name)?;
-            let mut block = json!({"type":kind,"mimeType":mime});
-            block["data"] = B64.encode(bytes).into();
-            blocks.push(block);
-        } else {
-            blocks.push(json!({"type":"text","text":part["text"]}));
+    for part in parts {
+        match part {
+            Part::Text(text) => blocks.push(json!({"type":"text","text":text})),
+            Part::Media { input, .. } => {
+                let (kind, name) = reference(input).context("invalid attachment")?;
+                let (mime, bytes) = load(settings, name)?;
+                let mut block = json!({"type":kind,"mimeType":mime});
+                block["data"] = B64.encode(bytes).into();
+                blocks.push(block);
+            }
         }
     }
     Ok(blocks)

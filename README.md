@@ -32,16 +32,13 @@ export AGENT_MODELS='[
 | `OPENAI_API_KEY` | unset | Optional bearer token. |
 | `AGENT_STATE_DIR` | `$HOME/.local/state/bash-harness` | Sessions, scratch, shared media and spill logs. Use separate directories for unrelated endpoints. |
 | `AGENT_PROJECT_INSTRUCTIONS` | `1` | Set to `0` to disable project guidance, not global guidance. |
-| `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded bytes per attachment. |
 | `AGENT_MAX_RETRIES` | `2` | Retries per Responses request. `0` disables retries. |
-| `AGENT_RETRY_INITIAL_DELAY_MS` | `500` | Initial backoff before jitter. Must be positive and no greater than the maximum. |
-| `AGENT_RETRY_MAX_DELAY_MS` | `60000` | Maximum backoff and longest accepted `Retry-After` wait. |
 
 ### Retries
 
 Transport failures, early disconnects and HTTP 408, 409, 429 or 5xx are retryable **until the first text, refusal or reasoning chunk reaches the client**. Retries reuse the same request body and never rerun Bash. A provider may still bill for a disconnected attempt.
 
-Backoff doubles up to the cap. Each wait is randomized between half and all of the current delay. A provider's `Retry-After` (seconds or HTTP date) overrides the wait; a delay above the cap fails the turn. The client gets a `notice` before each retry. `session/cancel` interrupts the wait.
+Backoff starts at 500 ms and doubles up to a 60-second cap. Each wait is randomized between half and all of the current delay. A provider's `Retry-After` (seconds or HTTP date) overrides the wait; a delay above the cap fails the turn. The client gets a `notice` before each retry. `session/cancel` interrupts the wait.
 
 ## ACP exchange
 
@@ -103,7 +100,7 @@ Guidance appears only in the model's copy of step 1's user message, before the p
 
 ### Reading history
 
-`$AGENT_SESSION` is an inherited file descriptor path, not the on-disk ledger. Read it directly inside the call. Do not resolve it with `realpath` or pass the path alone to a process that closes inherited descriptors (such as Python `subprocess` by default). Line N is step N. For example:
+`$AGENT_SESSION` is an inherited file descriptor path, not the on-disk ledger. Read it directly inside the call. Do not resolve it with `realpath` or pass the path alone to a process that closes inherited descriptors (such as Python `subprocess` by default). Line N is step N. Each command starts at offset zero. The harness appends completed steps before the next batch, so background readers can see later history and should ignore a partial final line. The file is not sealed; do not modify it. For example:
 
 ```sh
 sed -n '42p' "$AGENT_SESSION"
@@ -117,13 +114,13 @@ jq -r '.calls[]? | .command' "$AGENT_SESSION"
 {"step":3,"turn":1,"role":"assistant","text":"The tests passed.","stop_reason":"end_turn"}
 ```
 
-`text`, visible `reasoning` summaries, `media` paths and `calls` are optional. Calls include inline output and a `spill_path` when available. A successful compaction puts its summary in `handoff` alongside `compact_after`, not in a second user message. The last step of a finished turn carries `stop_reason`. No queued prompts, encrypted reasoning, meters or current-batch results appear here.
+`text`, visible `reasoning` summaries, `media` paths and `calls` are optional. Calls include inline `output`, separate harness `diagnostics` when present, and a `spill_path` when available. A successful compaction puts its summary in `handoff` alongside `compact_after`, not in a second user message. The last step of a finished turn carries `stop_reason`. No queued prompts, encrypted reasoning, meters or current-batch results appear here.
 
 An `interrupted: true` step was dropped from replay and model input during crash recovery. A call with `status: "unknown"` has no recorded result and **may have run**. Check the workspace before repeating it. This differs from `skipped` (not run) and `cancelled` (interrupted by cancellation).
 
 ### Media
 
-Put files directly in `$AGENT_MEDIA`, not in subdirectories. Invalid Bash attachments produce inline errors alongside valid files. Invalid prompt attachments reject the prompt. Render document pages to images or extract text first.
+Put files directly in `$AGENT_MEDIA`, not in subdirectories. Each attachment is limited to 20 MiB of decoded bytes. Invalid Bash attachments produce inline errors alongside valid files. Invalid prompt attachments reject the prompt. Render document pages to images or extract text first.
 
 | Modality | Formats | Validation |
 | --- | --- | --- |

@@ -6,13 +6,13 @@ Give the model one tool, **Bash**. Linux already handles files, search, scriptin
 
 `main` polls ACP input and the turn on a single Tokio thread. A separate thread reads blocking stdin. A `Session` owns the locked ledger, optional MCP broker and optional `Worker`. The worker owns the turn future: when a client request wins `select!`, the running command or model stream must survive. Never hold a ledger borrow across an await.
 
-A prompt starts a turn or joins a durable FIFO. Look up its idempotency key in both the queue and retained history, including compacted messages. Prepare the first request before insertion so missing attachments anywhere in active input cannot consume a queued prompt. The user item itself consumes a matching queue entry, so a crash cannot separate those writes. Cancellation advances the queue; closing leaves it for resume.
+A prompt starts a turn or joins a durable FIFO. Look up its idempotency key in both the queue and retained history, including compacted messages. Prepare the first request before insertion so missing attachments anywhere in active input cannot consume a queued prompt. The prompt record itself consumes a matching queue entry, so a crash cannot separate those writes. Cancellation advances the queue; closing leaves it for resume.
 
 1. Build a Responses request from the saved prefix and active items. Use `store: false` and request `reasoning.encrypted_content`; there is no provider session to restore.
-2. Stream deltas to ACP. Retry only before sending the first chunk, using the same serialized request and fresh stream state. Save the completed response in provider order, including opaque reasoning. A response without calls ends the turn.
+2. Stream deltas to ACP. Retry only before sending the first chunk, using the same serialized request and fresh stream state. Save the entire completed response in one record before running any command, preserving provider order and opaque reasoning. A response without calls ends the turn.
 3. Run calls serially. Announce each tool and linked terminal before terminal output. Record a result for every call, including skipped ones. Commit any handoff after the whole batch, then request the next response.
 
-Persist the stop reason and usage before announcing idle. A failed write during generation closes the session for recovery. Never seal an incomplete batch with a normal turn end.
+Persist the stop reason before announcing idle. Usage belongs to the response, or to `turn_end` if an incomplete response had no items. A failed write during generation closes the session for recovery. Never seal an incomplete batch with a normal turn end.
 
 ## One ledger, three views
 
@@ -23,15 +23,19 @@ Persist the stop reason and usage before announcing idle. A failed write during 
 | `meta` | Set the working directory, model, effort and frozen prompt prefix. |
 | `title` | Update the session title. |
 | `queued` | Accept a prompt for later insertion. |
-| `item` | Record a Responses item with turn, step and any ACP identifiers, usage measurement or step boundary. |
+| `prompt` | Begin a turn with the original prompt parts, message ID, cursor and optional idempotency key. |
+| `response` | Begin an assistant step with the ordered provider items, their ACP IDs and usage. |
+| `result` | Save one tool outcome, including skipped calls. Sync it before starting the next call. |
 | `compact` | Keep steps through `compact_after` and replace the active tail with a handoff. |
 | `turn_end` | End a turn at its last complete step, dropping any unfinished tail from ACP and model input. |
 
+Store facts once and render each view from them. Keep command text, diagnostics, the frozen exit/time annotation and attachments separate. A handoff references its result by terminal ID, so it uses the exact command output and media, never the diagnostics or annotation. A model-only attachment label belongs to the attachment, not to the surrounding user text.
+
 **ACP history** and **model input** are ordered indices into the same records. ACP retains compacted messages, tools, terminal output and compaction summaries. Replay never needs spill logs. Model input contains only active items and handoffs.
 
-**Bash history** is a disposable projection, not another durable log. On the first Bash call of each batch, copy the previous rendered prefix into a fresh Linux memfd. Append one JSONL line per new earlier step, ignoring interleaved queue and title records. By then results, handoffs and any `turn_end` are final. Include interrupted steps without inventing results. Even the last call cannot see the current batch.
+**Bash history** is a disposable projection, not another durable log. Lazily allocate one Linux memfd per open ledger. Before each command, append one JSONL line per new earlier step, ignoring interleaved queue and title records. By then results, handoffs and any `turn_end` are final. Include interrupted steps without inventing results. Even the last call cannot see the current batch. Discard the cache on a write error; fork, reopen and ledger replacement also start with an empty cache.
 
-Seal the snapshot against writes, growth and truncation. The writer is close-on-exec. Each invocation inherits its own read-only descriptor as `$AGENT_SESSION` via `/proc/self/fd`. Background readers cannot see later batches. Fork, reopen and ledger replacement start with an empty cache.
+The writer is close-on-exec. Each invocation inherits its own read-only descriptor at offset zero as `$AGENT_SESSION` via `/proc/self/fd`. The file is not sealed. Background readers can see later appends and may encounter a partial last line during an append. No transcript bytes are copied between batches.
 
 ### Recovery
 
@@ -59,16 +63,16 @@ Refresh the window and input types from the catalog before accepting the first p
 Keep the prompt byte-stable for provider caching and encrypted reasoning:
 
 - Freeze instructions, Bash schema and cache key in `meta`. Save rendered `AGENTS.md` guidance separately. Prepend it only to the model's copy of step 1, not to whichever item comes first after a cut.
-- Save the rendered meter as `footer` on the prompt, final response item, last tool result or handoff. Send it as a standalone `user` message. It neither creates a step nor appears in ACP terminal output. Never reformat old meters on resume.
+- Save the rendered meter as `footer` on the prompt, response without calls, last tool result or handoff. Send it as a standalone `user` message. It neither creates a step nor appears in ACP terminal output. Never reformat old meters on resume.
 
 ### Measurement and compaction
 
-**What was last measured?** Save `usage.input_tokens` on the first response item. It measures everything *before* that item. `last_ctx` starts at zero and follows the latest measurement in history. Missing usage leaves it unchanged. Compaction preserves measurements; rewind discards them with their turns. Only measured counts produce ACP usage updates.
+**What was last measured?** The response’s `usage.input_tokens` measures everything *before* the response. `last_ctx` starts at zero and follows the latest measurement in history. Missing usage leaves it unchanged. Compaction preserves measurements; rewind discards them with their turns. Only measured counts produce ACP usage updates.
 
-**Will a cut leave 10% headroom?** Start with the closest measurement at or before the cut. The first discarded item can measure the retained prefix exactly. Estimate only uncovered items and the handoff: four visible bytes per token, eight tokens per item, 2,048 per attachment. Use the same guidance projection as the request. Skip transport metadata and encrypted reasoning. Without a measurement, count the frozen instructions and tool schema too. Even `compact_after: 0` retains them. The handoff takes its producing response's step number.
+**Will a cut leave 10% headroom?** Start with the closest measurement at or before the cut. The first discarded response can measure the retained prefix exactly. Estimate only uncovered items and the handoff: four visible bytes per token, eight tokens per item, 2,048 per attachment. Use the same guidance projection as the request. Skip transport metadata and encrypted reasoning. Without a measurement, count the frozen instructions and tool schema too. Even `compact_after: 0` retains them. The handoff takes its producing response's step number.
 
 ## Process and storage boundaries
 
-- **Bash:** One process group and one combined pipe per call. On cancellation or timeout send `SIGTERM`, then `SIGKILL`. Allow 200 ms after exit for inherited writers to close the pipe. Never compact a partial read. Keep the rolling tail independent of the capped raw log in `spills/`. A spill failure must not interrupt the command or mask its result.
+- **Bash:** Parse and validate arguments and any cut before running the command. One process group and one combined pipe per call. On cancellation or timeout send `SIGTERM`, then `SIGKILL`. Allow 200 ms after exit for inherited writers to close the pipe. Capture raw output independently of compaction. Check exit, completeness and overflow before collecting handoff media. Only after the headroom check can raw bytes be discarded: a rejected handoff may need a spill. Keep the rolling tail independent of the capped raw log in `spills/`. A spill failure must not interrupt the command or mask its result.
 - **Media:** Prompts and calls share `media/<sha256>.<ext>` across forks. Store `media://` references in the ledger, not base64. Load bytes for provider requests and ACP user messages.
 - **MCP:** A session broker listens on a private Unix socket. `rmcp` manages connections. The broker selects the requested JSON and the short-lived `mcp` CLI copies it to Bash. Server definitions, instructions and schemas are neither injected into the prompt nor saved as session configuration.

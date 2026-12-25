@@ -1,15 +1,15 @@
 use crate::{
     config::Settings,
     id,
-    ledger::{Handoff, Item, Ledger, Record, input_tokens},
+    ledger::{CommandResult, Handoff, Ledger, Record, ResponseItem, input_tokens},
     responses,
-    shell::{Invocation, Output},
-    wire::{Events, arguments, compacted},
+    shell::{BashArgs, Capture, Invocation, Output},
+    wire::{Events, compacted},
 };
 use anyhow::{Context, Result};
 use futures_util::{FutureExt, future::LocalBoxFuture};
 use serde_json::{Value, json};
-use std::{cell::RefCell, fmt::Write, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 use tokio_util::sync::CancellationToken;
 
 pub type SharedLog = Rc<RefCell<Ledger>>;
@@ -60,7 +60,7 @@ impl Worker {
             events,
             mcp,
             control: control.clone(),
-            usage: Value::Null,
+            empty_usage: Value::Null,
         };
         Self {
             control,
@@ -75,14 +75,16 @@ struct Turn {
     events: Events,
     mcp: Option<mcp_cli::Environment>,
     control: Rc<Control>,
-    usage: Value,
+    empty_usage: Value,
 }
 
 impl Turn {
     async fn run(mut self, first_request: reqwest::Request) -> Result<()> {
         // Leave a failed step open for recovery rather than sealing a partial batch.
         let result = self.generate(first_request).await.and_then(|reason| {
-            self.log.borrow_mut().finish_turn(reason, self.usage)?;
+            self.log
+                .borrow_mut()
+                .finish_turn(reason, self.empty_usage)?;
             Ok(reason)
         });
         let reason = match &result {
@@ -133,28 +135,39 @@ impl Turn {
     }
 
     // Save the entire provider response before running any of its calls.
-    fn record_response(&mut self, response: responses::Response) -> Result<Vec<Item>> {
+    fn record_response(&mut self, response: responses::Response) -> Result<Vec<ResponseItem>> {
         let mut log = self.log.borrow_mut();
         let step = log.step + 1;
-        self.usage = response.usage;
-        let measured = input_tokens(&self.usage);
-        let mut items = response.items;
-        if let Some(first) = items.first_mut() {
-            first.input_tokens = measured;
-        }
+        let turn = log.turn;
+        let measured = input_tokens(&response.usage);
         let mut calls = Vec::new();
-        let mut items = items.into_iter();
-        while let Some(mut data) = items.next() {
-            let is_call = data.item["type"] == "function_call";
-            if !is_call && calls.is_empty() && items.len() == 0 {
-                let tokens = measured.or_else(|| log.last_input_tokens());
-                data.footer = Some(responses::step_footer(&log.config, step, tokens));
-            }
-            let saved = log.record_item(step, data)?;
-            if is_call {
-                calls.push(saved.clone());
-            } else {
-                self.events.agent(saved);
+        if response.items.is_empty() {
+            // An incomplete stream can end with usage but no output step.
+            self.empty_usage = response.usage;
+        } else {
+            let footer = (!response.items.iter().any(ResponseItem::is_call)).then(|| {
+                responses::step_footer(
+                    &log.config,
+                    step,
+                    measured.or_else(|| log.last_input_tokens()),
+                )
+            });
+            log.append(Record::Response {
+                turn,
+                step,
+                items: response.items,
+                usage: response.usage,
+                footer,
+            })?;
+            let Some(Record::Response { items, .. }) = log.records.last() else {
+                unreachable!()
+            };
+            for data in items {
+                if data.is_call() {
+                    calls.push(data.clone());
+                } else {
+                    self.events.agent(data);
+                }
             }
         }
         if let Some(tokens) = measured {
@@ -163,24 +176,24 @@ impl Turn {
         Ok(calls)
     }
 
-    async fn batch(&self, calls: Vec<Item>, stopped: bool) -> Result<()> {
+    async fn batch(&self, calls: Vec<ResponseItem>, stopped: bool) -> Result<()> {
         // Even skipped calls need matching outputs. Commit a handoff only after
         // the last result, so replay and recovery see one complete batch.
         let mut compact = None;
         let mut calls = calls.into_iter();
         while let Some(call) = calls.next() {
             let skip = stopped || compact.is_some() || self.control.cancel.is_cancelled();
-            let args = arguments(&call);
+            let args = call.arguments();
             self.events
                 .tool(&call, &self.log.borrow().cwd, &args, !skip);
             let out = if skip {
                 Output::skipped()
             } else {
-                let (output, handoff) = self.call(&call, args).await;
+                let (output, handoff) = self.call(&call, &args).await;
                 compact = handoff;
                 output
             };
-            self.finish_call(call, out, skip, calls.len() == 0 && compact.is_none())?;
+            self.finish_call(call, out, calls.len() == 0 && compact.is_none())?;
         }
         if let Some(handoff) = compact {
             self.commit(handoff)?;
@@ -188,35 +201,41 @@ impl Turn {
         Ok(())
     }
 
-    async fn call(&self, call: &Item, args: Value) -> (Output, Option<Handoff>) {
+    async fn call(&self, call: &ResponseItem, raw: &Value) -> (Output, Option<Handoff>) {
         if call.item["name"] != "bash" {
             return (Output::error("Only bash is supported".into()), None);
         }
-        let Some(after) = args.get("compact_after") else {
-            return (self.execute(call, args).await, None);
-        };
-
-        // Reject invalid cuts before running a potentially destructive command.
-        // All compaction failures share the same no-preview, save-for-retry path.
-        let boundary = responses::compact_boundary(&self.log.borrow(), after);
-        let mut out = Output::default();
-        let result = match boundary {
-            Ok(step) => {
-                out = self.execute(call, args).await;
-                responses::handoff(&self.log.borrow(), step, &out)
+        let mut capture = Capture::default();
+        let result = async {
+            let args = BashArgs::parse(raw)?;
+            let after = args.compact_after;
+            if let Some(step) = after {
+                // Reject invalid cuts before a potentially destructive command.
+                responses::compact_boundary(&self.log.borrow(), step)?;
             }
-            Err(error) => Err(error),
-        };
+            capture = self.execute(call, args).await?;
+            let log = self.log.borrow();
+            if after.is_some() {
+                capture.check_handoff()?;
+            }
+            let out = capture.render(&self.settings, &log.config);
+            let handoff = after
+                .map(|step| responses::handoff(&log, step, &call.acp_id, &out))
+                .transpose()?;
+            Ok::<_, anyhow::Error>((out, handoff))
+        }
+        .await;
         match result {
-            Ok(handoff) => (out, Some(handoff)),
-            Err(error) => {
-                out.abort_compaction(&self.settings, &error);
+            Ok(success) => success,
+            Err(error) if raw.get("compact_after").is_some() => {
+                let out = capture.rejected(&self.settings, &error);
                 self.events.update(json!({
                     "sessionUpdate":"compaction_update", "compactionId":id(),
                     "status":"failed", "error":out.text
                 }));
                 (out, None)
             }
+            Err(e) => (Output::error(format!("bash error: {e:#}")), None),
         }
     }
 
@@ -228,7 +247,7 @@ impl Turn {
         } else {
             Vec::new()
         };
-        let update = compacted(&handoff);
+        let update = compacted(&handoff, &log.records)?;
         let turn = log.turn;
         let step = log.step;
         log.append(Record::Compact {
@@ -245,70 +264,53 @@ impl Turn {
         Ok(())
     }
 
-    async fn execute(&self, call: &Item, args: Value) -> Output {
+    async fn execute(&self, call: &ResponseItem, args: BashArgs<'_>) -> Result<Capture> {
         let cancel = self.control.cancel.child_token();
         let invocation = {
             let mut log = self.log.borrow_mut();
             Invocation {
-                config: log.config.clone(),
                 cwd: log.cwd.clone(),
                 scratch: log.scratch.clone(),
-                transcript: match log.transcript(&self.settings) {
-                    Ok(file) => file,
-                    Err(e) => {
-                        return Output::error(format!("Cannot prepare session history: {e:#}"));
-                    }
-                },
+                transcript: log
+                    .transcript(&self.settings)
+                    .context("Cannot prepare session history")?,
                 cancel: cancel.clone(),
             }
         };
         *self.control.target.borrow_mut() = Some(Target {
             call: call.item["call_id"].as_str().unwrap().into(),
-            terminal: call.terminal_id.clone().unwrap(),
+            terminal: call.acp_id.clone(),
             cancel,
         });
         let result = invocation
             .run(&self.settings, args, self.mcp.as_ref())
             .await;
         *self.control.target.borrow_mut() = None;
-        result.unwrap_or_else(|e| Output::error(format!("bash error: {e}")))
+        result
     }
 
-    fn finish_call(&self, call: Item, out: Output, skipped: bool, last: bool) -> Result<()> {
+    fn finish_call(&self, call: ResponseItem, output: Output, last: bool) -> Result<()> {
         let mut log = self.log.borrow_mut();
         let step = log.step;
-        let status = if out.cancelled {
-            "cancelled"
-        } else if out.code == Some(0) {
-            "completed"
-        } else {
-            "failed"
+        let turn = log.turn;
+        let result = CommandResult {
+            call_id: call.item["call_id"].as_str().unwrap().into(),
+            terminal_id: call.acp_id,
+            annotation: output.annotation(),
+            output,
         };
-        let exit = out
-            .code
-            .map_or_else(|| status.to_owned(), |code| code.to_string());
-        let mut text = out.text;
-        write!(text, "\n[exit={exit} | {:.1}s]", out.seconds)?;
-        let output = if out.media.is_empty() {
-            Value::String(text)
-        } else {
-            let mut parts = out.media;
-            parts.insert(0, json!({"type":"input_text","text":text}));
-            Value::Array(parts)
+        let footer =
+            last.then(|| responses::step_footer(&log.config, step, log.last_input_tokens()));
+        log.append(Record::Result {
+            turn,
+            step,
+            result,
+            footer,
+        })?;
+        let Some(Record::Result { result, .. }) = log.records.last() else {
+            unreachable!()
         };
-        let mut item = json!({"type":"function_call_output","call_id":call.item["call_id"]});
-        item["output"] = output;
-        let data = Item {
-            item,
-            footer: last
-                .then(|| responses::step_footer(&log.config, step, log.last_input_tokens())),
-            terminal_id: call.terminal_id,
-            exit_code: out.code,
-            spill_path: out.spill_path,
-            status: Some(if skipped { "skipped" } else { status }.into()),
-            seconds: (!skipped).then_some(out.seconds),
-            ..Item::default()
-        };
-        self.events.finished(log.record_item(step, data)?)
+        self.events.finished(result);
+        Ok(())
     }
 }

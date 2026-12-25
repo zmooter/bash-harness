@@ -45,40 +45,16 @@ pub struct Config {
     pub modalities: Vec<String>,
 }
 
-pub struct RetryPolicy {
-    pub max_retries: usize,
-    pub initial_delay_ms: usize,
-    pub max_delay_ms: usize,
-}
-
-impl RetryPolicy {
-    fn load() -> Result<Self> {
-        let max_retries = number("AGENT_MAX_RETRIES", 2)?;
-        let initial_delay_ms = size("AGENT_RETRY_INITIAL_DELAY_MS", 500)?;
-        let max_delay_ms = size("AGENT_RETRY_MAX_DELAY_MS", 60_000)?;
-        ensure!(
-            initial_delay_ms <= max_delay_ms,
-            "AGENT_RETRY_INITIAL_DELAY_MS must not exceed AGENT_RETRY_MAX_DELAY_MS"
-        );
-        Ok(Self {
-            max_retries,
-            initial_delay_ms,
-            max_delay_ms,
-        })
-    }
-}
-
 pub struct Settings {
     pub root: PathBuf,
     pub global_instructions: Option<PathBuf>,
     pub project_instructions: bool,
     pub models: Vec<Model>,
     pub default: Config,
-    pub media_bytes: usize,
     pub endpoint: String,
     pub api_key: Option<String>,
     pub http: reqwest::Client,
-    pub retry: RetryPolicy,
+    pub max_retries: usize,
 }
 
 fn default_efforts() -> Vec<String> {
@@ -93,12 +69,6 @@ fn number(name: &str, default: usize) -> Result<usize> {
             .parse()
             .with_context(|| format!("{name} must be a nonnegative integer")),
     }
-}
-
-fn size(name: &str, default: usize) -> Result<usize> {
-    let n = number(name, default)?;
-    ensure!(n > 0, "{name} must be positive");
-    Ok(n)
 }
 
 fn load_models() -> Result<Vec<Model>> {
@@ -195,11 +165,10 @@ impl Settings {
             root: fs::canonicalize(root)?,
             models,
             default,
-            media_bytes: size("AGENT_MEDIA_BYTES", 20 * 1024 * 1024)?,
             endpoint: endpoint()?,
             api_key: env::var("OPENAI_API_KEY").ok().filter(|s| !s.is_empty()),
             http: reqwest::Client::builder().build()?,
-            retry: RetryPolicy::load()?,
+            max_retries: number("AGENT_MAX_RETRIES", 2)?,
         })
     }
 

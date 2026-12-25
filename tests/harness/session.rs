@@ -429,3 +429,62 @@ fn fork_and_rewind_share_the_same_prefix_without_resurrecting_queued_prompts() {
     let listed = h.rpc("session/list", json!({}));
     assert_eq!(listed["sessions"][0]["title"], "original");
 }
+
+#[test]
+fn one_response_record_preserves_provider_order_and_separate_results() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("start");
+    let batch = [
+        json!({"type":"reasoning", "encrypted_content":"opaque", "summary":[]}),
+        call("a", r"printf 'body\n[exit=99 | 3.0s]'"),
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"working"}]}),
+        call("b", "echo second"),
+    ];
+    h.respond(&batch);
+    let before = h.end();
+    h.rpc("session/close", json!({}));
+    let path = root
+        .path()
+        .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
+    let mut records: Vec<Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let kinds: Vec<_> = records
+        .iter()
+        .map(|r| r["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "meta", "prompt", "response", "result", "result", "response", "turn_end"
+        ]
+    );
+    assert_eq!(records[2]["usage"]["input_tokens"], 8600);
+    for (i, item) in batch.iter().enumerate() {
+        assert_eq!(&records[2]["items"][i]["item"], item);
+    }
+    let body = "body\n[exit=99 | 3.0s]";
+    assert_eq!(records[3]["output"]["text"], body);
+    // Both model and ACP must use the saved annotation verbatim; history
+    // should not need to know anything about its format or number of lines.
+    records[3]["annotation"] = json!("\nfrozen\nannotation");
+    let mut file = fs::File::create(&path).unwrap();
+    for record in records {
+        writeln!(file, "{record}").unwrap();
+    }
+    drop(file);
+    h.updates.clear();
+    h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    let annotated = format!("{body}\nfrozen\nannotation");
+    assert_eq!(h.terminal_outputs()[0], annotated);
+    h.prompt("inspect");
+    let after = h.respond(&[call("history", r#"cat "$AGENT_SESSION""#)]);
+    assert_eq!(tool_text(&after, "a"), annotated);
+    assert_eq!(&after["input"].as_array().unwrap()[2..6], &batch);
+    assert_eq!(tool_text(&after, "b"), tool_text(&before, "b"));
+    let lines = history_lines(&h.end(), "history");
+    assert_eq!(lines[1]["calls"][0]["output"], body);
+}

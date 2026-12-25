@@ -1,13 +1,13 @@
 use crate::{
     config::Settings,
-    ledger::{Handoff, Item, Ledger, Record},
+    ledger::{CommandResult, Handoff, Ledger, Record, ResponseItem},
     media,
+    shell::Status,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::{
-    borrow::Cow,
     io::{self, Write},
     path::Path,
 };
@@ -81,7 +81,7 @@ impl Events {
         }
     }
 
-    pub fn agent(&self, data: &Item) {
+    pub fn agent(&self, data: &ResponseItem) {
         let item = &data.item;
         let thought = item["type"] == "reasoning";
         let field = if thought && item["summary"].as_array().is_some_and(|s| !s.is_empty()) {
@@ -101,12 +101,12 @@ impl Events {
         if !parts.is_empty() {
             self.update(json!({
                 "sessionUpdate": if thought { "agent_thought" } else { "agent_message" },
-                "messageId": data.message_id, "content": parts
+                "messageId": data.acp_id, "content": parts
             }));
         }
     }
 
-    pub fn tool(&self, data: &Item, cwd: &Path, args: &Value, live: bool) {
+    pub fn tool(&self, data: &ResponseItem, cwd: &Path, args: &Value, live: bool) {
         let caps = if live {
             json!({"cancel":{}})
         } else {
@@ -119,47 +119,39 @@ impl Events {
             "kind": "execute", "name": data.item["name"],
             "title": command.trim_start().lines().next().unwrap_or("bash"),
             "status": "in_progress", "rawInput": args, "capabilities": caps,
-            "content": [{"type":"terminal", "terminalId":data.terminal_id}]
+            "content": [{"type":"terminal", "terminalId":data.acp_id}]
         }));
         self.update(json!({
-            "sessionUpdate": "terminal_update", "terminalId": data.terminal_id,
+            "sessionUpdate": "terminal_update", "terminalId": data.acp_id,
             "command": command, "cwd": cwd, "capabilities": caps
         }));
     }
 
-    pub fn finished(&self, data: &Item) -> Result<()> {
-        let terminal = data
-            .terminal_id
-            .as_deref()
-            .context("missing terminal ID in ledger")?;
-        let text = match &data.item["output"] {
-            Value::String(text) => Cow::Borrowed(text.as_str()),
-            Value::Array(parts) => Cow::Owned(
-                parts
-                    .iter()
-                    .filter_map(|p| p["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-            _ => anyhow::bail!("invalid command output in ledger"),
-        };
+    pub fn finished(&self, result: &CommandResult) {
+        let terminal = &result.terminal_id;
+        let mut text = result.text();
+        for part in &result.output.media {
+            if let media::Part::Media { label, .. } = part {
+                text.push('\n');
+                text.push_str(label);
+            }
+        }
         self.update(json!({
             "sessionUpdate": "terminal_output_chunk", "terminalId": terminal,
             "data": B64.encode(text.as_bytes())
         }));
         self.update(json!({
             "sessionUpdate": "terminal_update", "terminalId": terminal,
-            "capabilities": null, "exitStatus": {"exitCode":data.exit_code}
+            "capabilities": null, "exitStatus": {"exitCode":result.output.code}
         }));
-        let status = match data.status.as_deref() {
-            Some("skipped") => Some("cancelled"),
+        let status = match result.output.status {
+            Status::Skipped => Status::Cancelled,
             status => status,
         };
         self.update(json!({
-            "sessionUpdate": "tool_call_update", "toolCallId": data.item["call_id"],
+            "sessionUpdate": "tool_call_update", "toolCallId": result.call_id,
             "status": status, "capabilities": null, "rawOutput": text
         }));
-        Ok(())
     }
 
     pub fn resume(&self, settings: &Settings, log: &Ledger, replay: bool) -> Result<()> {
@@ -178,20 +170,31 @@ impl Events {
     fn replay(&self, settings: &Settings, log: &Ledger) -> Result<()> {
         for &i in &log.history {
             match &log.records[i] {
-                Record::Item { data, .. } => match data.item["type"].as_str() {
-                    Some("function_call") => self.tool(data, &log.cwd, &arguments(data), false),
-                    Some("function_call_output") => self.finished(data)?,
-                    _ if data.item["role"] == "user" => {
-                        let mid = data.message_id.as_deref().context("missing message ID")?;
-                        let cursor = data
-                            .cursor_id
-                            .as_deref()
-                            .filter(|_| log.active.binary_search(&i).is_ok());
-                        self.user(mid, cursor, media::replay(settings, &data.item)?);
+                Record::Prompt { prompt, .. } => {
+                    let cursor = log
+                        .active
+                        .binary_search(&i)
+                        .is_ok()
+                        .then_some(prompt.cursor_id.as_str());
+                    self.user(
+                        &prompt.message_id,
+                        cursor,
+                        media::replay(settings, &prompt.parts)?,
+                    );
+                }
+                Record::Response { items, .. } => {
+                    for data in items {
+                        if data.is_call() {
+                            self.tool(data, &log.cwd, &data.arguments(), false);
+                        } else {
+                            self.agent(data);
+                        }
                     }
-                    _ => self.agent(data),
-                },
-                Record::Compact { handoff, .. } => self.update(compacted(handoff)),
+                }
+                Record::Result { result, .. } => self.finished(result),
+                Record::Compact { handoff, .. } => {
+                    self.update(compacted(handoff, &log.records[..i])?)
+                }
                 _ => {}
             }
         }
@@ -200,16 +203,10 @@ impl Events {
     }
 }
 
-pub fn compacted(handoff: &Handoff) -> Value {
-    json!({"sessionUpdate":"compaction_update","compactionId":handoff.compaction_id,"status":"completed",
-        "summary":[{"type":"text","text":handoff.seed["content"][0]["text"]}]})
-}
-
-pub fn arguments(call: &Item) -> Value {
-    let raw = &call.item["arguments"];
-    if let Some(s) = raw.as_str() {
-        serde_json::from_str(s).unwrap_or_default()
-    } else {
-        raw.clone()
-    }
+pub fn compacted(handoff: &Handoff, prior: &[Record]) -> Result<Value> {
+    let summary = handoff.summary(handoff.source(prior)?);
+    Ok(
+        json!({"sessionUpdate":"compaction_update","compactionId":handoff.compaction_id,"status":"completed",
+        "summary":[{"type":"text","text":summary}]}),
+    )
 }

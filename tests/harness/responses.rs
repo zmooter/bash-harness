@@ -72,24 +72,17 @@ fn retries_are_bounded_and_report_the_final_error() {
 }
 
 #[test]
-fn retry_settings_control_the_budget_and_provider_wait_limit() {
+fn retry_budget_is_configurable_but_provider_wait_is_bounded() {
     let root = tempdir().unwrap();
-    let mut h = Harness::launch(
-        root.path(),
-        &[
-            ("AGENT_MAX_RETRIES", "3"),
-            ("AGENT_RETRY_INITIAL_DELAY_MS", "1"),
-            ("AGENT_RETRY_MAX_DELAY_MS", "10"),
-        ],
-    );
+    let mut h = Harness::launch(root.path(), &[("AGENT_MAX_RETRIES", "3")]);
     h.rpc("session/new", json!({"cwd":root.path()}));
     h.prompt("custom");
     for _ in 0..3 {
-        h.http_error(503, "invalid", "busy");
+        h.http_error(503, "0", "busy");
     }
     h.end();
     h.prompt("too long");
-    h.http_error(429, "1", "wait");
+    h.http_error(429, "61", "wait");
     assert_eq!(h.until("state", "idle")["stopReason"], "error");
 
     let sid = h.sid.clone();
@@ -163,4 +156,26 @@ fn reasoning_only_output_limit_reports_the_cause_and_replays_the_snapshot() {
     h.updates.clear();
     h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
     assert!(h.updates.contains(&snapshot));
+}
+
+#[test]
+fn empty_incomplete_response_preserves_usage_without_inventing_a_step() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("start");
+    let event = json!({"type":"response.incomplete","response":{"output":[],"usage":{"input_tokens":3600}}});
+    h.send_events(&format!("data: {event}\n\n"));
+    assert_eq!(h.until("state", "idle")["stopReason"], "max_tokens");
+    h.replay();
+    assert!(
+        h.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "usage_update" && u["used"] == 3600)
+    );
+    h.prompt("continue");
+    let body = h.end();
+    assert_eq!(
+        meter(&body["input"][3]),
+        "[step=2 | last_ctx=3600/10000 (36%)]"
+    );
 }

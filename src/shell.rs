@@ -2,12 +2,12 @@ use crate::{
     config::{Config, Settings},
     id, media,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -19,7 +19,7 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::{
     io::AsyncReadExt,
     net::unix::pipe,
@@ -35,34 +35,72 @@ const SPILL_LIMIT: usize = SPILL_LIMIT_MIB * 1024 * 1024;
 const SIGTERM_GRACE: Duration = Duration::from_millis(150);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
-#[derive(Deserialize)]
-struct Args {
-    command: String,
-    timeout_sec: Option<f64>,
-    max_inline_bytes: Option<usize>,
-    compact_after: Option<u64>,
+pub struct BashArgs<'a> {
+    command: &'a str,
+    timeout: Duration,
+    max_inline_bytes: usize,
+    pub compact_after: Option<u64>,
+}
+
+impl<'a> BashArgs<'a> {
+    pub fn parse(args: &'a Value) -> Result<Self> {
+        let command = args["command"]
+            .as_str()
+            .context("expected a command string")?;
+        let timeout = match args.get("timeout_sec") {
+            Some(v) => {
+                Duration::try_from_secs_f64(v.as_f64().context("expected numeric timeout_sec")?)?
+            }
+            None => DEFAULT_TIMEOUT,
+        };
+        ensure!(!timeout.is_zero(), "timeout_sec must be positive");
+        let integer = |key: &str| {
+            args.get(key)
+                .map(|v| {
+                    v.as_u64()
+                        .with_context(|| format!("{key} must be a nonnegative integer"))
+                })
+                .transpose()
+        };
+        Ok(Self {
+            command,
+            timeout,
+            max_inline_bytes: integer("max_inline_bytes")?
+                .map(usize::try_from)
+                .transpose()?
+                .unwrap_or(DEFAULT_INLINE_BYTES),
+            compact_after: integer("compact_after")?,
+        })
+    }
 }
 
 pub struct Invocation {
-    pub config: Config,
     pub cwd: PathBuf,
     pub scratch: PathBuf,
     pub transcript: File,
     pub cancel: CancellationToken,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Completed,
+    #[default]
+    Failed,
+    Cancelled,
+    Skipped,
+}
+
+// The inline preview is durable. Raw capture buffers and temporary files aren't.
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Output {
     pub text: String,
+    pub diagnostics: String,
+    pub media: Vec<media::Part>,
     pub spill_path: Option<PathBuf>,
-    command_len: usize,
-    incomplete: bool,
-    raw: Vec<u8>,
-    overflow: Option<(usize, usize)>,
     pub code: Option<i32>,
-    pub cancelled: bool,
+    pub status: Status,
     pub seconds: f64,
-    pub media: Vec<Value>,
 }
 
 impl Output {
@@ -75,67 +113,18 @@ impl Output {
 
     pub fn skipped() -> Self {
         Self {
-            cancelled: true,
+            status: Status::Skipped,
             ..Self::error("Skipped: batch stopped".into())
         }
     }
 
-    pub fn handoff(&self) -> Result<&str> {
-        let (summary, diagnostics) = self.text.split_at(self.command_len);
-        let Some(code) = self.code else {
-            // Timeout, cancellation or a Bash setup error precedes any media diagnostics.
-            let reason = diagnostics
-                .trim_start()
-                .lines()
-                .next()
-                .unwrap_or("command did not exit normally");
-            anyhow::bail!("{reason}");
+    pub fn annotation(&self) -> String {
+        let exit = match self.code {
+            Some(code) => code.to_string(),
+            None if self.status == Status::Failed => "failed".into(),
+            None => "cancelled".into(),
         };
-        ensure!(code == 0, "command exited with status {code}");
-        ensure!(
-            !self.incomplete,
-            "output pipe was left open; wait for background writers or redirect their output"
-        );
-        if let Some((total, cap)) = self.overflow {
-            anyhow::bail!(
-                "handoff is {total} bytes, exceeding max_inline_bytes={cap}; shorten or redirect output or raise the budget"
-            );
-        }
-        Ok(summary)
-    }
-
-    fn spill_note(&self, total: usize) -> String {
-        let Some(path) = &self.spill_path else {
-            return "Could not save command output".into();
-        };
-        let path = path.display();
-        if total > SPILL_LIMIT {
-            format!("partial log (first {SPILL_LIMIT} bytes): {path}")
-        } else if self.incomplete || self.code.is_none() {
-            format!("partial log: {path}")
-        } else {
-            format!("full output: {path}")
-        }
-    }
-
-    pub fn abort_compaction(&mut self, settings: &Settings, reason: &anyhow::Error) {
-        let spills = settings.root.join("spills");
-        self.text = format!("Compaction aborted: {reason}");
-        self.command_len = 0;
-        self.media.clear();
-        let raw = std::mem::take(&mut self.raw);
-        // Overflow already streamed to disk. Otherwise save the original bytes,
-        // not the display text (which escapes NULs and replaces invalid UTF-8).
-        let total = if let Some((total, _)) = self.overflow {
-            total
-        } else if !raw.is_empty() {
-            self.spill_path = spill(&spills, &raw).and_then(keep_spill);
-            raw.len()
-        } else {
-            return;
-        };
-        self.text
-            .push_str(&format!("\n[{}]", self.spill_note(total)));
+        format!("\n[exit={exit} | {:.1}s]", self.seconds)
     }
 }
 
@@ -200,7 +189,13 @@ fn trim_tail(end: &[u8]) -> &[u8] {
 }
 
 #[derive(Default)]
-struct Capture {
+pub struct Capture {
+    media_dir: Option<TempDir>,
+    code: Option<i32>,
+    cancelled: bool,
+    seconds: f64,
+    incomplete: bool,
+    diagnostic: String,
     cap: usize,
     total: usize,
     // All bytes until the first overflow; then only the rolling tail.
@@ -236,28 +231,98 @@ impl Capture {
         self.bytes.drain(..self.bytes.len() - keep);
     }
 
-    fn finish(mut self, out: &mut Output, compact: bool) {
-        if self.total <= self.cap {
-            out.text = model_text(self.bytes.make_contiguous());
-            if compact {
-                out.raw = self.bytes.into();
-            }
-            return;
-        }
-        out.overflow = Some((self.total, self.cap));
-        out.spill_path = self.spill.and_then(keep_spill);
-        if compact {
-            return;
-        }
-        let saved = out.spill_note(self.total);
-        let tail = trim_tail(self.bytes.make_contiguous());
-        out.text = format!(
-            "{}\n[truncated: showed {} of {} bytes; {saved}]\n{}",
-            model_text(&self.head),
-            self.head.len() + tail.len(),
-            self.total,
-            model_text(tail)
+    pub fn check_handoff(&self) -> Result<()> {
+        let Some(code) = self.code else {
+            anyhow::bail!("{}", self.diagnostic.trim());
+        };
+        ensure!(code == 0, "command exited with status {code}");
+        ensure!(
+            !self.incomplete,
+            "output pipe was left open; wait for background writers or redirect their output"
         );
+        ensure!(
+            self.total <= self.cap,
+            "handoff is {} bytes, exceeding max_inline_bytes={}; shorten or redirect output or raise the budget",
+            self.total,
+            self.cap
+        );
+        Ok(())
+    }
+
+    fn spill_note(&self, path: Option<&Path>) -> String {
+        let Some(path) = path else {
+            return "Could not save command output".into();
+        };
+        let path = path.display();
+        if self.total > SPILL_LIMIT {
+            format!("partial log (first {SPILL_LIMIT} bytes): {path}")
+        } else if self.incomplete || self.code.is_none() {
+            format!("partial log: {path}")
+        } else {
+            format!("full output: {path}")
+        }
+    }
+
+    fn output(&self, text: String, spill_path: Option<PathBuf>) -> Output {
+        let status = if self.cancelled {
+            Status::Cancelled
+        } else if self.code == Some(0) {
+            Status::Completed
+        } else {
+            Status::Failed
+        };
+        Output {
+            text,
+            spill_path,
+            status,
+            code: self.code,
+            seconds: self.seconds,
+            ..Output::default()
+        }
+    }
+
+    // Render without losing the original bytes: the headroom check can still
+    // reject an otherwise complete result after media collection.
+    pub fn render(&mut self, settings: &Settings, config: &Config) -> Output {
+        let path = self.spill.take().and_then(keep_spill);
+        let text = if self.total <= self.cap {
+            model_text(self.bytes.make_contiguous())
+        } else {
+            let saved = self.spill_note(path.as_deref());
+            let tail = trim_tail(self.bytes.make_contiguous());
+            format!(
+                "{}\n[truncated: showed {} of {} bytes; {saved}]\n{}",
+                model_text(&self.head),
+                self.head.len() + tail.len(),
+                self.total,
+                model_text(tail)
+            )
+        };
+        let mut out = self.output(text, path);
+        out.diagnostics = self.diagnostic.clone();
+        if !self.cancelled
+            && let Some(dir) = &self.media_dir
+        {
+            out.media = media::collect(settings, config, dir.path(), &mut out.diagnostics)
+                .unwrap_or_else(|e| {
+                    out.diagnostics
+                        .push_str(&format!("\nCannot read AGENT_MEDIA: {e}"));
+                    vec![]
+                });
+        }
+        out
+    }
+
+    pub fn rejected(mut self, settings: &Settings, reason: &anyhow::Error) -> Output {
+        let mut text = format!("Compaction aborted: {reason}");
+        if self.total > 0 && self.total <= self.cap {
+            self.spill = spill(&settings.root.join("spills"), self.bytes.make_contiguous());
+        }
+        let path = self.spill.take().and_then(keep_spill);
+        if self.total > 0 {
+            text.push_str(&format!("\n[{}]", self.spill_note(path.as_deref())));
+        }
+        self.output(text, path)
     }
 }
 
@@ -285,17 +350,11 @@ impl Invocation {
     pub async fn run(
         &self,
         settings: &Settings,
-        args: Value,
+        args: BashArgs<'_>,
         mcp: Option<&mcp_cli::Environment>,
-    ) -> Result<Output> {
-        let args: Args = serde_json::from_value(args)?;
-        let limit = args
-            .timeout_sec
-            .map(Duration::try_from_secs_f64)
-            .transpose()?
-            .unwrap_or(DEFAULT_TIMEOUT);
-        ensure!(!limit.is_zero(), "timeout_sec must be positive");
-        let cap = args.max_inline_bytes.unwrap_or(DEFAULT_INLINE_BYTES);
+    ) -> Result<Capture> {
+        let limit = args.timeout;
+        let cap = args.max_inline_bytes;
         let spills = settings.root.join("spills");
         let media_dir = tempfile::Builder::new()
             .prefix(".media-")
@@ -341,7 +400,8 @@ impl Invocation {
             cap,
             ..Capture::default()
         };
-        let mut result = Output::default();
+        let mut code = None;
+        let mut cancelled = false;
         let mut diagnostic = String::new();
         {
             let read = async {
@@ -358,13 +418,13 @@ impl Invocation {
                 tokio::select! {
                     biased;
                     _ = self.cancel.cancelled() => {
-                        result.cancelled = true;
+                        cancelled = true;
                         diagnostic.push_str("\nCommand cancelled");
                     }
                     status = child.wait() => {
                         let status = status?;
                         group.disarm();
-                        result.code = status.code().or_else(|| status.signal().map(|s| 128 + s));
+                        code = status.code().or_else(|| status.signal().map(|s| 128 + s));
                         return Ok::<_, anyhow::Error>(());
                     }
                     _ = sleep(limit) => {
@@ -389,26 +449,16 @@ impl Invocation {
                     status?;
                     match timeout(PIPE_DRAIN_TIMEOUT, read).await {
                         Ok(done) => done?,
-                        Err(_) => result.incomplete = true,
+                        Err(_) => capture.incomplete = true,
                     }
                 }
             }
         }
-        result.seconds = start.elapsed().as_secs_f64();
-        let compact = args.compact_after.is_some();
-        capture.finish(&mut result, compact);
-        // Only command output belongs in the handoff, not harness diagnostics.
-        result.command_len = result.text.len();
-        // Don't decode and persist attachments that a failed cut will discard.
-        if !result.cancelled && (!compact || result.handoff().is_ok()) {
-            result.media =
-                media::collect(settings, &self.config, media_dir.path(), &mut diagnostic)
-                    .unwrap_or_else(|e| {
-                        diagnostic.push_str(&format!("\nCannot read AGENT_MEDIA: {e}"));
-                        vec![]
-                    });
-        }
-        result.text.push_str(&diagnostic);
-        Ok(result)
+        capture.seconds = start.elapsed().as_secs_f64();
+        capture.code = code;
+        capture.cancelled = cancelled;
+        capture.diagnostic = diagnostic;
+        capture.media_dir = Some(media_dir);
+        Ok(capture)
     }
 }
