@@ -1,18 +1,25 @@
 use super::*;
 
 #[test]
-fn session_servers_are_not_advertised_or_accepted() {
+fn session_opens_ignore_client_mcp_servers() {
     let root = tempdir().unwrap();
-    let mut h = Harness::spawn(root.path(), &[]);
+    let mut h = Harness::spawn(root.path(), &[("T3_ACP_MCP_NODE", "/client/node")]);
     let init = h.initialize(json!({}));
     assert!(init.capabilities.session.unwrap().mcp.is_none());
-    h.rpc("session/new", json!({"cwd":root.path(), "mcpServers":[]}));
-    for method in ["session/new", "session/resume", "session/fork"] {
-        let params = json!({"cwd":root.path(), "mcpServers":[{
-            "type":"http", "name":"example", "url":"https://example.invalid"
-        }]});
-        assert_eq!(h.raw(method, params)["error"]["code"], -32602, "{method}");
-    }
+    // T3 Code supplies servers even when the agent does not advertise MCP.
+    let params = json!({"cwd":root.path(), "mcpServers":[{
+        "type":"stdio", "name":"t3-code", "command":"/client/node", "args":[], "env":[]
+    }]});
+    h.rpc("session/new", params.clone());
+    h.rpc("session/close", json!({}));
+    h.rpc("session/resume", params.clone());
+    h.rpc("session/fork", params);
+    h.prompt("check the client environment");
+    h.respond(&[call(
+        "node",
+        r#"[[ ! -v AGENT_MCP_SOCKET ]] && echo "$T3_ACP_MCP_NODE""#,
+    )]);
+    assert!(tool_text(&h.end(), "node").starts_with("/client/node\n"));
 }
 
 #[test]

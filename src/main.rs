@@ -127,7 +127,7 @@ impl Server {
             "session busy"
         );
         ensure!(
-            ["additionalDirectories", "configOptions", "mcpServers"]
+            ["additionalDirectories", "configOptions"]
                 .iter()
                 .all(|&key| p[key].is_null() || p[key].as_array().is_some_and(Vec::is_empty))
                 && p["systemPrompt"].is_null(),
