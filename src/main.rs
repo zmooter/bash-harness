@@ -84,7 +84,43 @@ impl Server {
         for notice in log.notices.drain(..) {
             events.notice(&notice);
         }
-        Ok(Rc::new(RefCell::new(log)))
+        Ok(RefCell::new(log).into())
+    }
+
+    fn open_log(&self, method: &str, p: &Value) -> Result<SharedLog> {
+        let settings = &self.settings;
+        match method {
+            "session/new" => {
+                Ok(RefCell::new(Ledger::create(settings, directory(p)?, None)?).into())
+            }
+            "session/resume" => {
+                ensure!(
+                    p["replayFrom"].is_null() || p["replayFrom"]["type"] == "start",
+                    "unsupported replayFrom"
+                );
+                let log = self.load(string(p, "sessionId")?)?;
+                if !p["cwd"].is_null() {
+                    ensure!(
+                        directory(p)? == log.borrow().cwd,
+                        "resume cwd must match saved session"
+                    );
+                }
+                Ok(log)
+            }
+            "session/fork" => {
+                let source = self.load(string(p, "sessionId")?)?;
+                let source = source.borrow();
+                let cwd = if p["cwd"].is_null() {
+                    source.cwd.clone()
+                } else {
+                    directory(p)?
+                };
+                let cursor: Option<&str> = serde::Deserialize::deserialize(&p["cursorId"])?;
+                let fork = Ledger::create(settings, cwd, Some((&source, cursor)))?;
+                Ok(RefCell::new(fork).into())
+            }
+            _ => unreachable!(),
+        }
     }
 
     async fn open(&mut self, method: &str, p: &Value) -> Result<Value> {
@@ -100,40 +136,9 @@ impl Server {
                 && p["systemPrompt"].is_null(),
             "unsupported session options"
         );
+        let log = self.open_log(method, p)?;
         let settings = &self.settings;
-        let log = match method {
-            "session/new" => Rc::new(RefCell::new(Ledger::create(settings, directory(p)?, None)?)),
-            "session/resume" => {
-                ensure!(
-                    p["replayFrom"].is_null() || p["replayFrom"]["type"] == "start",
-                    "unsupported replayFrom"
-                );
-                let log = self.load(string(p, "sessionId")?)?;
-                if !p["cwd"].is_null() {
-                    ensure!(
-                        directory(p)? == log.borrow().cwd,
-                        "resume cwd must match saved session"
-                    );
-                }
-                log
-            }
-            "session/fork" => {
-                let source = self.load(string(p, "sessionId")?)?;
-                let source = source.borrow();
-                let cwd = if p["cwd"].is_null() {
-                    source.cwd.clone()
-                } else {
-                    directory(p)?
-                };
-                let cursor: Option<&str> = serde::Deserialize::deserialize(&p["cursorId"])?;
-                Rc::new(RefCell::new(Ledger::create(
-                    settings,
-                    cwd,
-                    Some((&source, cursor)),
-                )?))
-            }
-            _ => unreachable!(),
-        };
+        let resume = method == "session/resume";
         let events = self.events(&log.borrow());
         let broker = if servers.is_empty() {
             None
@@ -144,11 +149,11 @@ impl Server {
                 &std::env::current_exe()?,
             )?)
         };
-        if method == "session/resume" && !p["replayFrom"].is_null() {
+        if resume && !p["replayFrom"].is_null() {
             events.replay(settings, &log.borrow())?;
         }
         let mut result = json!({"configOptions":settings.options(&log.borrow().config)});
-        if method != "session/resume" {
+        if !resume {
             result["sessionId"] = events.sid.clone().into();
         }
         let mut session = Session {
@@ -159,7 +164,7 @@ impl Server {
             worker: None,
         };
         self.close().await?;
-        if method == "session/resume" {
+        if resume {
             session.dequeue();
             if session.worker.is_none() {
                 session
@@ -231,7 +236,7 @@ impl Server {
         match method {
             "session/new" | "session/fork" | "session/resume" => return self.open(method, p).await,
             "session/list" => {
-                let filter: v2::ListSessionsRequest = serde_json::from_value(p.clone())?;
+                let filter: v2::ListSessionsRequest = serde::Deserialize::deserialize(p)?;
                 return Ledger::list(
                     &self.settings.root,
                     filter.cwd.as_ref().map(|d| d.0.as_path()),
@@ -271,7 +276,6 @@ impl Server {
                     .worker
                     .as_ref()
                     .context("no foreground turn")?
-                    .control
                     .cancel_call(target, terminal)?;
             }
             _ => return Err(v2::Error::method_not_found().into()),
@@ -294,7 +298,7 @@ impl Server {
                 && let Ok(session) = self.active(p)
                 && let Some(worker) = &session.worker
             {
-                worker.control.cancel.cancel();
+                worker.cancel();
             }
             return;
         };
@@ -330,7 +334,7 @@ fn main() -> Result<std::process::ExitCode> {
     let mut args = std::env::args();
     let executable = PathBuf::from(args.next().unwrap_or_default());
     if executable.file_name().is_some_and(|s| s == "mcp") || args.next().as_deref() == Some("mcp") {
-        return mcp_cli::cli(&args.collect::<Vec<_>>());
+        return Ok(mcp_cli::cli(&args.collect::<Vec<_>>()));
     }
     serve()?;
     Ok(std::process::ExitCode::SUCCESS)
@@ -356,7 +360,10 @@ async fn serve() -> Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     loop {
         tokio::select! {
-            line = rx.recv() => match line { Some(line)=>server.receive(&line).await, None=>break },
+            line = rx.recv() => match line {
+                Some(line) => server.receive(&line).await,
+                None => break,
+            },
             result = server.run_turn() => {
                 if let Err(e) = result {
                     // A failed ledger write requires recovery before accepting more work.

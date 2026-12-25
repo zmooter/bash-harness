@@ -1,7 +1,7 @@
 use crate::{
     config::{Model, Settings},
     id,
-    ledger::{Handoff, Item, Ledger, PromptPrefix, Record, StepEnd},
+    ledger::{Handoff, Item, Ledger, PromptPrefix, Record},
     media,
     shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, Output, SPILL_LIMIT_MIB},
     wire::Events,
@@ -25,14 +25,10 @@ Each user prompt is one step. Each model response, including all its tool result
 
 Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing work. Ignore last_ctx immediately after compaction: it still reflects pre-compaction usage."#;
 
-pub fn step_footer(model: &Model, step: u64, tokens: usize) -> StepEnd {
+pub fn step_footer(model: &Model, step: u64, tokens: usize) -> String {
     let size = model.context_window;
     let percent = tokens.saturating_mul(100) / size;
-    StepEnd {
-        footer: Some(format!(
-            "[step={step} | last_ctx={tokens}/{size} ({percent}%)]"
-        )),
-    }
+    format!("[step={step} | last_ctx={tokens}/{size} ({percent}%)]")
 }
 
 impl PromptPrefix {
@@ -53,13 +49,14 @@ impl PromptPrefix {
             let content = item.to_mut()["content"]
                 .as_array_mut()
                 .expect("step 1 is a user prompt");
-            content.insert(
-                0,
-                json!({"type":"input_text", "text":self.step_one_guidance}),
-            );
+            content.insert(0, input_text(&self.step_one_guidance));
         }
         item
     }
+}
+
+fn input_text(text: &str) -> Value {
+    json!({"type":"input_text", "text":text})
 }
 
 fn bash_tool() -> Value {
@@ -83,14 +80,10 @@ pub fn request(settings: &Settings, model: &Model, log: &Ledger) -> Result<Value
         let record = &log.records[i];
         input.push(media::hydrate(
             settings,
-            model,
             prefix.model_input(record).into_owned(),
         )?);
-        if let Some(footer) = record.context().and_then(|c| c.footer.as_deref()) {
-            input.push(json!({
-                "type":"message", "role":"user",
-                "content":[{"type":"input_text", "text":footer}]
-            }));
+        if let Some(footer) = record.footer() {
+            input.push(json!({"type":"message", "role":"user", "content":[input_text(footer)]}));
         }
     }
     let mut body = json!({
@@ -151,7 +144,7 @@ pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<u64> {
     ensure!(
         log.through(step).last().is_some_and(|&i| {
             let record = &log.records[i];
-            record.step() == Some(step) && record.context().is_some()
+            record.step() == Some(step) && record.footer().is_some()
         }),
         "compact_after must name a completed active step or be 0"
     );
@@ -167,7 +160,7 @@ fn prefix_usage(log: &Ledger, model: &Model, after: u64) -> usize {
     for (pos, &i) in log.active.iter().take(keep + 1).enumerate().rev() {
         let record = &log.records[i];
         if pos < keep {
-            let footer = record.context().and_then(|c| c.footer.as_deref());
+            let footer = record.footer();
             tail = tail.saturating_add(estimate(&prompt.model_input(record), footer));
         }
         if let Record::Item { data, .. } = record
@@ -183,14 +176,15 @@ fn prefix_usage(log: &Ledger, model: &Model, after: u64) -> usize {
 
 pub fn handoff(model: &Model, log: &Ledger, compact_after: u64, out: &Output) -> Result<Handoff> {
     let summary = out.handoff()?;
-    let mut content = vec![
-        json!({"type":"input_text","text":format!("Handoff from step {}:\n{summary}",log.step)}),
-    ];
+    let mut content = vec![input_text(&format!(
+        "Handoff from step {}:\n{summary}",
+        log.step
+    ))];
     content.extend_from_slice(&out.media);
     let seed = json!({"type":"message","role":"user","content":content});
-    let context = step_footer(model, log.step, log.last_input_tokens());
-    let used = prefix_usage(log, model, compact_after)
-        .saturating_add(estimate(&seed, context.footer.as_deref()));
+    let footer = step_footer(model, log.step, log.last_input_tokens());
+    let used =
+        prefix_usage(log, model, compact_after).saturating_add(estimate(&seed, Some(&footer)));
     ensure!(
         used <= model.context_window - model.context_window.div_ceil(10),
         "prefix and handoff too large; use an earlier cut or shorter summary"
@@ -199,7 +193,7 @@ pub fn handoff(model: &Model, log: &Ledger, compact_after: u64, out: &Output) ->
         compact_after,
         compaction_id: id(),
         seed,
-        context,
+        footer,
     })
 }
 
@@ -211,6 +205,7 @@ pub struct Response {
 
 #[derive(Default)]
 struct Stream {
+    // Keyed by output_index, so live deltas and the final item share a message ID.
     ids: BTreeMap<usize, String>,
     done: BTreeMap<usize, Value>,
 }
@@ -218,7 +213,7 @@ struct Stream {
 impl Stream {
     fn event(&mut self, data: &str, events: &Events) -> Result<Option<Response>> {
         ensure!(data != "[DONE]", "stream ended before response.completed");
-        let event: Value = serde_json::from_str(data).context("invalid Responses event")?;
+        let mut event: Value = serde_json::from_str(data).context("invalid Responses event")?;
         let index = event["output_index"].as_u64().unwrap_or_default() as usize;
         let kind = event["type"].as_str().unwrap_or_default();
         match kind {
@@ -233,7 +228,7 @@ impl Stream {
                 Ok(None)
             }
             "response.output_item.done" => {
-                self.done.insert(index, event["item"].clone());
+                self.done.insert(index, event["item"].take());
                 Ok(None)
             }
             "error" | "response.failed" => bail!(
@@ -243,28 +238,26 @@ impl Stream {
                     .or(event["message"].as_str())
                     .unwrap_or("stream failed")
             ),
-            "response.completed" | "response.incomplete" => self
-                .finish(&event["response"], kind == "response.incomplete")
-                .map(Some),
+            "response.completed" | "response.incomplete" => {
+                let incomplete = kind == "response.incomplete";
+                self.finish(event["response"].take(), incomplete).map(Some)
+            }
             _ => Ok(None),
         }
     }
 
-    fn finish(&mut self, response: &Value, incomplete: bool) -> Result<Response> {
-        let mut output = response["output"].as_array().cloned().unwrap_or_default();
-        if output.is_empty() {
-            output = std::mem::take(&mut self.done).into_values().collect();
-        }
-        let mut reason = if !incomplete {
-            "end_turn"
-        } else if response["incomplete_details"]["reason"] == "content_filter" {
-            "refusal"
-        } else {
-            "max_tokens"
+    // Take the final response by value: its output can carry large encrypted reasoning.
+    fn finish(&mut self, mut response: Value, incomplete: bool) -> Result<Response> {
+        ensure!(response.is_object(), "invalid final Responses payload");
+        // Some providers stream items but omit them from the final output.
+        let output: Vec<(usize, Value)> = match response["output"].take() {
+            Value::Array(output) if !output.is_empty() => output.into_iter().enumerate().collect(),
+            _ => std::mem::take(&mut self.done).into_iter().collect(),
         };
-        ensure!(!output.is_empty() || incomplete, "empty model response");
-        let mut items = Vec::new();
-        for (i, item) in output.into_iter().enumerate() {
+        ensure!(incomplete || !output.is_empty(), "empty model response");
+        let mut refused = false;
+        let mut items = Vec::with_capacity(output.len());
+        for (index, item) in output {
             let mut data = Item::default();
             match item["type"].as_str() {
                 Some("function_call") => {
@@ -272,22 +265,28 @@ impl Stream {
                     data.terminal_id = Some(id());
                 }
                 Some("message" | "reasoning") => {
-                    if item["content"]
+                    refused |= item["content"]
                         .as_array()
-                        .is_some_and(|a| a.iter().any(|p| p["type"] == "refusal"))
-                    {
-                        reason = "refusal";
-                    }
-                    data.message_id = Some(self.ids.remove(&i).unwrap_or_else(id));
+                        .is_some_and(|parts| parts.iter().any(|p| p["type"] == "refusal"));
+                    data.message_id = Some(self.ids.remove(&index).unwrap_or_else(id));
                 }
                 other => bail!("unsupported Responses output: {other:?}"),
             }
             data.item = item;
             items.push(data);
         }
+        let reason = if refused
+            || (incomplete && response["incomplete_details"]["reason"] == "content_filter")
+        {
+            "refusal"
+        } else if incomplete {
+            "max_tokens"
+        } else {
+            "end_turn"
+        };
         Ok(Response {
             items,
-            usage: response["usage"].clone(),
+            usage: response["usage"].take(),
             reason,
         })
     }
@@ -351,32 +350,31 @@ mod tests {
         }
     }
 
-    fn feed(input: &[Value]) -> Result<Response> {
-        let mut stream = Stream::default();
-        let sink = events();
-        for event in input {
-            if let Some(done) = stream.event(&event.to_string(), &sink)? {
-                return Ok(done);
-            }
-        }
-        bail!("no final response")
+    fn feed(event: Value) -> Result<Response> {
+        Stream::default()
+            .event(&event.to_string(), &events())?
+            .context("no final response")
     }
 
     #[test]
-    fn empty_output_falls_back_to_done_items() {
-        let item = json!({"type":"message","role":"assistant","content":[]});
-        let response = feed(&[
-            json!({"type":"response.output_item.done","output_index":0,"item":item}),
-            json!({"type":"response.completed","response":{"output":[]}}),
-        ])
-        .unwrap();
-        assert_eq!(response.items.len(), 1);
-        assert_eq!(response.items[0].item, item);
+    fn empty_output_falls_back_to_done_items_at_their_original_indices() {
+        let mut stream = Stream::default();
+        // Index 2 already sent deltas. Don't renumber it when index 1 is absent.
+        stream.ids.insert(2, "streamed".into());
+        let sink = events();
+        for (index, kind) in [(2, "message"), (0, "reasoning")] {
+            let done = json!({"type":"response.output_item.done","output_index":index,
+                "item":{"type":kind,"content":[]}});
+            stream.event(&done.to_string(), &sink).unwrap();
+        }
+        let response = stream.finish(json!({"output":[]}), false).unwrap();
+        assert_eq!(response.items[0].item["type"], "reasoning");
+        assert_eq!(response.items[1].message_id.as_deref(), Some("streamed"));
     }
 
     #[test]
     fn stop_reasons() {
-        let reason = |event: Value| feed(&[event]).unwrap().reason;
+        let reason = |event: Value| feed(event).unwrap().reason;
         assert_eq!(
             reason(json!({"type":"response.incomplete","response":{
                 "incomplete_details":{"reason":"max_output_tokens"}}})),
@@ -396,7 +394,7 @@ mod tests {
 
     #[test]
     fn stream_errors() {
-        let error = |event: Value| feed(&[event]).err().unwrap().to_string();
+        let error = |event: Value| feed(event).err().unwrap().to_string();
         assert_eq!(
             error(json!({"type":"error","message":"boom"})),
             "Responses API: boom"
@@ -418,8 +416,8 @@ mod tests {
                 {"type":"function_call"}]}}))
             .contains("call_id")
         );
-        let mut stream = Stream::default();
-        assert!(stream.event("[DONE]", &events()).is_err());
+        assert!(error(json!({"type":"response.completed","response":false})).contains("invalid"));
+        assert!(Stream::default().event("[DONE]", &events()).is_err());
     }
 
     #[test]

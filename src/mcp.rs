@@ -9,7 +9,7 @@ pub fn servers(value: &Value) -> Result<BTreeMap<String, Transport>> {
     if value.is_null() {
         return Ok(servers);
     }
-    let definitions: Vec<McpServer> = serde_json::from_value(value.clone())?;
+    let definitions: Vec<McpServer> = serde::Deserialize::deserialize(value)?;
     for definition in definitions {
         let (name, transport) = match definition {
             McpServer::Stdio(s) => {

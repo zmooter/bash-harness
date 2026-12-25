@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Write},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, FileExt},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -42,21 +42,15 @@ pub fn input_tokens(usage: &Value) -> Option<usize> {
     usage["input_tokens"].as_u64()?.try_into().ok()
 }
 
-// Present on every completed step, even without a footer or usage data.
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct StepEnd {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub footer: Option<String>,
-}
-
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Item {
     pub item: Value,
     // On the first response item: measures the active prefix *before* this item.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<RequestUsage>,
+    // A rendered footer marks the last record of a complete step, even without usage.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub context: Option<StepEnd>,
+    pub footer: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,7 +72,7 @@ pub struct Handoff {
     pub compact_after: u64,
     pub compaction_id: String,
     pub seed: Value,
-    pub context: StepEnd,
+    pub footer: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -124,7 +118,8 @@ pub enum Record {
 }
 
 impl Record {
-    pub fn turn(&self) -> Option<u64> {
+    // Set on the records that make up a turn, which are also the ACP history.
+    fn turn(&self) -> Option<u64> {
         match self {
             Self::Item { turn, .. } | Self::Compact { turn, .. } | Self::TurnEnd { turn, .. } => {
                 Some(*turn)
@@ -140,10 +135,10 @@ impl Record {
         }
     }
 
-    pub fn context(&self) -> Option<&StepEnd> {
+    pub fn footer(&self) -> Option<&str> {
         match self {
-            Self::Item { data, .. } => data.context.as_ref(),
-            Self::Compact { handoff, .. } => Some(&handoff.context),
+            Self::Item { data, .. } => data.footer.as_deref(),
+            Self::Compact { handoff, .. } => Some(&handoff.footer),
             _ => None,
         }
     }
@@ -162,13 +157,16 @@ pub struct Ledger {
     pub path: PathBuf,
     pub scratch: PathBuf,
     file: File,
+    // The file holds exactly `records`, in `end` bytes.
+    end: u64,
     pub cwd: PathBuf,
     pub config: Config,
     pub turn: u64,
     pub step: u64,
     pub queue: VecDeque<Submission>,
     pub records: Vec<Record>,
-    // Indices into the same ledger: ACP retains compacted history; the provider does not.
+    // Ascending indices into `records`. ACP retains compacted history; the provider
+    // does not. Both are stacks: later records only pop a suffix or push themselves.
     pub history: Vec<usize>,
     pub active: Vec<usize>,
     pub notices: Vec<String>,
@@ -180,9 +178,28 @@ fn locked(root: &Path, sid: &str) -> Result<(PathBuf, File)> {
         "invalid session ID"
     );
     let path = root.join("sessions").join(format!("{sid}.jsonl"));
-    let file = File::options().read(true).append(true).open(&path)?;
+    let file = File::options().read(true).write(true).open(&path)?;
     file.try_lock().context("session already in use")?;
+    // A concurrent delete holds the lock until it has unlinked the file.
+    fs::metadata(&path)?;
     Ok((path, file))
+}
+
+// Only newline-terminated records count. Listing ignores a torn tail;
+// opening under lock also truncates it at the returned offset.
+fn scan(file: &File, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<Option<u64>> {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut end = 0;
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if !line.ends_with(b"\n") {
+            return Ok(Some(end));
+        }
+        visit(&line).with_context(|| format!("invalid ledger at byte {end}"))?;
+        end += line.len() as u64;
+        line.clear();
+    }
+    Ok(None)
 }
 
 fn publish(path: &Path, records: &[Record]) -> Result<File> {
@@ -237,65 +254,36 @@ impl Ledger {
     }
 
     pub fn open(settings: &Settings, sid: &str) -> Result<Self> {
-        let (path, mut file) = locked(&settings.root, sid)?;
-        let mut reader = BufReader::new(&file);
+        let (path, file) = locked(&settings.root, sid)?;
         let mut records = Vec::new();
-        let mut notices = vec![];
-        let mut line = Vec::new();
-        let mut offset = 0;
-        let mut safe_end = 0;
-        let mut unfinished = None;
-        while reader.read_until(b'\n', &mut line)? != 0 {
-            let rec: Record = match serde_json::from_slice(&line) {
-                Ok(record) => record,
-                Err(e) if (e.is_eof() || e.is_syntax()) && reader.fill_buf()?.is_empty() => {
-                    file.set_len(offset)?;
-                    file.sync_data()?;
-                    notices.push("Trimmed a torn ledger line".into());
-                    break;
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| format!("invalid ledger at byte {offset}"));
-                }
-            };
-            if !line.ends_with(b"\n") {
-                (&file).write_all(b"\n")?;
-                file.sync_data()?;
-                notices.push("Restored the missing ledger line terminator".into());
-            }
-            // A step end marks a recovery boundary even when usage was missing.
-            if rec.context().is_some() {
-                safe_end = records.len() + 1;
-            }
-            match &rec {
-                Record::Item { turn, .. } => unfinished = Some(*turn),
-                Record::TurnEnd { .. } => unfinished = None,
-                _ => {}
-            }
-            records.push(rec);
-            offset += line.len() as u64;
-            line.clear();
+        let torn = scan(&file, |line| {
+            records.push(serde_json::from_slice(line)?);
+            Ok(())
+        })?;
+        if let Some(end) = torn {
+            file.set_len(end)?;
+            file.sync_data()?;
         }
-        if let Some(turn) = unfinished {
-            // Drop the incomplete step but keep queue and title records written during it.
-            let original_len = records.len();
-            let tail = records.split_off(safe_end);
-            records.extend(tail.into_iter().filter(|r| r.turn() != Some(turn)));
-            notices.push(if records.len() < original_len {
-                format!("Trimmed unfinished step from turn {turn}; workspace changes may remain")
-            } else {
-                format!("Marked interrupted turn {turn} as cancelled")
-            });
-            records.push(Record::TurnEnd {
+        let mut log = Self::fold(settings, sid.into(), path, file, records)?;
+        if torn.is_some() {
+            log.notices.push("Trimmed a torn ledger line".into());
+        }
+        // Recovery is an ordinary write: ending the interrupted turn drops its
+        // partial step from both views and leaves every other record in place.
+        if let Some(turn) = log.open_turn() {
+            let active = log.active.len();
+            log.append(Record::TurnEnd {
                 turn,
                 stop_reason: "cancelled".into(),
                 usage: Value::Null,
+            })?;
+            log.notices.push(if log.active.len() < active {
+                format!("Dropped unfinished step from turn {turn}; workspace changes may remain")
+            } else {
+                format!("Marked interrupted turn {turn} as cancelled")
             });
-            file = publish(&path, &records)?;
         }
-        let mut ledger = Self::fold(settings, sid.into(), path, file, records)?;
-        ledger.notices = notices;
-        Ok(ledger)
+        Ok(log)
     }
 
     fn fold(
@@ -316,6 +304,7 @@ impl Ledger {
         let mut log = Self {
             id,
             path,
+            end: file.metadata()?.len(),
             file,
             scratch,
             cwd: cwd.clone(),
@@ -355,25 +344,24 @@ impl Ledger {
         prefix
     }
 
+    // The last turn stays open until its end is recorded.
+    fn open_turn(&self) -> Option<u64> {
+        match &self.records[*self.history.last()?] {
+            Record::TurnEnd { .. } => None,
+            record => record.turn(),
+        }
+    }
+
     fn apply(&mut self, rec: Record) {
         let i = self.records.len();
-        if let Some(step) = rec.step() {
-            self.step = self.step.max(step);
-        }
-        if let Some(turn) = rec.turn() {
-            self.turn = self.turn.max(turn);
-            self.history.push(i);
-        }
         match &rec {
             Record::Meta { .. } | Record::Title { .. } => {}
             Record::Config { config } => self.config = config.clone(),
             Record::Queued { prompt } => self.queue.push_back(prompt.clone()),
             Record::Item { data, .. } => {
-                if data.cursor_id.is_some()
-                    && self
-                        .queue
-                        .front()
-                        .is_some_and(|p| Some(&p.message_id) == data.message_id.as_ref())
+                // Message IDs are unique, so only the queued prompt's own item matches.
+                if let Some(head) = self.queue.front()
+                    && Some(&head.message_id) == data.message_id.as_ref()
                 {
                     self.queue.pop_front();
                 }
@@ -385,11 +373,29 @@ impl Ledger {
                 self.active.push(i);
             }
             Record::Rewind { turn, .. } => {
-                let before = |idx: &usize| self.records[*idx].turn().unwrap() < *turn;
-                self.active.retain(before);
-                self.history.retain(before);
+                for view in [&mut self.active, &mut self.history] {
+                    let keep = view.partition_point(|&i| self.records[i].turn().unwrap() < *turn);
+                    view.truncate(keep);
+                }
             }
-            Record::TurnEnd { .. } => {}
+            Record::TurnEnd { .. } => {
+                // A turn ends at its last complete step. Live turns only end there;
+                // recovery ends an interrupted one after a partial step.
+                let partial = |idx: &usize| {
+                    let record = &self.records[*idx];
+                    matches!(record, Record::Item { .. }) && record.footer().is_none()
+                };
+                for view in [&mut self.active, &mut self.history] {
+                    while view.pop_if(|idx| partial(idx)).is_some() {}
+                }
+            }
+        }
+        if let Some(step) = rec.step() {
+            self.step = self.step.max(step);
+        }
+        if let Some(turn) = rec.turn() {
+            self.turn = self.turn.max(turn);
+            self.history.push(i);
         }
         self.records.push(rec);
     }
@@ -397,23 +403,45 @@ impl Ledger {
     pub fn append(&mut self, rec: Record) -> Result<()> {
         let mut line = serde_json::to_vec(&rec)?;
         line.push(b'\n');
-        let offset = self.file.metadata()?.len();
+        // Do not overwrite an external edit or append after a failed rollback.
+        ensure!(
+            self.file.metadata()?.len() == self.end,
+            "ledger length changed; reopen the session"
+        );
         if let Err(error) = self
             .file
-            .write_all(&line)
+            .write_all_at(&line, self.end)
             .and_then(|_| self.file.sync_data())
         {
-            self.file.set_len(offset)?;
+            self.file
+                .set_len(self.end)
+                .context("failed to roll back ledger append")?;
             return Err(error.into());
         }
+        self.end += line.len() as u64;
         self.apply(rec);
         Ok(())
     }
 
-    pub fn insert(&mut self, p: Submission, context: StepEnd) -> Result<()> {
+    pub fn finish_turn(&mut self, reason: &str, usage: Value) -> Result<()> {
+        // Only recovery may close a turn in the middle of a step.
+        ensure!(
+            self.active
+                .last()
+                .is_some_and(|&i| self.records[i].footer().is_some()),
+            "cannot finish a turn with an incomplete step"
+        );
+        self.append(Record::TurnEnd {
+            turn: self.turn,
+            stop_reason: reason.into(),
+            usage,
+        })
+    }
+
+    pub fn insert(&mut self, p: Submission, footer: String) -> Result<()> {
         let data = Item {
             item: p.item,
-            context: Some(context),
+            footer: Some(footer),
             message_id: Some(p.message_id),
             cursor_id: Some(p.cursor_id),
             idempotency_key: p.idempotency_key,
@@ -458,11 +486,21 @@ impl Ledger {
             })
     }
 
-    pub fn cursor(&self, cid: &str) -> Result<usize> {
+    fn cursor(&self, cid: &str) -> Result<usize> {
         self.cursors_from(0)
             .find(|(_, c)| *c == cid)
             .map(|(i, _)| i)
             .context("unknown or expired cursor")
+    }
+
+    pub fn rewind(&mut self, cursor: &str) -> Result<()> {
+        let turn = self.records[self.cursor(cursor)?]
+            .turn()
+            .context("cursor outside a turn")?;
+        self.append(Record::Rewind {
+            turn,
+            cursor_id: cursor.into(),
+        })
     }
 
     pub fn list(root: &Path, filter: Option<&Path>) -> Result<Value> {
@@ -472,15 +510,26 @@ impl Ledger {
             if path.extension().is_none_or(|s| s != "jsonl") {
                 continue;
             }
+            // Deserialize just the two top-level fields we need. Don't allocate
+            // the entire conversation to populate a session picker.
+            #[derive(Deserialize)]
+            struct Info {
+                cwd: Option<PathBuf>,
+                title: Option<String>,
+            }
             let mut title = None;
             let mut cwd = None;
-            for line in BufReader::new(File::open(&path)?).lines() {
-                match serde_json::from_str::<Record>(&line?) {
-                    Ok(Record::Meta { cwd: dir, .. }) => cwd = Some(dir),
-                    Ok(Record::Title { title: t }) => title = Some(t),
-                    _ => {}
+            scan(&File::open(&path)?, |line| {
+                if let Ok(info) = serde_json::from_slice::<Info>(line) {
+                    if info.cwd.is_some() {
+                        cwd = info.cwd;
+                    }
+                    if info.title.is_some() {
+                        title = info.title;
+                    }
                 }
-            }
+                Ok(())
+            })?;
             if let Some(dir) = cwd
                 && filter.is_none_or(|f| f == dir)
             {

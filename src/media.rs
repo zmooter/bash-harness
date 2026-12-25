@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Cursor, Write},
+    io::{Cursor, Read, Write},
     path::Path,
 };
 use tempfile::NamedTempFile;
@@ -92,14 +92,12 @@ fn store(
         "audio" => json!({"type":"input_audio","input_audio":{"data":uri,"format":ext}}),
         _ => json!({"type":"input_video","video_url":uri}),
     };
-    let text = match label {
-        Some(label) => format!(
-            "[{label} | {mime}, {} bytes: {}]",
-            bytes.len(),
-            path.display()
-        ),
-        None => format!("[{mime}, {} bytes: {}]", bytes.len(), path.display()),
-    };
+    let prefix = label.map(|name| format!("{name} | ")).unwrap_or_default();
+    let text = format!(
+        "[{prefix}{mime}, {} bytes: {}]",
+        bytes.len(),
+        path.display()
+    );
     Ok([json!({"type":"input_text","text":text}), part])
 }
 
@@ -137,6 +135,44 @@ pub fn prompt(settings: &Settings, model: &Model, blocks: &[Value]) -> Result<Va
     Ok(json!({"type":"message","role":"user","content":parts}))
 }
 
+fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let meta = path.symlink_metadata()?;
+    ensure!(meta.is_file(), "copy a regular file instead");
+    ensure!(
+        meta.len() <= limit as u64,
+        "reduce file to {limit} bytes or less"
+    );
+    // Bound the read itself: a background writer can still be appending.
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= limit,
+        "media must contain 1..={limit} bytes"
+    );
+    Ok(bytes)
+}
+
+fn ingest(settings: &Settings, model: &Model, path: &Path) -> Result<[Value; 2]> {
+    ensure!(
+        !path.is_dir(),
+        "directory; place files directly in $AGENT_MEDIA"
+    );
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let format = format(&ext)?;
+    let bytes = read_file(path, settings.media_bytes)?;
+    let name = path
+        .file_name()
+        .context("missing filename")?
+        .to_string_lossy();
+    store(settings, model, format, &bytes, Some(&name))
+}
+
 pub fn collect(
     settings: &Settings,
     model: &Model,
@@ -149,34 +185,7 @@ pub fn collect(
     names.sort();
     let mut parts = Vec::new();
     for name in names {
-        let ingest = || {
-            let path = dir.join(&name);
-            let meta = path.symlink_metadata()?;
-            ensure!(
-                !meta.is_dir(),
-                "directory; place files directly in $AGENT_MEDIA"
-            );
-            ensure!(meta.is_file(), "copy a regular file instead");
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let format = format(&ext)?;
-            ensure!(
-                meta.len() <= settings.media_bytes as u64,
-                "reduce file to {} bytes or less",
-                settings.media_bytes
-            );
-            store(
-                settings,
-                model,
-                format,
-                &fs::read(&path)?,
-                Some(&name.to_string_lossy()),
-            )
-        };
-        match ingest() {
+        match ingest(settings, model, &dir.join(&name)) {
             Ok(data) => parts.extend(data),
             Err(e) => errors.push_str(&format!("\nMedia error ({}): {e}", name.to_string_lossy())),
         }
@@ -202,41 +211,37 @@ pub fn references(item: &Value) -> impl Iterator<Item = (&'static str, &str)> {
         .filter_map(reference)
 }
 
-fn load(settings: &Settings, name: &str) -> Result<(&'static str, String)> {
+fn load(settings: &Settings, name: &str) -> Result<(&'static str, Vec<u8>)> {
     let (hash, ext) = name.split_once('.').context("invalid media reference")?;
     ensure!(
         hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid media hash"
     );
     let (_, mime) = format(ext)?;
-    let bytes = fs::read(settings.root.join("media").join(name))
-        .with_context(|| format!("reading attachment {name}"))?;
-    Ok((mime, B64.encode(bytes)))
+    let bytes = read_file(
+        &settings.root.join("media").join(name),
+        settings.media_bytes,
+    )
+    .with_context(|| format!("reading attachment {name}"))?;
+    Ok((mime, bytes))
 }
 
-pub fn check_model(model: &Model, item: &Value) -> Result<()> {
-    for (kind, _) in references(item) {
-        ensure!(
-            model.supports(kind),
-            "model does not support retained {kind}"
-        );
-    }
-    Ok(())
-}
-
-pub fn hydrate(settings: &Settings, model: &Model, mut item: Value) -> Result<Value> {
-    check_model(model, &item)?;
+pub fn hydrate(settings: &Settings, mut item: Value) -> Result<Value> {
     for field in ["content", "output"] {
-        if let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) {
-            for part in parts {
-                if let Some((kind, name)) = reference(part) {
-                    let (mime, data) = load(settings, name)?;
-                    match kind {
-                        "audio" => part["input_audio"]["data"] = data.into(),
-                        "image" => part["image_url"] = format!("data:{mime};base64,{data}").into(),
-                        _ => part["video_url"] = format!("data:{mime};base64,{data}").into(),
-                    }
-                }
+        let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            let Some((kind, name)) = reference(part) else {
+                continue;
+            };
+            let (mime, bytes) = load(settings, name)?;
+            if kind == "audio" {
+                part["input_audio"]["data"] = B64.encode(bytes).into();
+            } else {
+                let mut url = format!("data:{mime};base64,");
+                B64.encode_string(bytes, &mut url);
+                part[format!("{kind}_url")] = url.into();
             }
         }
     }
@@ -251,8 +256,10 @@ pub fn replay(settings: &Settings, item: &Value) -> Result<Vec<Value>> {
     let mut blocks = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         if let Some((kind, name)) = reference(part) {
-            let (mime, data) = load(settings, name)?;
-            blocks.push(json!({"type":kind,"mimeType":mime,"data":data}));
+            let (mime, bytes) = load(settings, name)?;
+            let mut block = json!({"type":kind,"mimeType":mime});
+            block["data"] = B64.encode(bytes).into();
+            blocks.push(block);
         } else if parts.get(i + 1).and_then(reference).is_none() {
             blocks.push(json!({"type":"text","text":part["text"]}));
         }

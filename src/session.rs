@@ -1,5 +1,5 @@
 use crate::{
-    config::Settings,
+    config::{Model, Settings},
     id,
     ledger::{Ledger, Record, Submission},
     media, responses,
@@ -20,11 +20,29 @@ pub struct Session {
     pub settings: Rc<Settings>,
 }
 
+// A model's modalities may change between restarts even if its ID doesn't.
+// Check the full input before consuming a prompt, not at provider request time.
+fn check_media<'a>(
+    log: &'a Ledger,
+    model: &Model,
+    pending: impl IntoIterator<Item = &'a Submission>,
+) -> Result<()> {
+    let active = log.active.iter().map(|&i| log.records[i].input());
+    let pending = pending.into_iter().map(|p| &p.item);
+    for (kind, _) in active.chain(pending).flat_map(media::references) {
+        ensure!(
+            model.supports(kind),
+            "model does not support retained {kind}"
+        );
+    }
+    Ok(())
+}
+
 impl Session {
     pub async fn close(self) -> Result<()> {
         let result = match self.worker {
             Some(worker) => {
-                worker.control.cancel.cancel();
+                worker.cancel();
                 worker.done.await
             }
             None => Ok(()),
@@ -36,7 +54,8 @@ impl Session {
     }
 
     pub fn prompt(&mut self, p: &Value) -> Result<Value> {
-        let key: Option<v2::IdempotencyKey> = serde_json::from_value(p["idempotencyKey"].clone())?;
+        let key: Option<v2::IdempotencyKey> =
+            serde::Deserialize::deserialize(&p["idempotencyKey"])?;
         if let Some(k) = &key
             && let Some(mid) = self.log.borrow().duplicate(k.as_ref())
         {
@@ -81,18 +100,19 @@ impl Session {
     fn start(&mut self, prompt: Submission) -> Result<()> {
         let mut log = self.log.borrow_mut();
         let model = self.settings.model(&log.config)?;
-        media::check_model(model, &prompt.item)?;
-        let context = responses::step_footer(model, log.step + 1, log.last_input_tokens());
+        check_media(&log, model, [&prompt])?;
+        let footer = responses::step_footer(model, log.step + 1, log.last_input_tokens());
         // Fail before consuming the queue entry if an attachment cannot be read.
         let content = media::replay(&self.settings, &prompt.item)?;
         let mid = prompt.message_id.clone();
         let cursor = prompt.cursor_id.clone();
-        log.insert(prompt, context)?;
+        log.insert(prompt, footer)?;
         self.events
             .update(json!({"sessionUpdate":"state_update","state":"running"}));
         self.events.user(&mid, Some(&cursor), content);
         self.worker = Some(Worker::start(
             self.settings.clone(),
+            model.clone(),
             self.log.clone(),
             self.events.clone(),
             self.broker.as_ref().map(mcp_cli::Broker::environment),
@@ -107,18 +127,15 @@ impl Session {
 
     pub fn configure(&mut self, p: &Value) -> Result<Value> {
         let mut log = self.idle()?;
-        let req: v2::SetSessionConfigOptionRequest = serde_json::from_value(p.clone())?;
+        let req: v2::SetSessionConfigOptionRequest = serde::Deserialize::deserialize(p)?;
         let v2::SessionConfigOptionValue::Id { value } = req.value else {
             bail!("expected id value")
         };
-        let mut config = log.config.clone();
-        self.settings.set(&mut config, &req.config_id.0, &value.0)?;
+        let config = self
+            .settings
+            .select(&log.config, &req.config_id.0, &value.0)?;
         if config.model != log.config.model {
-            let model = self.settings.model(&config)?;
-            let active = log.active.iter().map(|&i| log.records[i].input());
-            for item in active.chain(log.queue.iter().map(|p| &p.item)) {
-                media::check_model(model, item)?;
-            }
+            check_media(&log, self.settings.model(&config)?, &log.queue)?;
         }
         log.append(Record::Config { config })?;
         let options = self.settings.options(&log.config);
@@ -134,12 +151,7 @@ impl Session {
             self.events.rewind,
             "client did not advertise rewind support"
         );
-        let mut log = self.idle()?;
-        let turn = log.records[log.cursor(cursor)?].turn().unwrap();
-        log.append(Record::Rewind {
-            turn,
-            cursor_id: cursor.into(),
-        })?;
+        self.idle()?.rewind(cursor)?;
         self.events
             .update(json!({"sessionUpdate":"session_rewound","cursorId":cursor}));
         Ok(())

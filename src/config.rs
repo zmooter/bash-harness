@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Model {
     pub id: String,
     pub context_window: usize,
@@ -62,6 +62,62 @@ fn size(name: &str, default: usize) -> Result<usize> {
     Ok(n)
 }
 
+fn load_models() -> Result<Vec<Model>> {
+    let models: Vec<Model> = serde_json::from_str(
+        &env::var("AGENT_MODELS").context("set AGENT_MODELS to a JSON list of models")?,
+    )
+    .context("invalid AGENT_MODELS")?;
+    let mut ids = HashSet::new();
+    for m in &models {
+        ensure!(
+            !m.id.trim().is_empty() && ids.insert(&m.id),
+            "empty or duplicate model ID: {:?}",
+            m.id
+        );
+        ensure!(
+            m.context_window > 0,
+            "context_window must be positive for {}",
+            m.id
+        );
+        let mut efforts = HashSet::new();
+        ensure!(
+            !m.efforts.is_empty()
+                && m.efforts
+                    .iter()
+                    .all(|e| !e.trim().is_empty() && efforts.insert(e)),
+            "invalid or duplicate reasoning effort for {}",
+            m.id
+        );
+        if let Some(default) = &m.default_effort {
+            ensure!(
+                m.efforts.contains(default),
+                "default_effort {default:?} must be in efforts for {}",
+                m.id
+            );
+        }
+        ensure!(
+            m.modalities
+                .iter()
+                .all(|s| matches!(s.as_str(), "image" | "audio" | "video")),
+            "unknown media modality"
+        );
+    }
+    Ok(models)
+}
+
+fn endpoint() -> Result<String> {
+    let base = env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
+    let mut url = reqwest::Url::parse(&base).context("invalid OPENAI_BASE_URL")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "OPENAI_BASE_URL must be HTTP(S)"
+    );
+    let path = url.path().trim_end_matches('/');
+    let root = if path.is_empty() { "/v1" } else { path };
+    url.set_path(&format!("{root}/responses"));
+    Ok(url.into())
+}
+
 impl Settings {
     pub fn load() -> Result<Self> {
         let root = match env::var_os("AGENT_STATE_DIR") {
@@ -75,50 +131,10 @@ impl Settings {
                 .mode(0o700)
                 .create(root.join(dir))?;
         }
-        let models: Vec<Model> = serde_json::from_str(
-            &env::var("AGENT_MODELS").context("set AGENT_MODELS to a JSON list of models")?,
-        )
-        .context("invalid AGENT_MODELS")?;
-        let mut ids = HashSet::new();
-        for m in &models {
-            ensure!(
-                !m.id.is_empty() && ids.insert(&m.id) && m.context_window > 0,
-                "invalid or duplicate model"
-            );
-            let mut efforts = HashSet::new();
-            ensure!(
-                !m.efforts.is_empty()
-                    && m.efforts
-                        .iter()
-                        .all(|e| !e.trim().is_empty() && efforts.insert(e)),
-                "invalid or duplicate reasoning effort for {}",
-                m.id
-            );
-            if let Some(default) = &m.default_effort {
-                ensure!(
-                    m.efforts.contains(default),
-                    "default_effort {default:?} must be in efforts for {}",
-                    m.id
-                );
-            }
-            ensure!(
-                m.modalities
-                    .iter()
-                    .all(|s| matches!(s.as_str(), "image" | "audio" | "video")),
-                "unknown media modality"
-            );
-        }
+        let models = load_models()?;
         let first = models.first().context("AGENT_MODELS cannot be empty")?;
         let model = first.id.clone();
         let effort = first.default_effort().to_owned();
-        let base =
-            env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
-        let base = base.trim_end_matches('/');
-        let path = if reqwest::Url::parse(base)?.path() == "/" {
-            "/v1/responses"
-        } else {
-            "/responses"
-        };
         let global_instructions = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -142,43 +158,56 @@ impl Settings {
             models,
             default: Config { model, effort },
             media_bytes: size("AGENT_MEDIA_BYTES", 20 * 1024 * 1024)?,
-            endpoint: format!("{base}{path}"),
+            endpoint: endpoint()?,
             api_key: env::var("OPENAI_API_KEY").ok().filter(|s| !s.is_empty()),
             http: reqwest::Client::builder().build()?,
         })
     }
 
-    pub fn model(&self, config: &Config) -> Result<&Model> {
+    fn lookup(&self, id: &str) -> Result<&Model> {
         self.models
             .iter()
-            .find(|m| m.id == config.model)
-            .context("session model not in AGENT_MODELS")
+            .find(|m| m.id == id)
+            .with_context(|| format!("model {id:?} not in AGENT_MODELS"))
     }
 
-    pub fn set(&self, config: &mut Config, id: &str, value: &str) -> Result<()> {
+    // A saved selection can outlive its model or effort. Don't start a
+    // queued turn until both are usable again.
+    pub fn model(&self, config: &Config) -> Result<&Model> {
+        let model = self.lookup(&config.model)?;
+        ensure!(
+            model.efforts.contains(&config.effort),
+            "effort {:?} not supported by {}",
+            config.effort,
+            model.id
+        );
+        Ok(model)
+    }
+
+    pub fn select(&self, current: &Config, id: &str, value: &str) -> Result<Config> {
+        let mut config = current.clone();
         match id {
             "model" => {
-                let model = self
-                    .models
-                    .iter()
-                    .find(|m| m.id == value)
-                    .context("unknown model")?;
+                let model = self.lookup(value)?;
                 config.model = value.into();
                 if !model.efforts.contains(&config.effort) {
                     config.effort = model.default_effort().to_owned();
                 }
             }
-            "effort" if self.model(config)?.efforts.iter().any(|e| e == value) => {
+            "effort" => {
                 config.effort = value.into();
+                self.model(&config)?;
             }
-            _ => anyhow::bail!("unknown option or unsupported value: {id}={value}"),
+            _ => anyhow::bail!("unknown option: {id}"),
         }
-        Ok(())
+        Ok(config)
     }
 
     pub fn options(&self, config: &Config) -> Value {
         let option = |v: &str| json!({"value":v,"name":v});
-        let efforts = self.model(config).map_or(&[][..], |m| m.efforts.as_slice());
+        let efforts = self
+            .lookup(&config.model)
+            .map_or(&[][..], |m| m.efforts.as_slice());
         json!([
             {"configId":"model","name":"Model","category":"model","type":"select","currentValue":config.model,
              "options":self.models.iter().map(|m| option(&m.id)).collect::<Vec<_>>()},

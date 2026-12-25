@@ -30,9 +30,10 @@ pub struct Events {
 
 impl Events {
     pub fn update(&self, update: Value) {
-        send(
-            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":self.sid,"update":update}}),
-        );
+        let mut msg =
+            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":self.sid}});
+        msg["params"]["update"] = update;
+        send(msg);
     }
 
     pub fn notice(&self, message: &str) {
@@ -51,9 +52,9 @@ impl Events {
     }
 
     pub fn user(&self, message_id: &str, cursor: Option<&str>, content: Vec<Value>) {
-        self.update(
-            json!({"sessionUpdate":"user_message","messageId":message_id,"content":content}),
-        );
+        let mut message = json!({"sessionUpdate":"user_message","messageId":message_id});
+        message["content"] = Value::Array(content);
+        self.update(message);
         if self.cursors
             && let Some(cursor_id) = cursor
         {

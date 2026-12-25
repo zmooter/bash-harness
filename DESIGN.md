@@ -1,51 +1,55 @@
 # Design
 
-Give the model one tool, **Bash**. Linux already provides file operations, search, scripting and process management. The harness handles only what requires a connection to the model or client: ACP, the Responses turn loop, context management and media. Isolation and multi-agent orchestration belong outside the server. See the [README](README.md) for the wire examples and runtime settings.
+Give the model one tool, **Bash**. Linux already handles files, search, scripting and processes. The server connects a client to a model, persists their conversation and manages context and media. Isolation and multi-agent orchestration belong outside it. See the [README](README.md) for setup and wire examples.
 
-## One session, one foreground turn
+## One foreground turn
 
-The server polls ACP input and the foreground turn on the same Tokio thread. Blocking stdin reads run on a separate thread. The session owns the locked ledger, optional MCP broker and optional turn worker. The turn future stays alive between polls; receiving a client request must not drop a running process or model stream. Never hold a ledger borrow across an await.
+`main` polls ACP input and the turn on a single Tokio thread. Only the blocking stdin reader needs its own thread. A `Session` owns the locked ledger, optional MCP broker and optional `Worker`. The worker owns the turn future: if a client request wins `select!`, the running command or model stream must survive the poll. Never hold a ledger borrow across an await.
 
-A prompt starts a turn or joins a durable FIFO. The server records the user message before requesting a model response. Inserting a queued message consumes the queue entry with the same message ID. Duplicate detection covers queued prompts and retained conversation history, including compacted messages. Cancellation ends the foreground turn and proceeds to the next entry. Closing cancels the turn but leaves the queue for resume.
+A prompt starts a turn or joins a durable FIFO. A retry matches the idempotency key against the queue and retained history, including compacted messages. Validate the model, effort and prompt attachments before insertion. The user item itself consumes the matching queue entry, so a crash cannot separate those two writes. Cancelling advances the queue; closing leaves it for resume.
 
-The worker repeats this sequence:
+A turn repeats the following until the model stops or the client cancels:
 
-1. Build the request from the saved prefix and active ledger items. Send `store: false`, stream events and request `reasoning.encrypted_content`. There is no provider-side session to restore.
-2. Stream text and thought deltas to ACP. Record the completed response in provider order, including opaque reasoning items. A response without calls ends the turn.
-3. Execute calls serially. Announce the tool and its linked terminal before sending terminal output. Even skipped calls get matching results. Only after the entire batch is recorded can a compaction commit.
-4. At turn end, persist the stop reason and usage before announcing idle.
+1. Build a Responses request from the saved prefix and active items. Use `store: false` and request `reasoning.encrypted_content`; there is no provider session to restore.
+2. Stream text and thought deltas to ACP. Record the completed response in provider order, including opaque reasoning. A response without calls ends the turn.
+3. Run calls serially. Announce each tool and linked terminal before terminal output. Record a result for every call, including skipped ones. Commit compaction only after the whole batch is recorded.
+
+Persist the stop reason and usage before announcing idle. A failed ledger write instead closes the session for recovery. Never seal an incomplete batch with a normal turn end.
 
 ## One transcript, two views
 
-`$AGENT_STATE_DIR/sessions/<id>.jsonl` is the source of truth. New ledgers are published atomically. Normal writes append a record and sync it before updating the in-memory view. Opening a session folds records using the same transitions as live writes.
+`$AGENT_STATE_DIR/sessions/<id>.jsonl` is authoritative. Publish new ledgers atomically. Append and sync each record before applying it in memory. Opening a session folds records through the same transitions as live writes.
 
 | Record | Effect |
 | --- | --- |
-| `meta` | Fix the working directory, initial configuration, harness instructions, step 1 guidance, tool schema and prompt cache key. |
-| `config`, `title` | Update session settings independently of conversation history. |
-| `queued` | Persist an accepted prompt that has not started. |
-| `item` | Wrap a Responses item with turn, step, ACP identifiers, request usage or a step end. |
-| `compact` | Keep steps through `compact_after` and append a handoff in place of the discarded tail. |
+| `meta` | Set the working directory, initial configuration and frozen prompt prefix. |
+| `config`, `title` | Update settings independently of the conversation. |
+| `queued` | Accept a prompt for later insertion. |
+| `item` | Record a Responses item with turn, step and any ACP identifiers, request usage or step boundary. |
+| `compact` | Keep steps through `compact_after` and replace the active tail with a handoff. |
 | `rewind` | Remove turns starting at a user cursor from both views. |
-| `turn_end` | Mark a finished turn. |
+| `turn_end` | End a turn at its last complete step, dropping any unfinished tail from both views. |
 
-**ACP history** retains the conversation across compactions. Replay reconstructs messages, tools, terminal output and compaction summaries, but advertises only active cursors. Spill logs are not required for replay. **Model input** contains only the active items and handoffs. Both views index the same records; neither edits previously recorded messages.
+Both views index the same records. **ACP history** retains compacted messages, tools, terminal output and compaction summaries. Replay does not need spill logs. **Model input** contains only active items and handoffs.
 
-A cursor is anchored immediately before a user message. Compaction expires cursors in the discarded tail. Rewind appends a record; it never rolls back files or recycles step numbers. Fork copies the ledger prefix before a cursor (or through the end), excluding queue entries. It gets a fresh `scratch/<id>/` and can change working directory without changing the original instructions or cache key.
+Cursors point immediately before user messages. Only active cursors are advertised; a cut expires those in the discarded tail. Rewind appends a record without rolling back files or recycling step numbers. Fork copies the ledger prefix before a cursor (or through the end), excluding queue entries. It gets fresh scratch and can change directories without changing the prefix sent to the model.
+
+**Recovery:** A record needs its final newline. Reject corrupt complete lines rather than silently deleting them. Trim an unterminated final line and append a cancelled `turn_end` for an interrupted turn. Both views discard the unfinished step; its records and step number remain in the ledger. This preserves interleaved queue and title records without rewriting the transcript. Step boundaries do not depend on provider usage. Report repairs as live notices. Never rerun commands: they may already have changed the workspace.
 
 ## Stable model input
 
-Preserve the exact prefix for provider caching and encrypted reasoning. Snapshot the harness instructions and Bash schema once, not on every request. Save rendered `AGENTS.md` guidance separately in `meta`. Prepend it only to the model's copy of the step 1 user prompt, not to the first item of every request. Compaction estimates use the same projection. A handoff replacing step 1 does not inherit the guidance.
+Keep the prompt byte-stable for provider caching and encrypted reasoning:
 
-Store the rendered context footer separately from the original message and send it as a standalone `user` message after every completed step: the user prompt, final response, last tool result or handoff. It does not create a step or appear in ACP terminal output. Never reformat an old footer on resume.
+- Freeze the instructions, Bash schema and cache key in `meta`. Save rendered `AGENTS.md` guidance separately. Prepend it only to the model's copy of the step 1 prompt, not to whatever item comes first. A handoff replacing step 1 does not inherit guidance.
+- Store the rendered meter as `footer` on the last record of a step: prompt, final response, last tool result or handoff. Send it as a standalone `user` message. It neither creates a step nor appears in ACP terminal output. Do not reformat old meters on resume.
 
-Store the model and `usage.input_tokens` on the first response item when reported. This measures everything **before** that item, not the response or the subsequent tool results. Derive `last_ctx` from the latest measurement in history, starting at zero. Compaction preserves that history, so a handoff shows the pre-compaction measurement. Rewind removes measurements along with the discarded turns. Missing usage leaves the meter unchanged. Only measured counts produce ACP usage updates.
+The context meter and the compaction check answer different questions:
 
-For the 10% compaction headroom check, start with the closest matching measurement at or before the cut. The first discarded item may measure the retained prefix exactly. Estimate only the remaining items and the handoff, allowing four bytes per token for visible text, eight tokens per item and 2,048 per attachment. Skip transport metadata and encrypted reasoning. Without a measurement, include the saved instructions and tool schema. The handoff takes the producing response's step number. Even `compact_after: 0` leaves the fixed prefix intact.
+- **What was last measured?** Save the model and `usage.input_tokens` on the first response item. The count measures everything *before* that item. Derive `last_ctx` from the latest measurement in history, starting at zero. Missing usage leaves it unchanged. Compaction preserves measurements; rewind removes them with the discarded turns. Only measured counts produce ACP usage updates.
+- **Will a cut leave 10% headroom?** Start with the closest matching model measurement at or before the cut. The first discarded item can measure the retained prefix exactly. Estimate only the uncovered items and handoff: four visible bytes per token, eight tokens per item, 2,048 per attachment. Use the same guidance projection as the real request. Skip transport metadata and encrypted reasoning. Without a measurement, count the frozen instructions and tool schema too. Even `compact_after: 0` retains them. The handoff takes its producing response's step number.
 
 ## Process and storage boundaries
 
-- **Bash:** One process group and one combined output pipe per call. On cancellation or timeout, send `SIGTERM` then `SIGKILL`. On normal exit, allow up to 200 ms for inherited writers to close the pipe. Never compact a partial read. Keep the rolling tail independent of the capped raw log in `spills/`.
-- **Media:** Both prompt attachments and files from the per-call drop directory use `media/<sha256>.<ext>`. The ledger stores `media://` references, not base64. Load bytes only when building provider requests or replaying user content. Forks share blobs.
-- **MCP:** The session broker listens on a private Unix socket. The short-lived `mcp` CLI talks to it; `rmcp` owns the provider connections. Server definitions, instructions and schemas are not injected into the prompt or persisted as configuration. Discovery and results travel through ordinary Bash output.
-- **Recovery:** Repair a torn final line and close interrupted turns as cancelled. The last record of each complete step carries a `StepEnd` marker, independent of provider usage. Discard unfinished work after that boundary without replaying commands or losing interleaved queue and title records. Report repairs to the client as live notices. A command may already have changed the workspace.
+- **Bash:** One process group and one combined pipe per call. On cancellation or timeout send `SIGTERM`, then `SIGKILL`. After normal exit allow 200 ms for inherited writers to close the pipe. Never compact a partial read. Keep the rolling tail independent of the capped raw log in `spills/`. Logging is best-effort: a spill failure must not interrupt the command or mask its result.
+- **Media:** Prompt attachments and per-call files share `media/<sha256>.<ext>` across forks. Store `media://` references in the ledger, not base64. Load bytes for provider requests and ACP user messages.
+- **MCP:** A session broker listens on a private Unix socket. `rmcp` manages connections. The broker selects the requested JSON and the short-lived `mcp` CLI copies it to Bash. Server definitions, instructions and schemas are neither injected into the prompt nor saved as session configuration.

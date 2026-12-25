@@ -124,41 +124,48 @@ impl Router {
     async fn route(&self, request: Request) -> Result<(u8, Vec<u8>)> {
         let body = match request {
             Request::List => to_vec(&self.servers.keys().collect::<Vec<_>>())?,
-            Request::Tools(name) => {
+            Request::Tools { server, describe } => {
                 let tools = self
-                    .connection(&name)
+                    .connection(&server)
                     .await?
                     .service
                     .list_all_tools()
                     .await?;
-                let summaries = tools
-                    .into_iter()
-                    .map(|t| json!({"name":t.name,"description":t.description}))
-                    .collect::<Vec<_>>();
-                to_vec(&summaries)?
+                if let Some(name) = describe {
+                    let tool = tools
+                        .iter()
+                        .find(|t| t.name == name)
+                        .context("unknown MCP tool")?;
+                    to_vec(tool)?
+                } else {
+                    let summaries = tools
+                        .into_iter()
+                        .map(|t| json!({"name":t.name,"description":t.description}))
+                        .collect::<Vec<_>>();
+                    to_vec(&summaries)?
+                }
             }
-            Request::Describe(name, tool) => {
-                let tools = self
-                    .connection(&name)
-                    .await?
-                    .service
-                    .list_all_tools()
-                    .await?;
-                let found = tools
-                    .into_iter()
-                    .find(|t| t.name == tool)
-                    .context("unknown MCP tool")?;
-                to_vec(&found)?
-            }
-            Request::Call(name, tool, arguments) => {
+            Request::Call {
+                server,
+                tool,
+                arguments,
+                full,
+            } => {
                 let params = CallToolRequestParams::new(tool).with_arguments(arguments);
                 let result = self
-                    .connection(&name)
+                    .connection(&server)
                     .await?
                     .service
                     .call_tool(params)
                     .await?;
-                return Ok((u8::from(result.is_error == Some(true)), to_vec(&result)?));
+                let body = if full {
+                    to_vec(&result)?
+                } else if let Some(data) = result.structured_content.filter(|v| !v.is_null()) {
+                    to_vec(&data)?
+                } else {
+                    to_vec(&result.content)?
+                };
+                return Ok((u8::from(result.is_error == Some(true)), body));
             }
         };
         Ok((0, body))

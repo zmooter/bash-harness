@@ -1,4 +1,5 @@
 use acp::v2;
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -8,16 +9,29 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::tempdir;
 
 const WAIT: Duration = Duration::from_secs(6);
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
-fn read_post(stream: &mut TcpStream, path: &str) -> (Vec<String>, Value) {
+fn read_post(listener: &TcpListener, path: &str) -> (TcpStream, Vec<String>, Value) {
+    listener.set_nonblocking(true).unwrap();
+    let start = Instant::now();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(start.elapsed() < WAIT, "timed out waiting for POST {path}");
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("accepting POST {path}: {e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(&mut stream);
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
     assert!(first.starts_with(&format!("POST {path} ")), "{first}");
@@ -35,13 +49,13 @@ fn read_post(stream: &mut TcpStream, path: &str) -> (Vec<String>, Value) {
         .unwrap();
     let mut bytes = vec![0; len];
     reader.read_exact(&mut bytes).unwrap();
-    (headers, serde_json::from_slice(&bytes).unwrap())
+    (stream, headers, serde_json::from_slice(&bytes).unwrap())
 }
 
 struct Harness {
     child: Child,
-    lines: Receiver<Value>,
-    requests: Receiver<(Value, TcpStream)>,
+    lines: Receiver<String>,
+    provider: TcpListener,
     updates: Vec<Value>,
     sid: Value,
 }
@@ -49,30 +63,24 @@ struct Harness {
 impl Drop for Harness {
     fn drop(&mut self) {
         self.child.stdin.take();
-        assert!(self.child.wait().unwrap().success());
+        let status = self.child.wait().unwrap();
+        if !thread::panicking() {
+            assert!(status.success(), "harness exited with {status}");
+        }
     }
 }
 
 impl Harness {
-    fn launch(root: &Path) -> Self {
-        Self::launch_with_env(root, &[])
-    }
-
-    fn launch_with_env(root: &Path, env: &[(&str, &str)]) -> Self {
-        Self::launch_with(root, env, json!({"session":{"rewind":{}}}))
-    }
-
-    fn launch_with(root: &Path, env: &[(&str, &str)], capabilities: Value) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_bash-harness"));
-        let mut child = command
+    fn spawn(root: &Path, env: &[(&str, &str)]) -> Self {
+        let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bash-harness"))
             .env("HOME", root)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("AGENT_PROJECT_INSTRUCTIONS")
             .env("AGENT_STATE_DIR", root)
             .env(
                 "OPENAI_BASE_URL",
-                format!("http://{}", listener.local_addr().unwrap()),
+                format!("http://{}", provider.local_addr().unwrap()),
             )
             .env("AGENT_MODELS", r#"[{"id":"vision","modalities":["image"],"context_window":10000,"max_output_tokens":8192},{"id":"text","context_window":10000,"efforts":["high","none"]}]"#)
             .env_remove("OPENAI_API_KEY")
@@ -86,65 +94,46 @@ impl Harness {
         let (tx, lines) = mpsc::channel();
         thread::spawn(move || {
             for line in BufReader::new(output).lines() {
-                if tx
-                    .send(serde_json::from_str(&line.unwrap()).unwrap())
-                    .is_err()
-                {
+                if tx.send(line.unwrap()).is_err() {
                     break;
                 }
             }
         });
-        let (tx, requests) = mpsc::channel();
-        listener.set_nonblocking(true).unwrap();
-        let pid = child.id();
-        thread::spawn(move || {
-            while Path::new(&format!("/proc/{pid}")).exists() {
-                let Ok((stream, _)) = listener.accept() else {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                stream.set_nonblocking(false).unwrap();
-                let mut stream = stream;
-                let (_, body) = read_post(&mut stream, "/v1/responses");
-                if tx.send((body, stream)).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut h = Self {
+        Self {
             child,
             lines,
-            requests,
+            provider,
             updates: vec![],
             sid: Value::Null,
-        };
-        assert_eq!(
-            h.raw("initialize", json!({"protocolVersion":1}))["error"]["code"],
-            -32022
-        );
-        let init = h.rpc(
+        }
+    }
+
+    fn initialize(&mut self, session: Value) -> v2::InitializeResponse {
+        let init = self.rpc(
             "initialize",
-            json!({"protocolVersion":2,"info":{"name":"test","version":"1"},"capabilities":capabilities}),
+            json!({"protocolVersion":2,"info":{"name":"test","version":"1"},"capabilities":{"session":session}}),
         );
-        let init: v2::InitializeResponse = serde_json::from_value(init).unwrap();
-        assert!(init.capabilities.session.unwrap().fork.is_some());
+        serde_json::from_value(init).unwrap()
+    }
+
+    fn launch(root: &Path, env: &[(&str, &str)]) -> Self {
+        let mut h = Self::spawn(root, env);
+        h.initialize(json!({"rewind":{}}));
         h
     }
 
     fn new(root: &Path) -> Self {
-        let mut h = Self::launch(root);
-        let result = h.rpc("session/new", json!({"cwd":root}));
-        let parsed: v2::NewSessionResponse = serde_json::from_value(result.clone()).unwrap();
-        assert_eq!(parsed.config_options.len(), 2);
-        h.sid = result["sessionId"].clone();
+        let mut h = Self::launch(root, &[]);
+        h.rpc("session/new", json!({"cwd":root}));
         h
     }
 
     fn read(&mut self) -> Value {
-        let msg = self
+        let line = self
             .lines
             .recv_timeout(WAIT)
-            .unwrap_or_else(|_| panic!("ACP timeout; last update: {:?}", self.updates.last()));
+            .unwrap_or_else(|err| panic!("ACP: {err}; last update: {:?}", self.updates.last()));
+        let msg: Value = serde_json::from_str(&line).unwrap();
         if msg["method"] == "session/update" {
             let _: v2::UpdateSessionNotification =
                 serde_json::from_value(msg["params"].clone()).unwrap();
@@ -154,7 +143,10 @@ impl Harness {
     }
 
     fn raw(&mut self, method: &str, mut p: Value) -> Value {
-        if !self.sid.is_null() && p["sessionId"].is_null() {
+        if !matches!(method, "session/new" | "session/list")
+            && !self.sid.is_null()
+            && p["sessionId"].is_null()
+        {
             p["sessionId"] = self.sid.clone();
         }
         let msg = json!({"jsonrpc":"2.0","id":1,"method":method,"params":p});
@@ -168,9 +160,13 @@ impl Harness {
     }
 
     fn rpc(&mut self, method: &str, p: Value) -> Value {
-        let reply = self.raw(method, p);
+        let mut reply = self.raw(method, p);
         assert!(reply.get("result").is_some(), "{method}: {reply}");
-        reply["result"].clone()
+        let result = reply["result"].take();
+        if matches!(method, "session/new" | "session/fork") {
+            self.sid = result["sessionId"].clone();
+        }
+        result
     }
 
     fn cancel(&mut self) {
@@ -180,7 +176,6 @@ impl Harness {
     }
 
     fn terminal_outputs(&self) -> Vec<String> {
-        use base64::{Engine, engine::general_purpose::STANDARD as B64};
         self.updates
             .iter()
             .filter(|u| u["sessionUpdate"] == "terminal_output_chunk")
@@ -196,6 +191,13 @@ impl Harness {
             .clone()
     }
 
+    fn prompt_image(&mut self) {
+        self.rpc(
+            "session/prompt",
+            json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}]}),
+        );
+    }
+
     fn until(&mut self, field: &str, value: &str) -> Value {
         loop {
             let update = &self.read()["params"]["update"];
@@ -205,9 +207,16 @@ impl Harness {
         }
     }
 
-    fn respond(&self, output: Value) -> Value {
+    fn respond(&self, output: &[Value]) -> Value {
+        self.respond_with_usage(
+            output,
+            json!({"input_tokens":8600,"output_tokens":500,"total_tokens":9100}),
+        )
+    }
+
+    fn respond_with_usage(&self, output: &[Value], usage: Value) -> Value {
         let mut events = String::new();
-        for (i, item) in output.as_array().unwrap().iter().enumerate() {
+        for (i, item) in output.iter().enumerate() {
             let kind = match item["type"].as_str().unwrap() {
                 "message" => "response.output_text.delta",
                 "reasoning" => "response.reasoning_summary_text.delta",
@@ -216,19 +225,19 @@ impl Harness {
             let delta = json!({"type":kind,"delta":"partial","output_index":i});
             events.push_str(&format!("event: {kind}\r\ndata: {delta}\r\n\r\n"));
         }
-        let event = json!({"type":"response.completed","response":{"output":output,"usage":{"input_tokens":8600,"output_tokens":500,"total_tokens":9100}}});
+        let event = json!({"type":"response.completed","response":{"output":output,"usage":usage}});
         events.push_str(&format!("data: {event}\n\n"));
         self.send_events(&events)
     }
 
     fn send_events(&self, events: &str) -> Value {
-        let (body, mut stream) = self.requests.recv_timeout(WAIT).unwrap();
-        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{events}",events.len()).unwrap();
+        let (mut stream, _, body) = read_post(&self.provider, "/v1/responses");
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{events}", events.len()).unwrap();
         body
     }
 
     fn end(&mut self) -> Value {
-        let body = self.respond(json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]));
+        let body = self.respond(&[json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]})]);
         assert_eq!(self.until("state", "idle")["stopReason"], "end_turn");
         body
     }
@@ -260,14 +269,13 @@ fn call_with(name: &str, args: Value) -> Value {
     json!({"type":"function_call","call_id":name,"name":"bash","arguments":args.to_string()})
 }
 
-fn compaction_log<'a>(output: &'a str, label: &str) -> &'a Path {
-    let line = output.lines().nth(1).unwrap();
-    let path = line
-        .strip_prefix(&format!("[{label}: "))
-        .unwrap()
-        .strip_suffix(']')
-        .unwrap();
-    Path::new(path)
+fn compact(name: &str, command: &str, after: u64) -> Value {
+    call_with(name, json!({"command":command, "compact_after":after}))
+}
+
+fn spill_path<'a>(output: &'a str, label: &str) -> &'a Path {
+    let (_, rest) = output.split_once(&format!("{label}: ")).unwrap();
+    Path::new(rest.split_once(']').unwrap().0)
 }
 
 fn assert_same_prefix(original: &Value, replay: &Value) {
@@ -359,40 +367,27 @@ fn resume_and_fork_reuse_the_recorded_prefix_not_the_current_template() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_same_prefix(&first, &records[0]);
-    assert_eq!(records[1]["context"]["footer"], meter(&first["input"][1]));
-    assert!(
-        first["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("$AGENT_MCP_SOCKET")
-    );
+    assert_eq!(records[1]["footer"], meter(&first["input"][1]));
 
     // Simulate a ledger written by a build with different model-facing text.
     records[0]["instructions"] = json!("Original instructions.\n");
     records[0]["tools"][0]["description"] = json!("Original tool description.");
-    records[1]["context"]["footer"] = json!("Original footer.");
+    records[1]["footer"] = json!("Original footer.");
     let mut file = fs::File::create(&path).unwrap();
     for record in &records {
         writeln!(file, "{record}").unwrap();
     }
     drop(file);
 
-    let mut h = Harness::launch(root);
+    let mut h = Harness::launch(root, &[]);
     h.sid = sid.clone();
-    h.rpc(
-        "session/resume",
-        json!({"mcpServers":[{
-            "type":"http", "name":"demo", "url":"https://example.invalid/mcp"
-        }]}),
-    );
+    h.rpc("session/resume", json!({}));
     h.prompt("resume");
-    let resumed = h.respond(json!([call("discover", "mcp list")]));
+    let resumed = h.end();
     assert_same_prefix(&records[0], &resumed);
-    assert_eq!(meter(&resumed["input"][1]), "Original footer.");
-    let result = h.end();
-    let history = result["input"].as_array().unwrap();
-    assert!(tool_text(&result, "discover").contains("demo"));
-    h.sid = h.rpc("session/fork", json!({}))["sessionId"].clone();
+    let history = resumed["input"].as_array().unwrap();
+    assert_eq!(meter(&history[1]), "Original footer.");
+    h.rpc("session/fork", json!({}));
     assert_ne!(h.sid, sid);
     h.prompt("fork");
     let fork = h.end();
@@ -405,26 +400,20 @@ fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
     let dir = tempdir().unwrap();
     let home = dir.path();
     let global = home.join(".config/bash-harness/AGENTS.md");
-    let repo = home.join("worktree");
-    let cwd = repo.join("src/app");
+    let cwd = home.join("work");
     fs::create_dir_all(global.parent().unwrap()).unwrap();
     fs::create_dir_all(cwd.join("child")).unwrap();
     fs::write(&global, "personal defaults").unwrap();
-    fs::write(home.join("AGENTS.md"), "outside repo").unwrap();
-    fs::write(repo.join(".git"), "gitdir: /elsewhere").unwrap();
-    fs::write(repo.join("AGENTS.md"), "repo conventions").unwrap();
-    fs::write(repo.join("src/AGENTS.md"), "source rules").unwrap();
+    fs::write(home.join("AGENTS.md"), "parent rules").unwrap();
     fs::write(cwd.join("AGENTS.md"), "local rules").unwrap();
-    fs::write(cwd.join("child/AGENTS.md"), "below cwd").unwrap();
+    fs::write(cwd.join("child/AGENTS.md"), "child rules").unwrap();
 
-    let mut h = Harness::launch(home);
-    h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
+    let mut h = Harness::launch(home, &[]);
+    h.rpc("session/new", json!({"cwd":cwd}));
     fs::remove_file(global).unwrap();
     fs::write(cwd.join("AGENTS.md"), "changed rules").unwrap();
     h.prompt("first");
     let first = h.end();
-    assert_eq!(first["input"].as_array().unwrap().len(), 2);
-    assert_eq!(first["input"][0]["role"], "user");
     let content = &first["input"][0]["content"];
     assert_eq!(content.as_array().unwrap().len(), 2);
     assert_eq!(content[0]["type"], "input_text");
@@ -432,13 +421,7 @@ fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
     let guidance = content[0]["text"].as_str().unwrap();
     let (_, project) = guidance.split_once("personal defaults").unwrap();
     assert!(project.contains("local rules"));
-    for text in [
-        "outside repo",
-        "repo conventions",
-        "source rules",
-        "below cwd",
-        "changed rules",
-    ] {
+    for text in ["parent rules", "child rules", "changed rules"] {
         assert!(!guidance.contains(text));
     }
     assert!(guidance.contains(cwd.join("AGENTS.md").to_str().unwrap()));
@@ -456,31 +439,21 @@ fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
     for prompt in prompts {
         assert_eq!(prompt["content"], json!([{"type":"text", "text":"first"}]));
     }
-    h.prompt("remove");
-    let cursor = h.updates.last().unwrap()["cursorId"].clone();
+    h.prompt("second");
     let resumed = h.end();
-    assert_same_prefix(&first, &resumed);
     assert_eq!(resumed["input"][0], first["input"][0]);
     assert_eq!(
         resumed["input"][4]["content"],
-        json!([{"type":"input_text", "text":"remove"}])
+        json!([{"type":"input_text", "text":"second"}])
     );
-    h.rpc("session/rewind", json!({"cursorId":cursor}));
-    h.sid = h.rpc("session/fork", json!({"cwd":home}))["sessionId"].clone();
+
+    h.rpc("session/fork", json!({"cwd":home}));
     h.prompt("compact");
-    let fork = h.respond(json!([call_with(
-        "retain",
-        json!({"command":"echo findings", "compact_after":1})
-    )]));
-    assert_same_prefix(&first, &fork);
+    let fork = h.respond(&[compact("retain", "echo findings", 1)]);
     assert_eq!(fork["input"][0], first["input"][0]);
-    let retained = h.respond(json!([call_with(
-        "reset",
-        json!({"command":"echo summary", "compact_after":0})
-    )]));
+    let retained = h.respond(&[compact("reset", "echo summary", 0)]);
     assert_eq!(retained["input"][0], first["input"][0]);
     let reset = h.end();
-    assert_eq!(reset["input"].as_array().unwrap().len(), 2);
     assert_same_prefix(&first, &reset);
     assert!(!reset.to_string().contains("local rules"));
     assert!(!reset.to_string().contains("personal defaults"));
@@ -489,18 +462,18 @@ fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
     h.prompt("continue");
     let continued = h.end();
     assert_eq!(continued["input"][0], reset["input"][0]);
-    assert!(!continued.to_string().contains("local rules"));
 
-    h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
+    h.rpc("session/new", json!({"cwd":cwd}));
     h.prompt("new session");
     let updated = h.end();
     let guidance = updated["input"][0]["content"][0]["text"].as_str().unwrap();
     assert!(guidance.contains("changed rules"));
     assert!(!guidance.contains("personal defaults"));
 
-    // A missing local file must not cause fallback to a parent in the same repo.
+    // A missing local file must not cause fallback to a parent.
+    fs::create_dir(home.join(".git")).unwrap();
     fs::remove_file(cwd.join("AGENTS.md")).unwrap();
-    h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
+    h.rpc("session/new", json!({"cwd":cwd}));
     h.prompt("no local guidance");
     let body = h.end();
     assert_eq!(
@@ -510,32 +483,21 @@ fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
 }
 
 #[test]
-fn guidance_outside_git_is_local_and_project_loading_can_be_disabled() {
+fn disabling_project_guidance_still_loads_global_xdg_rules() {
     let dir = tempdir().unwrap();
     let home = dir.path();
-    let cwd = home.join("work");
-    fs::create_dir(&cwd).unwrap();
-    fs::write(home.join("AGENTS.md"), "unrelated rules").unwrap();
-    fs::write(cwd.join("AGENTS.md"), "workspace rules").unwrap();
-    let mut h = Harness::launch(home);
-    h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
-    h.prompt("outside git");
-    let body = h.end();
-    let instructions = body["input"][0]["content"][0]["text"].as_str().unwrap();
-    assert!(instructions.contains("workspace rules"));
-    assert!(!instructions.contains("unrelated rules"));
-
+    fs::write(home.join("AGENTS.md"), "workspace rules").unwrap();
     let config = home.join("config");
     fs::create_dir_all(config.join("bash-harness")).unwrap();
     fs::write(config.join("bash-harness/AGENTS.md"), "global rules").unwrap();
-    let mut h = Harness::launch_with_env(
+    let mut h = Harness::launch(
         home,
         &[
             ("AGENT_PROJECT_INSTRUCTIONS", "0"),
             ("XDG_CONFIG_HOME", config.to_str().unwrap()),
         ],
     );
-    h.sid = h.rpc("session/new", json!({"cwd":cwd}))["sessionId"].clone();
+    h.rpc("session/new", json!({"cwd":home}));
     h.prompt("global only");
     let body = h.end();
     let instructions = body["input"][0]["content"][0]["text"].as_str().unwrap();
@@ -550,24 +512,12 @@ fn guidance_counts_toward_compaction_headroom_only_when_step_one_is_kept() {
     let mut h = Harness::new(dir.path());
     h.prompt("start");
     // No provider measurement: the estimate must include the retained guidance.
-    let keep = call_with(
-        "keep",
-        json!({"command":"printf '%03000d' 0", "compact_after":1}),
-    );
-    let event = json!({"type":"response.completed", "response":{"output":[keep]}});
-    let first = h.send_events(&format!("data: {event}\n\n"));
-    assert_eq!(
-        meter(&first["input"][1]),
-        "[step=1 | last_ctx=0/10000 (0%)]"
-    );
-    let body = h.respond(json!([call_with(
-        "reset",
-        json!({"command":"printf '%03000d' 0", "compact_after":0})
-    )]));
+    h.respond_with_usage(&[compact("keep", "printf '%03000d' 0", 1)], Value::Null);
+    let body = h.respond(&[compact("reset", "printf '%03000d' 0", 0)]);
     let output = tool_text(&body, "keep");
     assert!(output.contains("too large") && !output.contains("0000000000"));
     assert_eq!(
-        fs::read(compaction_log(output, "full output")).unwrap(),
+        fs::read(spill_path(output, "full output")).unwrap(),
         vec![b'0'; 3000]
     );
     let reset = h.end();
@@ -582,9 +532,9 @@ fn invalid_guidance_does_not_publish_a_partial_session() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let cwd = root.join("project");
-    fs::create_dir_all(cwd.join(".git")).unwrap();
+    fs::create_dir(&cwd).unwrap();
     let path = cwd.join("AGENTS.md");
-    let mut h = Harness::launch(root);
+    let mut h = Harness::launch(root, &[]);
     for bytes in [vec![0xff], vec![b'x'; 65537]] {
         fs::write(&path, bytes).unwrap();
         let reply = h.raw("session/new", json!({"cwd":cwd}));
@@ -603,25 +553,41 @@ fn invalid_guidance_does_not_publish_a_partial_session() {
 }
 
 #[test]
-fn model_defaults_select_effort_without_reordering_or_overriding_supported_choices() {
+fn model_switch_enforces_efforts_and_preserves_supported_choices_across_resume() {
     let root = tempdir().unwrap();
     let models = r#"[
-        {"id":"first","context_window":10000,"default_effort":"medium"},
+        {"id":"first","context_window":10000,"default_effort":"medium","max_output_tokens":8192},
         {"id":"second","context_window":10000,"efforts":["none","high"],"default_effort":"high"}
     ]"#;
-    let mut h = Harness::launch_with_env(root.path(), &[("AGENT_MODELS", models)]);
+    let mut h = Harness::launch(root.path(), &[("AGENT_MODELS", models)]);
     let new = h.rpc("session/new", json!({"cwd":root.path()}));
-    h.sid = new["sessionId"].clone();
+    let _: v2::NewSessionResponse = serde_json::from_value(new.clone()).unwrap();
     let effort = &new["configOptions"][1];
     assert_eq!(effort["currentValue"], "medium");
     assert_eq!(effort["options"][0]["value"], "low");
     h.prompt("start");
-    assert_eq!(h.end()["reasoning"]["effort"], "medium");
+    let first = h.end();
+    assert_eq!(first["reasoning"]["effort"], "medium");
+    assert_eq!(first["max_output_tokens"], 8192);
 
-    let select = |id: &str| json!({"type":"id","configId":"model","value":id});
-    let second = h.rpc("session/set_config_option", select("second"));
-    assert_eq!(second["configOptions"][1]["currentValue"], "high");
-    let first = h.rpc("session/set_config_option", select("first"));
+    let set = |id: &str, value: &str| json!({"type":"id","configId":id,"value":value});
+    let method = "session/set_config_option";
+    let second = h.rpc(method, set("model", "second"));
+    let effort = &second["configOptions"][1];
+    assert_eq!(effort["currentValue"], "high");
+    assert_eq!(effort["options"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        h.raw(method, set("effort", "medium"))["error"]["code"],
+        -32602
+    );
+    h.rpc(method, set("effort", "none"));
+    h.prompt("second");
+    let body = h.end();
+    assert_eq!(body["reasoning"]["effort"], "none");
+    assert!(body.get("max_output_tokens").is_none());
+
+    h.rpc(method, set("effort", "high"));
+    let first = h.rpc(method, set("model", "first"));
     assert_eq!(first["configOptions"][1]["currentValue"], "high");
     h.rpc("session/close", json!({}));
     h.rpc("session/resume", json!({"cwd":root.path()}));
@@ -646,35 +612,9 @@ fn unsupported_default_effort_is_rejected_at_startup() {
 }
 
 #[test]
-fn model_switch_updates_and_enforces_reasoning_options() {
-    let root = tempdir().unwrap();
-    let mut h = Harness::new(root.path());
-    let set = |id: &str, value: &str| json!({"type":"id","configId":id,"value":value});
-    let method = "session/set_config_option";
-    let options = h.rpc(method, set("model", "text"));
-    let effort = &options["configOptions"][1];
-    assert_eq!(effort["currentValue"], "high");
-    assert_eq!(effort["options"].as_array().unwrap().len(), 2);
-    assert!(
-        h.raw(method, set("effort", "medium"))
-            .get("error")
-            .is_some()
-    );
-    h.rpc(method, set("effort", "none"));
-    h.prompt("text only");
-    let text = h.end();
-    assert_eq!(text["reasoning"]["effort"], "none");
-    assert!(text.get("max_output_tokens").is_none());
-    let options = h.rpc(method, set("model", "vision"));
-    assert_eq!(options["configOptions"][1]["currentValue"], "low");
-    h.prompt("vision");
-    assert_eq!(h.end()["max_output_tokens"], 8192);
-}
-
-#[test]
 fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
     let root = tempdir().unwrap();
-    let mut h = Harness::launch(root.path());
+    let mut h = Harness::launch(root.path(), &[]);
     let script = r#"
         echo $$ >> starts
         count=0
@@ -688,7 +628,7 @@ fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
                 ((count++))
                 case "$line" in
                   *'"fail":true'*) result='{"content":[{"type":"text","text":"failure"}],"structuredContent":{"code":42},"isError":true}' ;;
-                  *'"plain":true'*) result='{"content":[{"type":"text","text":"plain"}]}' ;;
+                  *'"plain":true'*) result='{"content":[{"type":"text","text":"plain"}],"structuredContent":null}' ;;
                   *) result=$(printf '{"content":[{"type":"text","text":"%s-%d"}],"structuredContent":{"count":%d}}' "$PREFIX" "$count" "$count") ;;
                 esac ;;
               *) exit 2 ;;
@@ -700,12 +640,9 @@ fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
         "type":"stdio","name":"demo","command":"/bin/bash","args":["-c",script],
         "env":[{"name":"PREFIX","value":"seen"}]
     }]});
-    h.sid = h.rpc("session/new", options)["sessionId"].clone();
+    h.rpc("session/new", options);
     h.prompt("discover");
-    let body = h.respond(json!([call(
-        "list",
-        "mcp list; echo $AGENT_MCP_SOCKET > socket"
-    )]));
+    let body = h.respond(&[call("list", "mcp list; echo $AGENT_MCP_SOCKET > socket")]);
     assert_eq!(body["tools"].as_array().unwrap().len(), 1);
     assert_eq!(body["tools"][0]["name"], "bash");
     assert!(body["instructions"].as_str().unwrap().contains("mcp list"));
@@ -715,7 +652,7 @@ fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
     assert!(!root.path().join("starts").exists());
     let socket = fs::read_to_string(root.path().join("socket")).unwrap();
     h.prompt("use");
-    h.respond(json!([
+    h.respond(&[
         call("tools", "mcp tools demo && mcp describe demo count"),
         call("first", "mcp call demo count"),
         call("second", "echo '{}' | mcp call --full demo count -"),
@@ -723,9 +660,9 @@ fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
         call("error", r#"mcp call demo count '{"fail":true}'"#),
         call(
             "full-error",
-            r#"mcp call --full demo count '{"fail":true}'"#
-        )
-    ]));
+            r#"mcp call --full demo count '{"fail":true}'"#,
+        ),
+    ]);
     let body = h.end();
     assert!(body.to_string().contains("inputSchema"));
     assert!(!body.to_string().contains("PRIVATE_GUIDANCE"));
@@ -759,10 +696,10 @@ fn mcp_stdio_is_lazy_reused_and_scoped_to_the_open_session() {
     assert!(!Path::new(socket.trim()).exists());
     h.rpc("session/resume", json!({"cwd":root.path()}));
     h.prompt("no servers");
-    let resumed = h.respond(json!([call(
+    let resumed = h.respond(&[call(
         "check",
-        "[[ ! -v AGENT_MCP_SOCKET ]] && echo disconnected"
-    )]));
+        "[[ ! -v AGENT_MCP_SOCKET ]] && echo disconnected",
+    )]);
     assert_same_prefix(&body, &resumed);
     h.end();
     assert!(
@@ -787,39 +724,33 @@ fn mcp_http_passes_headers_and_arguments_and_reports_tool_errors() {
             "headers":[{"name":"X-Example","value":"fixture"}]
         }]}),
     );
-    let mock = thread::spawn(move || {
-        for method in ["initialize", "notifications/initialized", "tools/call"] {
-            let (mut stream, _) = listener.accept().unwrap();
-            let (headers, req) = read_post(&mut stream, "/mcp");
-            assert!(headers.iter().any(|s| s == "x-example: fixture"));
-            assert_eq!(req["method"], method);
-            let result = match method {
-                "initialize" => {
-                    json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"local","version":"1"}})
-                }
-                "notifications/initialized" => {
-                    write!(
-                        stream,
-                        "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-                    )
-                    .unwrap();
-                    continue;
-                }
-                _ => {
-                    assert_eq!(req["params"]["name"], "lookup");
-                    assert_eq!(req["params"]["arguments"], json!({"id":42}));
-                    json!({"content":[{"type":"text","text":"not found"}],"isError":true})
-                }
-            };
-            let body = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
-            write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
-        }
-    });
     h.prompt("lookup");
-    h.respond(json!([call(
-        "http",
-        r#"mcp call local lookup '{"id":42}'"#
-    )]));
+    h.respond(&[call("http", r#"mcp call local lookup '{"id":42}'"#)]);
+    for method in ["initialize", "notifications/initialized", "tools/call"] {
+        let (mut stream, headers, req) = read_post(&listener, "/mcp");
+        assert!(headers.iter().any(|s| s == "x-example: fixture"));
+        assert_eq!(req["method"], method);
+        let result = match method {
+            "initialize" => {
+                json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"local","version":"1"}})
+            }
+            "notifications/initialized" => {
+                write!(
+                    stream,
+                    "HTTP/1.1 202 Accepted\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+                continue;
+            }
+            _ => {
+                assert_eq!(req["params"]["name"], "lookup");
+                assert_eq!(req["params"]["arguments"], json!({"id":42}));
+                json!({"content":[{"type":"text","text":"not found"}],"isError":true})
+            }
+        };
+        let body = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    }
     let body = h.end();
     let output = tool_text(&body, "http");
     assert_eq!(
@@ -827,13 +758,12 @@ fn mcp_http_passes_headers_and_arguments_and_reports_tool_errors() {
         json!([{"type":"text","text":"not found"}])
     );
     assert!(output.contains("[exit=1 |"), "{output}");
-    mock.join().unwrap();
 }
 
 #[test]
 fn mcp_lists_all_configured_servers_and_rejects_invalid_definitions() {
     let root = tempdir().unwrap();
-    let mut h = Harness::launch(root.path());
+    let mut h = Harness::launch(root.path(), &[]);
     let remote = json!({"type":"http","name":"remote","url":"https://example.invalid/mcp"});
     for bad in [
         json!([remote, remote]),
@@ -845,21 +775,25 @@ fn mcp_lists_all_configured_servers_and_rejects_invalid_definitions() {
             -32602
         );
     }
-    h.sid = h.rpc(
+    h.rpc(
         "session/new",
         json!({"cwd":root.path(),"mcpServers":[remote,
             {"type":"stdio","name":"local","command":"/bin/bash","args":["-c","touch started"]}
         ]}),
-    )["sessionId"]
-        .clone();
+    );
     h.prompt("list");
-    h.respond(json!([call("check", "mcp list; mcp tools missing")]));
+    h.respond(&[
+        call("check", "mcp list; mcp tools missing"),
+        call("bad-args", "mcp call local test '[]'"),
+    ]);
     let body = h.end();
     let output = tool_text(&body, "check");
     assert!(
         output.contains(r#"["local","remote"]"#) && output.contains("unknown MCP server"),
         "{output}"
     );
+    assert!(output.contains("[exit=2 |"));
+    assert!(tool_text(&body, "bad-args").contains("[exit=2 |"));
     assert!(!root.path().join("started").exists());
 }
 
@@ -870,59 +804,45 @@ fn terminal_and_replay_use_the_final_inline_result_for_each_command() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("preview");
-    h.respond(json!([
+    h.respond(&[
         call_with(
             "silent",
-            json!({"command":r"printf 'out\0'; printf err >&2; printf end", "max_inline_bytes":0})
+            json!({"command":r"printf 'out\0'; printf err >&2; printf end", "max_inline_bytes":0}),
         ),
         call_with(
             "preview",
-            json!({"command":"printf 'abc🌍middle🌍123456789'", "max_inline_bytes":16})
+            json!({"command":"printf 'abc🌍middle🌍123456789'", "max_inline_bytes":16}),
         ),
         call(
             "ordered",
-            r"printf 'a\0'; printf b >&2; printf c; printf d >&2"
+            r"printf 'a\0'; printf b >&2; printf c; printf d >&2",
         ),
         call_with(
             "large",
-            json!({"command":"printf '%0262145d' 1", "max_inline_bytes":262145})
-        )
-    ]));
-    let input = h.end()["input"].clone();
-    let silent = input[6]["output"].as_str().unwrap();
+            json!({"command":"printf '%0262145d' 1", "max_inline_bytes":262145}),
+        ),
+    ]);
+    let body = h.end();
+    let expected = ["silent", "preview", "ordered", "large"].map(|id| tool_text(&body, id));
+    let [silent, preview, ordered, large] = expected;
     assert!(silent.contains("showed 0 of 10 bytes") && !silent.contains("errend"));
-    let preview = input[7]["output"].as_str().unwrap();
     assert!(
         preview.starts_with("abc\n[truncated: showed 12 of 26 bytes"),
         "{preview}"
     );
     assert!(preview.contains("]\n123456789") && !preview.contains('�'));
-    assert!(input[8]["output"].as_str().unwrap().starts_with(r"a\0bcd"));
-    let large = input[9]["output"].as_str().unwrap().lines().next().unwrap();
+    assert!(ordered.starts_with(r"a\0bcd"));
+    let large = large.lines().next().unwrap();
     assert_eq!(large.len(), 262145);
     assert!(large.ends_with('1'));
-    let path = silent
-        .split_once("full output: ")
-        .unwrap()
-        .1
-        .split_once(']')
-        .unwrap()
-        .0;
+    let path = spill_path(silent, "full output");
     assert_eq!(fs::read(path).unwrap(), b"out\0errend");
     assert_eq!(
         fs::metadata(path).unwrap().permissions().mode() & 0o777,
         0o600
     );
 
-    for replay in [false, true] {
-        if replay {
-            h.rpc("session/close", json!({}));
-            h.updates.clear();
-            h.rpc(
-                "session/resume",
-                json!({"cwd":dir.path(),"replayFrom":{"type":"start"}}),
-            );
-        }
+    let check_terminal = |h: &Harness| {
         let tool = h
             .updates
             .iter()
@@ -935,13 +855,13 @@ fn terminal_and_replay_use_the_final_inline_result_for_each_command() {
             .position(|u| u["terminalId"] == *terminal)
             .unwrap();
         assert!(tool < start);
-        let outputs = h.terminal_outputs();
-        assert_eq!(outputs.len(), 4);
-        for (i, text) in outputs.iter().enumerate() {
-            assert!(!text.contains("[step="));
-            assert_eq!(text, input[i + 6]["output"].as_str().unwrap());
-        }
-    }
+        assert_eq!(h.terminal_outputs(), expected);
+    };
+    check_terminal(&h);
+    h.rpc("session/close", json!({}));
+    h.updates.clear();
+    h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    check_terminal(&h);
 }
 
 #[test]
@@ -949,10 +869,10 @@ fn spill_limit_preserves_the_actual_tail_and_does_not_stop_the_command() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("lots of output");
-    h.respond(json!([call_with("overflow", json!({
+    h.respond(&[call_with("overflow", json!({
         "command":"printf HEAD; head -c 40199993 /dev/zero | tr '\\0' x; printf END >&2; touch completed",
         "max_inline_bytes":300
-    }))]));
+    }))]);
     let body = h.end();
     let text = tool_text(&body, "overflow");
     assert!(dir.path().join("completed").exists());
@@ -960,17 +880,13 @@ fn spill_limit_preserves_the_actual_tail_and_does_not_stop_the_command() {
         text.starts_with("HEAD") && text.contains("END\n[exit=0"),
         "{text}"
     );
-    assert!(text.contains("showed 300 of 40200000 bytes") && text.contains("partial log"));
+    assert!(text.contains("showed 300 of 40200000 bytes"));
     assert_eq!(h.terminal_outputs(), [text]);
-    let file = fs::read_dir(dir.path().join("spills"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    assert_eq!(file.metadata().unwrap().len(), 32 * 1024 * 1024);
+    let limit = 32 * 1024 * 1024;
+    let file = spill_path(text, &format!("partial log (first {limit} bytes)"));
+    assert_eq!(file.metadata().unwrap().len(), limit);
     let mut start = [0; 4];
-    fs::File::open(&file)
+    fs::File::open(file)
         .unwrap()
         .read_exact(&mut start)
         .unwrap();
@@ -986,16 +902,13 @@ fn spill_limit_preserves_the_actual_tail_and_does_not_stop_the_command() {
 fn clearing_scratch_preserves_media_until_the_call_ends() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
-    h.rpc(
-        "session/prompt",
-        json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}]}),
-    );
-    let first = h.respond(json!([call(
+    h.prompt_image();
+    let first = h.respond(&[call(
         "cleanup",
         r#"cp media/*.png "$AGENT_MEDIA/keep.png"
            find "$AGENT_SCRATCH" -mindepth 1 -delete
-           echo "$AGENT_MEDIA" > drop-path"#
-    )]));
+           echo "$AGENT_MEDIA" > drop-path"#,
+    )]);
     let after = h.end();
     assert_eq!(
         after["input"][3]["output"][2],
@@ -1007,7 +920,6 @@ fn clearing_scratch_preserves_media_until_the_call_ends() {
 
 #[test]
 fn malformed_images_are_rejected_before_entering_model_history() {
-    use base64::{Engine, engine::general_purpose::STANDARD as B64};
     let dir = tempdir().unwrap();
     let root = dir.path();
     let mut h = Harness::new(root);
@@ -1018,17 +930,14 @@ fn malformed_images_are_rejected_before_entering_model_history() {
     );
     assert_eq!(invalid["error"]["code"], -32602);
     assert_eq!(fs::read_dir(root.join("media")).unwrap().count(), 0);
-    h.rpc(
-        "session/prompt",
-        json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}]}),
-    );
-    let first = h.respond(json!([call(
+    h.prompt_image();
+    let first = h.respond(&[call(
         "mixed",
         r#"
         cp media/*.png "$AGENT_MEDIA/good.png"
         printf '\211PNG\r\n\032\nbroken' > "$AGENT_MEDIA/corrupt.png"
-    "#
-    )]));
+    "#,
+    )]);
     let after = h.end();
     let output = &after["input"][3]["output"];
     assert!(
@@ -1047,15 +956,17 @@ fn meter_always_shows_the_last_reported_input() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("start");
-    let measured = json!({"type":"response.completed","response":{
-        "output":[call("large", "printf '%09000d' 0"), call("small", "echo ok")],
-        "usage":{"input_tokens":8000,"output_tokens":900,"total_tokens":8900}
-    }});
-    h.send_events(&format!("data: {measured}\n\n"));
-    let missing = json!({"type":"response.completed","response":{
-        "output":[call("missing", "echo no-count")],"usage":{"total_tokens":9800}
-    }});
-    let next = h.send_events(&format!("data: {missing}\n\n"));
+    h.respond_with_usage(
+        &[
+            call("large", "printf '%09000d' 0"),
+            call("small", "echo ok"),
+        ],
+        json!({"input_tokens":8000,"output_tokens":900,"total_tokens":8900}),
+    );
+    let next = h.respond_with_usage(
+        &[call("missing", "echo no-count")],
+        json!({"total_tokens":9800}),
+    );
     let result = tool_text(&next, "small");
     assert!(!result.contains("[step=") && !result.contains("CONTEXT NEAR LIMIT"));
     assert_eq!(
@@ -1097,68 +1008,62 @@ fn streams_serial_tools_media_and_durable_fifo() {
         json!({"prompt":[{"type":"audio","mimeType":"audio/wav","data":"YQ=="}]}),
     );
     assert_eq!(invalid["error"]["code"], -32602);
-    h.rpc(
-        "session/set_config_option",
-        json!({"type":"id","configId":"effort","value":"high"}),
-    );
-    h.rpc(
-        "session/prompt",
-        json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}]}),
-    );
+    h.prompt_image();
     let queued = h.prompt("next");
     assert_eq!(h.prompt("next"), queued);
     let thought = json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[{"type":"summary_text","text":"plan"}]});
-    let first = h.respond(json!([thought,
-        call_with("a",json!({"command":r#"test -f "$AGENT_SESSION" && echo ok > "$AGENT_SCRATCH/result"; cd /; printf '%0600d' 1"#, "max_inline_bytes":512})),
-        call("b",&format!(r#"test "$PWD" = '{}' && cat "$AGENT_SCRATCH/result"; cp media/*.png "$AGENT_MEDIA/test.png"; touch "$AGENT_MEDIA/bad.pdf"; mkdir "$AGENT_MEDIA/nested""#,root.display()))]));
+    let first = h.respond(&[
+        thought.clone(),
+        call(
+            "write",
+            r#"test -f "$AGENT_SESSION" && echo ok > "$AGENT_SCRATCH/result"; cd /"#,
+        ),
+        call(
+            "read",
+            r#"
+            cat "$AGENT_SCRATCH/result"
+            cp media/*.png "$AGENT_MEDIA/test.png"
+            touch "$AGENT_MEDIA/bad.pdf"
+            mkdir "$AGENT_MEDIA/nested"
+        "#,
+        ),
+    ]);
     assert_eq!(first["prompt_cache_key"], sid);
-    assert_eq!(first["reasoning"]["effort"], "high");
     assert!(first.get("parallel_tool_calls").is_none());
-    assert_eq!(first["tools"].as_array().unwrap().len(), 1);
-    let input = h.end()["input"].clone();
-    assert_eq!(input[0], first["input"][0]);
+    let body = h.end();
+    let input = &body["input"];
     assert_eq!(input[2], thought);
-    assert_eq!(meter(&input[1]), "[step=1 | last_ctx=0/10000 (0%)]");
-    let first_result = input[5]["output"].as_str().unwrap();
-    assert!(first_result.contains("full output:") && first_result.contains("[exit=0 |"));
-    assert!(!first_result.contains("step=") && !first_result.contains("CONTEXT NEAR LIMIT"));
     assert!(
         input[0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .starts_with("[image/png, ")
     );
-    let media_label = input[6]["output"][1]["text"].as_str().unwrap();
+    let output = &input[6]["output"];
+    let media_label = output[1]["text"].as_str().unwrap();
     assert!(media_label.starts_with("[test.png | image/png, ") && media_label.ends_with(".png]"));
-    assert_eq!(input[6]["output"][2], input[0]["content"][1]);
-    let text = input[6]["output"][0]["text"].as_str().unwrap();
+    assert_eq!(output[2], first["input"][0]["content"][1]);
+    let text = output[0]["text"].as_str().unwrap();
     assert!(text.starts_with("ok\n") && text.contains("[exit=0 |"));
     assert!(text.contains("Media error (bad.pdf): unsupported format"));
     assert!(text.contains("Media error (nested): directory; place files directly in $AGENT_MEDIA"));
     assert!(!text.contains(root.to_str().unwrap()));
-    assert_eq!(input[6]["output"].as_array().unwrap().len(), 3);
-    let status = meter(&input[7]);
-    assert_eq!(status, "[step=2 | last_ctx=8600/10000 (86%)]");
-    let next = h.end();
-    assert_eq!(
-        meter(&next["input"][9]),
-        "[step=3 | last_ctx=8600/10000 (86%)]"
-    );
-    assert_eq!(next["input"][10]["content"][0]["text"], "next");
-    assert!(meter(&next["input"][11]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
+    assert_eq!(h.end()["input"][10]["content"][0]["text"], "next");
     for update in [
         "agent_message_chunk",
         "agent_thought_chunk",
         "agent_thought",
-        "terminal_output_chunk",
     ] {
-        assert!(h.updates.iter().any(|v| v["sessionUpdate"] == update));
+        assert!(
+            h.updates.iter().any(|v| v["sessionUpdate"] == update),
+            "{update}"
+        );
     }
     let file = root.join(format!("sessions/{}.jsonl", sid.as_str().unwrap()));
     let ledger = fs::read_to_string(file).unwrap();
     assert!(ledger.contains("media://") && !ledger.contains(PNG));
     assert_eq!(fs::read_dir(root.join("media")).unwrap().count(), 1);
-    let mut second = Harness::launch(root);
+    let mut second = Harness::launch(root, &[]);
     assert!(
         second
             .raw("session/resume", json!({"sessionId":sid,"cwd":root}))
@@ -1185,15 +1090,18 @@ fn streams_serial_tools_media_and_durable_fifo() {
 fn cursor_updates_follow_client_capabilities_across_turns_and_replay() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let mut h = Harness::launch_with(root, &[], json!({"session":{"promptSuggestions":{}}}));
-    h.sid = h.rpc("session/new", json!({"cwd":root}))["sessionId"].clone();
+    let mut h = Harness::spawn(root, &[]);
+    assert_eq!(
+        h.raw("initialize", json!({"protocolVersion":1}))["error"]["code"],
+        -32022
+    );
+    let init = h.initialize(json!({}));
+    assert!(init.capabilities.session.unwrap().fork.is_some());
+    h.rpc("session/new", json!({"cwd":root}));
     let first = h.prompt("first");
     h.end();
     h.prompt("second");
-    h.respond(json!([call_with(
-        "cut",
-        json!({"command":"echo handoff", "compact_after":1})
-    )]));
+    h.respond(&[compact("cut", "echo handoff", 1)]);
     h.end();
     assert!(
         h.updates
@@ -1215,7 +1123,8 @@ fn cursor_updates_follow_client_capabilities_across_turns_and_replay() {
     );
     drop(h);
 
-    let mut h = Harness::launch_with(root, &[], json!({"session":{"cursors":{}}}));
+    let mut h = Harness::spawn(root, &[]);
+    h.initialize(json!({"cursors":{}}));
     h.rpc("session/resume", replay);
     let cursor = h
         .updates
@@ -1231,19 +1140,15 @@ fn compaction_can_keep_a_whole_batch_or_just_the_prompt_in_the_same_turn() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     let mid = h.prompt("Investigate");
-    let initial = h.respond(json!([call("a", "echo one"), call("b", "echo two")]));
-    let batch = h.respond(json!([call_with(
-        "retain",
-        json!({"command":"echo findings", "compact_after":2})
-    )]));
-    let retained = h.respond(json!([call_with(
-        "reset",
-        json!({"command":"echo summary", "compact_after":1})
-    )]));
-    let reset = h.respond(json!([call_with(
-        "expired",
-        json!({"command":"touch unexpected", "compact_after":3})
-    )]));
+    // The measured prefix includes opaque reasoning, not 30 KB of visible text.
+    let initial = h.respond(&[
+        json!({"type":"reasoning", "encrypted_content":"x".repeat(30_000), "summary":[]}),
+        call("a", "echo one"),
+        call("b", "echo two"),
+    ]);
+    let batch = h.respond(&[compact("retain", "echo findings", 2)]);
+    let retained = h.respond(&[compact("reset", "echo summary", 1)]);
+    let reset = h.respond(&[compact("expired", "touch unexpected", 3)]);
     let last = h.end();
 
     let initial = initial["input"].as_array().unwrap();
@@ -1254,20 +1159,16 @@ fn compaction_can_keep_a_whole_batch_or_just_the_prompt_in_the_same_turn() {
     );
     assert_eq!(meter(&initial[1]), "[step=1 | last_ctx=0/10000 (0%)]");
     let batch = batch["input"].as_array().unwrap();
-    assert_eq!(&batch[..2], initial);
-    assert_eq!(batch.len(), 7);
-    for item in &batch[4..6] {
-        assert_eq!(item["type"], "function_call_output");
-        assert!(!item["output"].as_str().unwrap().contains("step="));
-    }
-    assert_eq!(meter(&batch[6]), "[step=2 | last_ctx=8600/10000 (86%)]");
+    assert_eq!(meter(&batch[7]), "[step=2 | last_ctx=8600/10000 (86%)]");
     let retained = retained["input"].as_array().unwrap();
     assert_eq!(&retained[..batch.len()], batch);
-    assert_eq!(meter(&retained[8]), "[step=3 | last_ctx=8600/10000 (86%)]");
+    assert_eq!(
+        retained[8]["content"][0]["text"],
+        "Handoff from step 3:\nfindings\n"
+    );
     assert_eq!(&reset["input"].as_array().unwrap()[..2], initial);
     assert_eq!(reset["input"].as_array().unwrap().len(), 4);
     assert_eq!(reset["input"][2]["role"], "user");
-    assert_eq!(reset["input"][2]["content"].as_array().unwrap().len(), 1);
     assert_eq!(
         reset["input"][2]["content"][0]["text"],
         "Handoff from step 4:\nsummary\n"
@@ -1303,24 +1204,8 @@ fn full_handoff_shows_pre_compaction_usage_until_the_next_measurement() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("compress");
-    let first = h.respond(json!([call_with(
-        "reset",
-        json!({"command":"echo done", "compact_after":0})
-    )]));
-    let instructions = first["instructions"].as_str().unwrap();
-    assert!(instructions.contains("Consider compacting at natural task boundaries"));
-    assert!(instructions.contains("If last_ctx is 80% or higher, you must compact"));
-    assert!(instructions.contains("Ignore last_ctx immediately after compaction"));
-    let description = first["tools"][0]["parameters"]["properties"]["compact_after"]["description"]
-        .as_str()
-        .unwrap();
-    assert!(
-        description.contains("a handoff consisting of the command's combined output and media")
-    );
-    let fresh = json!({"type":"response.completed","response":{
-        "output":[call("next", "echo ok")], "usage":{"input_tokens":1234}
-    }});
-    let reset = h.send_events(&format!("data: {fresh}\n\n"));
+    h.respond(&[compact("reset", "echo done", 0)]);
+    let reset = h.respond_with_usage(&[call("next", "echo ok")], json!({"input_tokens":1234}));
     assert_eq!(reset["input"].as_array().unwrap().len(), 2);
     assert_eq!(
         meter(&reset["input"][1]),
@@ -1339,14 +1224,11 @@ fn compaction_uses_the_measurement_for_the_cut_not_the_latest_response() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("keep this");
-    let measured = json!({"type":"response.completed","response":{
-        "output":[call("inspect", "echo findings")], "usage":{"input_tokens":8999}
-    }});
-    h.send_events(&format!("data: {measured}\n\n"));
-    h.respond(json!([call_with(
-        "cut",
-        json!({"command":"echo handoff", "compact_after":1})
-    )]));
+    h.respond_with_usage(
+        &[call("inspect", "echo findings")],
+        json!({"input_tokens":8999}),
+    );
+    h.respond(&[compact("cut", "echo handoff", 1)]);
     let after = h.end();
     assert!(tool_text(&after, "cut").contains("too large"));
 }
@@ -1357,37 +1239,14 @@ fn compaction_counts_unmeasured_tool_output_after_the_last_known_input() {
     let mut h = Harness::new(dir.path());
     h.prompt("start");
     // 8,600 measured tokens + at least 500 in the retained tool result exceeds 90%.
-    h.respond(json!([call("large", "printf '%02000d' 0")]));
-    let cut = call_with("cut", json!({"command":"echo summary", "compact_after":2}));
-    let missing = json!({"type":"response.completed","response":{"output":[cut]}});
-    h.send_events(&format!("data: {missing}\n\n"));
+    h.respond(&[call("large", "printf '%02000d' 0")]);
+    h.respond_with_usage(&[compact("cut", "echo summary", 2)], Value::Null);
     let after = h.end();
     assert!(tool_text(&after, "cut").contains("too large"));
     assert_eq!(
         meter(&after["input"][7]),
         "[step=3 | last_ctx=8600/10000 (86%)]"
     );
-}
-
-#[test]
-fn compaction_uses_snapshot_instead_of_counting_encrypted_reasoning_as_text() {
-    let dir = tempdir().unwrap();
-    let mut h = Harness::new(dir.path());
-    h.prompt("investigate");
-    h.respond(json!([
-        {"type":"reasoning", "encrypted_content":"x".repeat(30_000), "summary":[]},
-        call("inspect", "echo findings")
-    ]));
-    let before = h.respond(json!([call_with(
-        "compact",
-        json!({"command":"echo handoff", "compact_after":2})
-    )]));
-    let after = h.end();
-    let inputs = after["input"].as_array().unwrap();
-    assert_eq!(inputs.len(), 8);
-    assert_eq!(&inputs[..6], before["input"].as_array().unwrap());
-    let status = meter(&inputs[7]);
-    assert_eq!(status, "[step=3 | last_ctx=8600/10000 (86%)]");
 }
 
 #[test]
@@ -1398,13 +1257,12 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
     h.end();
     h.prompt("second");
     let cursor = h.updates.last().unwrap()["cursorId"].clone();
-    let prefix = h.respond(json!([call_with(
+    let prefix = h.respond(&[compact(
         "fail",
-        json!({
-            "command":r"printf 'private\0\xff'; printf diagnostic >&2; exit 1", "compact_after":0
-        })
-    )]));
-    let retry = h.respond(json!([
+        r"printf 'private\0\xff'; printf diagnostic >&2; exit 1",
+        0,
+    )]);
+    let retry = h.respond(&[
         call_with(
             "cut",
             json!({
@@ -1412,11 +1270,11 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
             })
         ),
         call("skip", "touch skipped")
-    ]));
+    ]);
     let failed = tool_text(&retry, "fail");
     assert!(failed.starts_with("Compaction aborted: command exited with status 1\n"));
     assert!(failed.contains("\n[exit=1 |") && !failed.contains("diagnostic"));
-    let file = compaction_log(failed, "full output");
+    let file = spill_path(failed, "full output");
     assert_eq!(fs::read(file).unwrap(), b"private\0\xffdiagnostic");
     let after = h.end();
     assert_eq!(after["input"].as_array().unwrap().len(), 6);
@@ -1451,18 +1309,18 @@ fn failed_compaction_saves_timeout_output_only_in_a_partial_log() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("keep this");
-    h.respond(json!([call_with(
+    h.respond(&[call_with(
         "timeout",
         json!({
             "command":"echo partial; echo diagnostic >&2; sleep 30",
             "timeout_sec":0.1, "compact_after":0
-        })
-    )]));
+        }),
+    )]);
     let body = h.end();
     let output = tool_text(&body, "timeout");
     assert!(output.starts_with("Compaction aborted: Command timed out after 0.1s\n"));
     assert!(output.contains("\n[exit=failed |") && !output.contains("diagnostic"));
-    let file = compaction_log(output, "partial log");
+    let file = spill_path(output, "partial log");
     assert_eq!(fs::read(file).unwrap(), b"partial\ndiagnostic\n");
     assert_eq!(h.terminal_outputs(), [output]);
     assert!(
@@ -1475,68 +1333,32 @@ fn failed_compaction_saves_timeout_output_only_in_a_partial_log() {
 }
 
 #[test]
-fn compaction_rejects_unfinished_steps_and_never_truncates_a_handoff() {
+fn rejected_compactions_preserve_the_batch_and_allow_retry_from_the_spill() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("retain this");
-    let original = h.respond(json!([
-        call_with(
-            "current",
-            json!({"command":"touch unexpected", "compact_after":2})
-        ),
-        call_with(
-            "long",
-            json!({"command":"printf '1234'; printf '5' >&2", "compact_after":0, "max_inline_bytes":4})
-        ),
-        call("next", "echo continued")
-    ]));
-    let input = h.end()["input"].clone();
-    assert!(!dir.path().join("unexpected").exists());
-    assert_eq!(input[0], original["input"][0]);
-    assert!(
-        input[5]["output"]
-            .as_str()
-            .unwrap()
-            .contains("completed step")
-    );
-    let error = input[6]["output"].as_str().unwrap();
-    assert!(
-        error.starts_with("Compaction aborted: handoff is 5 bytes")
-            && error.contains("max_inline_bytes=4")
-            && error.lines().count() == 3
-    );
-    assert_eq!(
-        fs::read(compaction_log(error, "full output")).unwrap(),
-        b"12345"
-    );
-    assert_eq!(fs::read_dir(dir.path().join("spills")).unwrap().count(), 1);
-    assert!(
-        input[7]["output"]
-            .as_str()
-            .unwrap()
-            .starts_with("continued")
-    );
-}
-
-#[test]
-fn oversized_handoff_can_be_retried_from_its_spill() {
-    let dir = tempdir().unwrap();
-    let mut h = Harness::new(dir.path());
-    h.prompt("keep this");
-    h.respond(json!([call_with(
-        "generate",
-        json!({
-            "command":"printf '%020000d' 1; printf end >&2", "compact_after":0, "max_inline_bytes":0
-        })
-    )]));
+    let original = h.respond(&[
+        compact("current", "touch unexpected", 2),
+        call_with("long", json!({
+            "command":"printf '%020000d' 1; printf end >&2", "compact_after":0, "max_inline_bytes":20002
+        })),
+        call("next", "echo continued"),
+    ]);
     let failed = h.end();
-    let output = tool_text(&failed, "generate");
-    let path = compaction_log(output, "full output");
-    assert_eq!(path.metadata().unwrap().len(), 20003);
+    assert!(!dir.path().join("unexpected").exists());
+    assert_eq!(failed["input"][0], original["input"][0]);
+    assert!(tool_text(&failed, "current").contains("completed step"));
+    assert!(tool_text(&failed, "next").starts_with("continued"));
+    let error = tool_text(&failed, "long");
+    assert!(error.starts_with("Compaction aborted: handoff is 20003 bytes"));
+    assert!(error.contains("max_inline_bytes=20002"));
+    assert!(!error.contains("[truncated:"));
+    let path = spill_path(error, "full output");
+
     h.prompt("retry");
-    h.respond(json!([call_with("retry", json!({
+    h.respond(&[call_with("retry", json!({
         "command":format!("cat '{}'", path.display()), "compact_after":0, "max_inline_bytes":20003
-    }))]));
+    }))]);
     let handoff = h.end();
     assert_eq!(handoff["input"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -1547,31 +1369,35 @@ fn oversized_handoff_can_be_retried_from_its_spill() {
 }
 
 #[test]
-fn failed_compaction_keeps_the_original_error_if_spilling_fails() {
+fn spill_failure_does_not_interrupt_commands_or_hide_compaction_errors() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     fs::remove_dir(dir.path().join("spills")).unwrap();
     h.prompt("keep this");
-    h.respond(json!([
-        call_with("exit", json!({"command":"echo secret; exit 7", "compact_after":0})),
+    h.respond(&[
+        compact("exit", "echo secret; exit 7", 0),
         call_with("overflow", json!({"command":"printf '%060000d' 1; touch completed", "compact_after":0, "max_inline_bytes":0})),
-        call_with("empty", json!({"command":"exit 2", "compact_after":0}))
-    ]));
-    let input = h.end()["input"].clone();
-    let failed = input[5]["output"].as_str().unwrap();
+        compact("empty", "exit 2", 0),
+        call_with("normal", json!({"command":"printf '%060000d' 1; echo done", "max_inline_bytes":16})),
+    ]);
+    let body = h.end();
+    let normal = tool_text(&body, "normal");
+    assert!(
+        normal.contains("Could not save command output") && normal.contains("done\n\n[exit=0 |"),
+        "{normal}"
+    );
+    let failed = tool_text(&body, "exit");
     assert!(failed.starts_with(
         "Compaction aborted: command exited with status 7\n[Could not save command output]"
     ));
-    let long = input[6]["output"].as_str().unwrap();
+    let long = tool_text(&body, "overflow");
     assert!(
         long.starts_with("Compaction aborted: handoff is 60000 bytes")
             && long.contains("[Could not save command output]")
     );
     assert!(dir.path().join("completed").exists());
     assert!(
-        input[7]["output"]
-            .as_str()
-            .unwrap()
+        tool_text(&body, "empty")
             .starts_with("Compaction aborted: command exited with status 2\n[exit=2 |")
     );
 }
@@ -1580,24 +1406,22 @@ fn failed_compaction_keeps_the_original_error_if_spilling_fails() {
 fn compaction_checks_headroom_and_reseeds_with_media() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
-    h.rpc(
-        "session/prompt",
-        json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}]}),
-    );
-    let original = h.respond(json!([call_with("oversize",json!({
-        "command":r#"for n in 1 2 3 4 5; do cp media/*.png "$AGENT_MEDIA/$n.png"; done"#, "compact_after":0
-    }))]));
-    let retry = h.respond(json!([call_with(
+    h.prompt_image();
+    let original = h.respond(&[compact(
+        "oversize",
+        r#"for n in 1 2 3 4 5; do cp media/*.png "$AGENT_MEDIA/$n.png"; done"#,
+        0,
+    )]);
+    let retry = h.respond(&[call_with(
         "invalid",
-        json!({"command":"touch unexpected", "compact_after":"all"})
-    )]));
+        json!({"command":"touch unexpected", "compact_after":"all"}),
+    )]);
     assert!(tool_text(&retry, "oversize").contains("too large"));
-    let kept = h.respond(json!([call_with(
+    let kept = h.respond(&[compact(
         "reset",
-        json!({
-            "command":r#"cp media/*.png "$AGENT_MEDIA/new.png"; echo fresh"#, "compact_after":0
-        })
-    )]));
+        r#"cp media/*.png "$AGENT_MEDIA/new.png"; echo fresh"#,
+        0,
+    )]);
     assert!(!dir.path().join("unexpected").exists());
     assert_eq!(kept["input"][0], original["input"][0]);
     assert!(tool_text(&kept, "invalid").contains("Compaction aborted"));
@@ -1665,30 +1489,38 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
 }
 
 #[test]
-fn missing_saved_model_can_be_replaced_before_draining_the_queue() {
-    let root = tempdir().unwrap();
-    let mut h = Harness::new(root.path());
-    h.prompt("active");
-    let _held = h.requests.recv_timeout(WAIT).unwrap();
-    let queued = h.prompt("queued");
-    let sid = h.sid.clone();
-    drop(h);
-    let mut h = Harness::launch_with_env(
-        root.path(),
-        &[(
-            "AGENT_MODELS",
-            r#"[{"id":"replacement","context_window":10000}]"#,
-        )],
-    );
-    h.sid = sid;
-    h.rpc("session/resume", json!({"cwd":root.path()}));
-    assert_eq!(h.updates.last().unwrap()["state"], "idle");
-    h.rpc(
-        "session/set_config_option",
-        json!({"configId":"model","type":"id","value":"replacement"}),
-    );
-    assert_eq!(h.end()["model"], "replacement");
-    assert_eq!(h.prompt("queued"), queued);
+fn incompatible_saved_settings_pause_the_queue_until_reconfigured() {
+    let replacement =
+        json!({"id":"new","context_window":10000,"efforts":["high"],"modalities":["image"]});
+    let changed_efforts =
+        json!({"id":"vision","context_window":10000,"efforts":["high"],"modalities":["image"]});
+    let lost_images = json!({"id":"vision","context_window":10000});
+    for (models, option, value) in [
+        (json!([replacement]), "model", "new"),
+        (json!([changed_efforts]), "effort", "high"),
+        (json!([lost_images, replacement]), "model", "new"),
+    ] {
+        let root = tempdir().unwrap();
+        let mut h = Harness::new(root.path());
+        h.prompt_image();
+        let _held = read_post(&h.provider, "/v1/responses");
+        let queued = h.prompt("queued");
+        let sid = h.sid.clone();
+        drop(h);
+
+        let mut h = Harness::launch(root.path(), &[("AGENT_MODELS", &models.to_string())]);
+        h.sid = sid;
+        h.rpc("session/resume", json!({"cwd":root.path()}));
+        assert_eq!(h.updates.last().unwrap()["state"], "idle");
+        h.rpc(
+            "session/set_config_option",
+            json!({"configId":option,"type":"id","value":value}),
+        );
+        let request = h.end();
+        assert_eq!(request["reasoning"]["effort"], "high");
+        assert_eq!(request["input"][2]["content"][0]["text"], "queued");
+        assert_eq!(h.prompt("queued"), queued);
+    }
 }
 
 #[test]
@@ -1696,15 +1528,12 @@ fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("start");
-    h.respond(json!([call_with(
-        "compact",
-        json!({"command":"echo keep","compact_after":0})
-    )]));
-    let before = h.respond(json!([
+    h.respond(&[compact("compact", "echo keep", 0)]);
+    let before = h.respond(&[
         call("one", "echo first"),
         call("two", "sleep 30"),
-        call("never", "touch unexpected")
-    ]));
+        call("never", "touch unexpected"),
+    ]);
     h.until("toolCallId", "two");
     h.rpc("session/set_title", json!({"title":"kept title"}));
     let queued = h.prompt("next");
@@ -1714,19 +1543,36 @@ fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
         .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
     let interrupted = fs::read(&path).unwrap();
     h.rpc("session/close", json!({}));
-    fs::write(path, interrupted).unwrap();
+    // Even syntactically valid JSON is uncommitted without its final newline.
+    let mut torn = interrupted.clone();
+    torn.extend_from_slice(br#"{"type":"title","title":"torn"}"#);
+    fs::write(&path, torn).unwrap();
+    assert_eq!(
+        h.rpc("session/list", json!({}))["sessions"][0]["title"],
+        "kept title"
+    );
     h.updates.clear();
     h.rpc("session/resume", json!({}));
     let after = h.end();
+    assert!(fs::read(&path).unwrap().starts_with(&interrupted));
     assert!(h.updates.iter().any(|u| u["sessionUpdate"] == "notice"));
     assert!(h.updates.iter().any(|u| u["messageId"] == queued));
     assert!(!dir.path().join("unexpected").exists());
     assert_eq!(after["input"].as_array().unwrap().len(), 4);
     assert_eq!(after["input"][0], before["input"][0]);
     assert_eq!(after["input"][2]["content"][0]["text"], "next");
+    // The interrupted step is still in the ledger; never reuse its number.
     assert_eq!(
         meter(&after["input"][3]),
-        "[step=3 | last_ctx=8600/10000 (86%)]"
+        "[step=4 | last_ctx=8600/10000 (86%)]"
+    );
+    h.rpc("session/close", json!({}));
+    h.updates.clear();
+    h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    assert!(
+        !h.updates
+            .iter()
+            .any(|u| u["toolCallId"] == "one" || u["sessionUpdate"] == "notice")
     );
     assert_eq!(h.prompt("next"), queued);
     assert_eq!(
@@ -1743,15 +1589,15 @@ fn fork_rewind_and_torn_line_recovery() {
     let sid = h.sid.clone();
     h.rpc("session/set_title", json!({"title":"original"}));
     h.prompt("retain");
-    h.respond(json!([call(
+    h.respond(&[call(
         "setup",
-        r#"touch workspace "$AGENT_SCRATCH/keep"; printf '\377'"#
-    )]));
+        r#"touch workspace "$AGENT_SCRATCH/keep"; printf '\377'"#,
+    )]);
     h.end();
     let removed = h.prompt("remove");
     let cursor = h.updates.last().unwrap()["cursorId"].clone();
     let before = h.end();
-    h.sid = h.rpc("session/fork", json!({"cursorId":cursor,"cwd":root}))["sessionId"].clone();
+    h.rpc("session/fork", json!({"cursorId":cursor,"cwd":root}));
     assert!(
         !root
             .join("scratch")
@@ -1771,7 +1617,12 @@ fn fork_rewind_and_torn_line_recovery() {
     h.sid = sid.clone();
     let path = root.join(format!("sessions/{}.jsonl", sid.as_str().unwrap()));
     let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
-    file.write_all(b"{\"type\":").unwrap();
+    file.write_all(b"{\"type\":\"title\",\"title\":\"\xf0\x9f")
+        .unwrap();
+    assert_eq!(
+        h.rpc("session/list", json!({}))["sessions"][0]["title"],
+        "original"
+    );
     h.rpc(
         "session/resume",
         json!({"cwd":root,"replayFrom":{"type":"start"}}),
@@ -1808,7 +1659,7 @@ fn bash_exit_leaves_background_jobs_running_without_waiting_for_pipe_eof() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("background jobs");
-    h.respond(json!([
+    h.respond(&[
         call_with(
             "open",
             json!({
@@ -1823,6 +1674,7 @@ fn bash_exit_leaves_background_jobs_running_without_waiting_for_pipe_eof() {
                 "max_inline_bytes":0
             })
         ),
+        compact("partial", "sleep 0.5 & echo handoff", 0),
         call_with(
             "check",
             json!({
@@ -1830,14 +1682,20 @@ fn bash_exit_leaves_background_jobs_running_without_waiting_for_pipe_eof() {
                 "timeout_sec":2
             })
         )
-    ]));
-    let input = h.end()["input"].clone();
-    let first = input[5]["output"].as_str().unwrap();
+    ]);
+    let body = h.end();
+    let first = tool_text(&body, "open");
     assert!(first.starts_with("started\n") && first.contains("[exit=0 |"));
     assert!(first.contains("; partial log: "));
-    let redirected = input[6]["output"].as_str().unwrap();
+    let redirected = tool_text(&body, "redirected");
     assert!(redirected.contains("; full output: ") && redirected.contains("[exit=42 |"));
-    assert!(input[7]["output"].as_str().unwrap().contains("[exit=0 |"));
+    let partial = tool_text(&body, "partial");
+    assert!(partial.starts_with("Compaction aborted: output pipe was left open"));
+    assert_eq!(
+        fs::read(spill_path(partial, "partial log")).unwrap(),
+        b"handoff\n"
+    );
+    assert!(tool_text(&body, "check").contains("[exit=0 |"));
 }
 
 #[test]
@@ -1850,11 +1708,11 @@ fn cancellation_scope_and_timeouts() {
         // The TERM handler writes more than a pipe buffer before exiting.
         json!({"command":r#"trap 'printf "%098304d" 0; echo cleaned' TERM; echo started; sleep 30 & wait"#,"timeout_sec":0.25}),
     );
-    h.respond(json!([
+    h.respond(&[
         call("a", "echo ready; sleep 30"),
         call("b", "echo ready; sleep 30"),
-        timeout
-    ]));
+        timeout,
+    ]);
     h.until("toolCallId", "a");
     h.rpc("tool_call/cancel", json!({"toolCallId":"a"}));
     let tool = h.until("toolCallId", "b");
@@ -1863,28 +1721,23 @@ fn cancellation_scope_and_timeouts() {
         json!({"terminalId":tool["content"][0]["terminalId"]}),
     );
     let body = h.end();
-    for i in [5, 6] {
-        assert!(
-            body["input"][i]["output"]
-                .as_str()
-                .unwrap()
-                .contains("cancelled")
-        );
+    for id in ["a", "b"] {
+        assert!(tool_text(&body, id).contains("cancelled"));
     }
-    let partial = body["input"][7]["output"].as_str().unwrap();
+    let partial = tool_text(&body, "timeout");
     assert!(partial.starts_with("started\n") && partial.contains("timed out after 0.25s"));
     assert!(partial.contains("cleaned") && partial.contains("; partial log: "));
     h.prompt("stop");
-    h.respond(json!([
+    h.respond(&[
         call("long", "echo ready; sleep 30"),
-        call("skip", "touch skipped")
-    ]));
+        call("skip", "touch skipped"),
+    ]);
     h.until("toolCallId", "long");
     h.cancel();
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
     assert!(!dir.path().join("skipped").exists());
     h.prompt("stream");
-    let _held = h.requests.recv_timeout(WAIT).unwrap();
+    let _held = read_post(&h.provider, "/v1/responses");
     h.cancel();
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
 }

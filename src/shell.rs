@@ -14,7 +14,7 @@ use std::{
     fs::Permissions,
     io::Write,
     os::unix::{fs::PermissionsExt, process::ExitStatusExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -102,53 +102,58 @@ impl Output {
         Ok(summary)
     }
 
-    fn spill_label(&self, total: usize) -> String {
+    fn spill_note(&self, total: usize) -> String {
+        let Some(path) = &self.spill_path else {
+            return "Could not save command output".into();
+        };
+        let path = path.display();
         if total > SPILL_LIMIT {
-            format!("partial log (first {SPILL_LIMIT} bytes)")
+            format!("partial log (first {SPILL_LIMIT} bytes): {path}")
         } else if self.incomplete || self.code.is_none() {
-            "partial log".to_owned()
+            format!("partial log: {path}")
         } else {
-            "full output".to_owned()
+            format!("full output: {path}")
         }
     }
 
     pub fn abort_compaction(&mut self, settings: &Settings, reason: &anyhow::Error) {
+        let spills = settings.root.join("spills");
         self.text = format!("Compaction aborted: {reason}");
         self.command_len = 0;
         self.media.clear();
+        let raw = std::mem::take(&mut self.raw);
         // Overflow already streamed to disk. Otherwise save the original bytes,
         // not the display text (which escapes NULs and replaces invalid UTF-8).
         let total = if let Some((total, _)) = self.overflow {
             total
-        } else if !self.raw.is_empty() {
-            self.spill_path = start_spill(settings, &self.raw).and_then(finish_spill).ok();
-            self.raw.len()
+        } else if !raw.is_empty() {
+            self.spill_path = spill(&spills, &raw).and_then(keep_spill);
+            raw.len()
         } else {
             return;
         };
-        if let Some(path) = &self.spill_path {
-            let label = self.spill_label(total);
-            self.text
-                .push_str(&format!("\n[{label}: {}]", path.display()));
-        } else {
-            self.text.push_str("\n[Could not save command output]");
-        }
+        self.text
+            .push_str(&format!("\n[{}]", self.spill_note(total)));
     }
 }
 
-fn start_spill(settings: &Settings, bytes: &[u8]) -> Result<NamedTempFile> {
+// Logging is best-effort. Failure must not kill a running command or mask
+// a rejected handoff. Dropping a failed tempfile removes the partial log.
+fn spill(dir: &Path, bytes: &[u8]) -> Option<NamedTempFile> {
     let mut file = tempfile::Builder::new()
         .prefix(&id())
         .rand_bytes(0)
         .suffix(".log")
         .permissions(Permissions::from_mode(0o600))
-        .tempfile_in(settings.root.join("spills"))?;
-    file.write_all(&bytes[..bytes.len().min(SPILL_LIMIT)])?;
-    Ok(file)
+        .tempfile_in(dir)
+        .ok()?;
+    file.write_all(&bytes[..bytes.len().min(SPILL_LIMIT)])
+        .ok()?;
+    Some(file)
 }
 
-fn finish_spill(file: NamedTempFile) -> Result<PathBuf> {
-    Ok(file.keep()?.1)
+fn keep_spill(file: NamedTempFile) -> Option<PathBuf> {
+    Some(file.keep().ok()?.1)
 }
 
 fn model_text(bytes: &[u8]) -> String {
@@ -175,112 +180,104 @@ fn trim_head(bytes: &[u8], limit: usize) -> usize {
 }
 
 fn trim_tail(end: &[u8]) -> &[u8] {
-    let Some((&prev, mut tail)) = end.split_first() else {
+    let Some((&prev, tail)) = end.split_first() else {
         return &[];
     };
-    if prev != b'\n'
-        && let Some(i) = tail.iter().position(|&b| b == b'\n')
+    if prev == b'\n' {
+        return tail;
+    }
+    if let Some(i) = tail.iter().position(|&b| b == b'\n')
         && i < tail.len() / 2
     {
-        tail = &tail[i + 1..];
+        return &tail[i + 1..];
     }
-    let mut skipped = 0;
-    while skipped < 3 && tail.first().is_some_and(|&b| is_utf8_cont(b)) {
-        tail = &tail[1..];
-        skipped += 1;
-    }
-    tail
+    let skip = tail
+        .iter()
+        .take(3)
+        .take_while(|&&b| is_utf8_cont(b))
+        .count();
+    &tail[skip..]
 }
 
 #[derive(Default)]
 struct Capture {
+    cap: usize,
+    total: usize,
+    // All bytes until the first overflow; then only the rolling tail.
     bytes: VecDeque<u8>,
     head: Vec<u8>,
-    total: usize,
     spill: Option<NamedTempFile>,
-    compact: bool,
-    cap: usize,
 }
 
 impl Capture {
-    fn push(&mut self, settings: &Settings, data: &[u8]) -> Result<()> {
+    fn push(&mut self, dir: &Path, data: &[u8]) {
         let offset = self.total;
         self.total += data.len();
-        if offset <= self.cap || !self.compact {
-            self.bytes.extend(data);
-        }
+        self.bytes.extend(data);
         if self.total <= self.cap {
-            return Ok(());
-        }
-        if let Err(e) = self.write_spill(settings, offset, data) {
-            if !self.compact {
-                return Err(e);
-            }
-            // Keep draining and counting: a failed log must not mask the rejection.
-            self.spill = None;
-        }
-        if self.compact {
-            // No head or tail preview for rejected handoffs.
-            self.bytes.clear();
-            return Ok(());
+            return;
         }
         if offset <= self.cap {
+            // Crossed the inline limit: spill the buffered prefix exactly once.
             let bytes = self.bytes.make_contiguous();
-            let head = trim_head(bytes, self.cap / 4);
-            self.head.extend_from_slice(&bytes[..head]);
+            self.spill = spill(dir, bytes);
+            self.head = bytes[..trim_head(bytes, self.cap / 4)].to_vec();
+        } else if offset < SPILL_LIMIT
+            && let Some(file) = &mut self.spill
+        {
+            let n = data.len().min(SPILL_LIMIT - offset);
+            if file.write_all(&data[..n]).is_err() {
+                self.spill = None;
+            }
         }
-        // The real tail may be beyond the spill limit. Keep one extra byte for line alignment.
+        // The actual tail can be beyond the spill limit. Keep one extra byte
+        // so trim_tail knows whether it starts on a line boundary.
         let keep = self.cap - self.cap / 4 + 1;
         self.bytes.drain(..self.bytes.len() - keep);
-        Ok(())
     }
 
-    fn write_spill(&mut self, settings: &Settings, offset: usize, data: &[u8]) -> Result<()> {
-        if offset <= self.cap {
-            self.spill = Some(start_spill(settings, self.bytes.make_contiguous())?);
-        } else if let Some(file) = &mut self.spill {
-            let n = data.len().min(SPILL_LIMIT.saturating_sub(offset));
-            file.write_all(&data[..n])?;
-        }
-        Ok(())
-    }
-
-    fn finish(mut self, out: &mut Output) -> Result<()> {
+    fn finish(mut self, out: &mut Output, compact: bool) {
         if self.total <= self.cap {
             out.text = model_text(self.bytes.make_contiguous());
-            if self.compact {
+            if compact {
                 out.raw = self.bytes.into();
             }
-            return Ok(());
+            return;
         }
         out.overflow = Some((self.total, self.cap));
-        if self.compact {
-            out.spill_path = self.spill.and_then(|file| finish_spill(file).ok());
-            return Ok(());
+        out.spill_path = self.spill.and_then(keep_spill);
+        if compact {
+            return;
         }
-        let path = finish_spill(self.spill.expect("overflow created a spill"))?;
+        let saved = out.spill_note(self.total);
         let tail = trim_tail(self.bytes.make_contiguous());
-        let saved = out.spill_label(self.total);
         out.text = format!(
-            "{}\n[truncated: showed {} of {} bytes; {saved}: {}]\n{}",
+            "{}\n[truncated: showed {} of {} bytes; {saved}]\n{}",
             model_text(&self.head),
             self.head.len() + tail.len(),
             self.total,
-            path.display(),
             model_text(tail)
         );
-        out.spill_path = Some(path);
-        Ok(())
     }
 }
 
-struct KillGroupOnDrop(Option<Pid>);
+struct ProcessGroup(Option<Pid>);
 
-impl Drop for KillGroupOnDrop {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
+impl ProcessGroup {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill(&mut self) {
+        if let Some(pid) = self.0.take() {
             let _ = killpg(pid, Signal::SIGKILL);
         }
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
     }
 }
 
@@ -300,6 +297,7 @@ impl Invocation {
             .unwrap_or(DEFAULT_TIMEOUT);
         ensure!(!limit.is_zero(), "timeout_sec must be positive");
         let cap = args.max_inline_bytes.unwrap_or(DEFAULT_INLINE_BYTES);
+        let spills = settings.root.join("spills");
         let media_dir = tempfile::Builder::new()
             .prefix(".media-")
             .permissions(Permissions::from_mode(0o700))
@@ -326,26 +324,26 @@ impl Invocation {
             .kill_on_drop(true)
             .spawn()?;
         drop(command); // Close the parent's copies of the pipe writers.
-        let pid = Pid::from_raw(child.id().unwrap() as i32);
-        let mut group = KillGroupOnDrop(Some(pid));
+        let pid = Pid::from_raw(child.id().expect("new child has a PID") as i32);
+        // Declared after `child` so drop kills the process group before `child` is reaped.
+        let mut group = ProcessGroup(Some(pid));
         let mut capture = Capture {
             cap,
-            compact: args.compact_after.is_some(),
             ..Capture::default()
         };
         let mut result = Output::default();
-        let read = async {
-            let mut buf = [0; 8192];
-            loop {
-                let n = out.read(&mut buf).await?;
-                if n == 0 {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                capture.push(settings, &buf[..n])?;
-            }
-        };
         let mut diagnostic = String::new();
         {
+            let read = async {
+                let mut buf = [0; 8192];
+                loop {
+                    let n = out.read(&mut buf).await?;
+                    if n == 0 {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    capture.push(&spills, &buf[..n]);
+                }
+            };
             let wait = async {
                 tokio::select! {
                     biased;
@@ -353,19 +351,19 @@ impl Invocation {
                         result.cancelled = true;
                         diagnostic.push_str("\nCommand cancelled");
                     }
-                    _ = sleep(limit) => {
-                        diagnostic.push_str(&format!("\nCommand timed out after {}s", limit.as_secs_f64()));
-                    }
                     status = child.wait() => {
                         let status = status?;
-                        group.0.take();
+                        group.disarm();
                         result.code = status.code().or_else(|| status.signal().map(|s| 128 + s));
                         return Ok::<_, anyhow::Error>(());
+                    }
+                    _ = sleep(limit) => {
+                        diagnostic.push_str(&format!("\nCommand timed out after {}s", limit.as_secs_f64()));
                     }
                 }
                 let _ = killpg(pid, Signal::SIGTERM);
                 sleep(SIGTERM_GRACE).await;
-                drop(group); // SIGKILL the group before reaping its leader.
+                group.kill(); // SIGKILL the group before reaping its leader.
                 child.wait().await?;
                 Ok(())
             };
@@ -373,7 +371,10 @@ impl Invocation {
             // foreground shell has exited: background writers may keep the pipe open.
             tokio::pin!(read, wait);
             tokio::select! {
-                done = &mut read => { done?; wait.await?; }
+                done = &mut read => {
+                    done?;
+                    wait.await?;
+                }
                 status = &mut wait => {
                     status?;
                     match timeout(PIPE_DRAIN_TIMEOUT, read).await {
@@ -384,7 +385,7 @@ impl Invocation {
             }
         }
         result.seconds = start.elapsed().as_secs_f64();
-        capture.finish(&mut result)?;
+        capture.finish(&mut result, args.compact_after.is_some());
         if !result.cancelled {
             result.media = media::collect(settings, model, media_dir.path(), &mut diagnostic)
                 .unwrap_or_else(|e| {

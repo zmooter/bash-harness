@@ -1,62 +1,42 @@
 # bash-harness
 
-A Linux [ACP v2](https://agentclientprotocol.com/) server for the OpenAI Responses API. The model gets one tool, `bash`, and decides when to compact its own context. An ACP client manages the conversation; there is no REPL.
+A Linux [ACP v2](https://agentclientprotocol.com/) server for the OpenAI Responses API. The model gets one tool, `bash`, and decides when to compact its context. An ACP client drives the session over stdio. There is no REPL.
 
-**Use only with trusted clients and projects.** Bash runs as the server user with the inherited environment, filesystem and network access. Clients can supply MCP executables and URLs. There are no permission prompts or sandbox. For isolation, run the whole server in a VM or container. Rewind changes history, not the workspace.
+**Run only with trusted clients and projects.** Bash inherits the server user's environment (including credentials), filesystem and network access. Clients can supply MCP executables and URLs. The harness has no sandbox or permission prompts. For isolation, run the whole server in a VM or container. Rewind changes history, not files.
 
 ## Run
 
-With stable Rust and Bash on `PATH`:
+Build with stable Rust and put Bash on `PATH`:
 
 ```sh
 cargo build --release --locked
 ```
 
-Point your ACP v2 client at the absolute path to `target/release/bash-harness`. Set `OPENAI_API_KEY` in the client's environment and `AGENT_MODELS` to a JSON array matching your endpoint. Example:
+Configure your ACP client to launch the absolute path to `target/release/bash-harness`. In the client's environment, set `OPENAI_API_KEY` if needed and `AGENT_MODELS` to match your endpoint. Replace the example IDs and limits with real ones:
 
 ```sh
 export AGENT_MODELS='[
-  {"id":"vision","context_window":128000,"max_output_tokens":16384,"modalities":["image"],"efforts":["low","medium","high"],"default_effort":"medium"},
+  {"id":"vision","context_window":128000,"max_output_tokens":16384,"modalities":["image"],"default_effort":"medium"},
   {"id":"text","context_window":64000,"efforts":["high","none"]}
 ]'
 ```
 
-New sessions use the first model and its `default_effort`. Set this optional field to any entry in the model's `efforts` list without changing the display order. If omitted, the first effort is used. `efforts` defaults to `["low","medium","high"]`.
+- `AGENT_MODELS` must be a nonempty JSON array. Each model needs a unique `id` and a positive `context_window` in tokens. New sessions start with the first model.
+- `efforts` defaults to `["low","medium","high"]`. `default_effort` selects an entry without changing the display order; it defaults to the first. Switching models keeps the current effort if supported, otherwise uses the new default. Resume uses the saved settings.
+- `max_output_tokens` limits **one response, including reasoning**. Omit it to use the endpoint default. If a turn ends with `max_tokens` before an answer or tool call, check this limit.
+- Text is always enabled. List only [modalities](#media) supported in both prompts and tool outputs.
 
-Switching models keeps the current effort if supported, otherwise it selects the new model's default. Resume uses the saved configuration.
-
-`max_output_tokens` is an optional positive integer per model. It limits **one response, including reasoning**, not the whole context window. If omitted, the endpoint chooses its default. If a model stops with `max_tokens` before answering or calling Bash, check that default and set a larger value supported by the endpoint.
-
-| Variable | Default | Purpose |
+| Other environment variables | Default | Purpose |
 | --- | --- | --- |
-| `AGENT_MODELS` | required | Nonempty list of models with unique IDs and positive context windows in tokens. |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API root. The server appends `/responses`, or `/v1/responses` for a bare origin. |
-| `OPENAI_API_KEY` | unset | Bearer token. Optional for endpoints without authentication. |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API root. The harness appends `/responses` or, for a bare origin, `/v1/responses`. |
+| `OPENAI_API_KEY` | unset | Optional bearer token. |
 | `AGENT_STATE_DIR` | `$HOME/.local/state/bash-harness` | Sessions, scratch, shared media and output logs. Use separate directories for unrelated endpoints. |
-| `AGENT_PROJECT_INSTRUCTIONS` | `1` | Set to `0` to skip project guidance. Global guidance still applies. |
-| `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded file size per attachment. |
-
-### Session guidance
-
-`session/new` reads `$XDG_CONFIG_HOME/bash-harness/AGENTS.md` (default `~/.config/bash-harness/AGENTS.md`), then `AGENTS.md` directly in the session working directory. Project guidance takes precedence. There is no Git, parent directory or skills discovery. Reference additional files in the guidance for the model to read through Bash as needed.
-
-The model receives this guidance as the first text block of **step 1’s user message**, before your prompt. It is not part of the system instructions or the ACP transcript. Keeping step 1 keeps the guidance. `compact_after: 0` drops it with the first prompt; include any still-relevant rules in the handoff.
-
-Missing files are skipped. Existing files must be regular UTF-8 files totaling at most 64 KiB. Project symlinks must resolve inside the working directory. Fork and resume use the original snapshot, even when a fork changes directories. **Start a new session to pick up edits.**
-
-### Media
-
-Text is always enabled. Only declare modalities your endpoint accepts in both prompts and tool outputs. To inspect a file, copy it directly into `$AGENT_MEDIA` during a Bash call. This directory is separate from `$AGENT_SCRATCH` and is removed after the call. Invalid prompt attachments are rejected; invalid files from Bash produce inline errors alongside any valid files. Render document pages to images or extract text first.
-
-| Modality | Formats | Validation |
-| --- | --- | --- |
-| `image` | PNG, JPEG, GIF, WebP | Decode in the declared format with a 128 MiB allocation budget. |
-| `audio` | WAV, MP3 | File signature and size. |
-| `video` | MP4, WebM | File signature and size. Requires client and provider support for this extension (`input_video` with `video_url`). |
+| `AGENT_PROJECT_INSTRUCTIONS` | `1` | Set to `0` to disable project guidance, not global guidance. |
+| `AGENT_MEDIA_BYTES` | `20971520` | Maximum decoded size per attachment in bytes. |
 
 ## ACP exchange
 
-Stdin and stdout carry newline-delimited JSON-RPC 2.0. The server targets the ACP v2 preview in `agent-client-protocol-schema` 1.26.0. Send these lines in order, substituting an existing directory and the returned session ID:
+Stdin and stdout carry newline-delimited JSON-RPC 2.0 using the ACP v2 preview in `agent-client-protocol-schema` 1.26.0. Send these lines in order, substituting an existing directory and the returned session ID:
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"example","version":"1"},"capabilities":{"session":{"rewind":{}}}}}
@@ -65,38 +45,76 @@ Stdin and stdout carry newline-delimited JSON-RPC 2.0. The server targets the AC
 {"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"SESSION_ID","idempotencyKey":"submission-1","prompt":[{"type":"text","text":"Summarize this workspace."}]}}
 ```
 
-Keep stdin open. A prompt returns a `messageId` without waiting for generation. Retry with the same `idempotencyKey` to avoid duplicate submissions. Consume `session/update` notifications through the idle `state_update`. Message chunks append; final snapshots replace content for the same ID. Terminal output is base64 encoded.
+Keep stdin open. A prompt returns a `messageId` without waiting for generation. Retry with the same `idempotencyKey` to avoid duplicate submissions. Read `session/update` notifications through the idle `state_update`. Chunks append; final snapshots replace content for the same ID. Terminal output is base64 encoded.
 
-- **Cancel:** `session/cancel` is a notification that cancels the foreground turn, not previously accepted prompts. `terminal/cancel` and `tool_call/cancel` are requests that stop just the matching command and let the model continue.
-- **Switch:** One session is active at a time. Open, fork, rewind, or set `model` and `effort` while idle. `session/close` cancels the current turn. Queued prompts run in order on resume.
-- **Resume:** Send `session/resume` with `sessionId` and `cwd`. Add `"replayFrom":{"type":"start"}` for full replay through `replay_complete`; omit for no replay. Either way, a `state_update` reports the current state before the response.
-- **Branch:** Advertise `capabilities.session.cursors: {}` for a `cursor_update` anchored before each user message, or `rewind: {}` as above for both operations. Pass `cursorId` to `session/fork` or `session/rewind`. Without a cursor, fork copies through the end.
-- **Manage:** `session/list`, `session/set_title` and `session/delete` work on stored sessions. Delete removes the ledger and scratch, not shared media or spill logs.
+One session is active at a time. While a turn runs, further prompts queue on disk in order. Open, fork, rewind or change `model` and `effort` while idle.
 
-If a queued prompt cannot start, the server sends a `notice` and keeps the queue in order. Restore the missing attachment and resume, or select a configured model if the saved one is unavailable.
+| Operation | Behavior |
+| --- | --- |
+| `session/cancel` | Notification. Stop the foreground turn and proceed to the next queued prompt. |
+| `tool_call/cancel`, `terminal/cancel` | Requests. Stop only the matching command and let the model continue. |
+| `session/close` | Cancel the turn and leave queued prompts for resume. |
+| `session/resume` | Send `sessionId` and `cwd`. Include `"replayFrom":{"type":"start"}` for full history through `replay_complete`; omit for no replay. A `state_update` precedes the response. |
+| `session/fork`, `session/rewind` | Pass `cursorId` to branch or rewind to just before a user message. Fork without a cursor copies through the end. Forks get fresh scratch and no queue. |
+| `session/list`, `session/set_title`, `session/delete` | Manage stored sessions. Delete removes the ledger and scratch, not shared media or spill logs. |
 
-## Bash and compaction
+Advertise `capabilities.session.cursors: {}` for `cursor_update` notifications with forkable positions, or `rewind: {}` as above for both operations. Compaction expires cursors in the replaced history.
 
-`bash(command, timeout_sec?, max_inline_bytes?, compact_after?)` runs a fresh `bash -c` in the session working directory with stdin from `/dev/null`. Calls in a batch run in order. Use `$AGENT_SCRATCH` for persistent scripts and `$AGENT_SESSION` to read the JSONL transcript.
+If a queued prompt cannot start, a `notice` explains why. Restore a missing attachment and resume, or select an available model or effort if the saved selection is unavailable. The queue stays in order.
 
-- **Timeout:** 120 seconds by default; positive fractions are allowed. Timeout and cancellation terminate the process group and preserve partial output. Background jobs can survive normal Bash exit. Redirect their output, save their PIDs and clean them up. Use `wait` for work that must finish within a call.
-- **Output:** The model and terminal receive combined stdout and stderr at completion. Above `max_inline_bytes` (default 32 KiB), they see the head, tail, byte counts and a private log path. Logs contain at most the first 32 MiB of raw output. Both regular and compaction logs are marked partial after a timeout, cancellation, incomplete pipe read or log truncation. `0` suppresses the preview, not diagnostics or the log path. Displayed text escapes NUL and replaces invalid UTF-8.
-- **Steps:** One prompt is a step. Each model response, including all its tool results, is another. The harness sends the meter as a separate `user` message after every step, including the final response. The model sees that final meter on the next request. The meter shows the last completed step and the last provider-reported `usage.input_tokens` against the current model's window. It starts at `[step=1 | last_ctx=0/200000 (0%)]` for a 200K window. Neither the response nor later tool results are added to the count. ACP `usage_update` reports only measured counts.
-- **Compaction:** The instructions encourage compaction at natural task boundaries and require it before continuing work when `last_ctx` is 80% or higher. The harness does not enforce this threshold. The model is told to ignore the meter on a handoff because it still shows the pre-compaction reading, e.g. `[step=48 | last_ctx=176200/200000 (88%)]`. The next reported input count shows the effect of compaction. There is no automatic summary or repeated threshold warning.
+### Session guidance
 
-To compact, print a handoff and name the last completed active step to **keep**. For example, after a prompt at step 1 and an exploratory batch at step 2:
+`session/new` snapshots global `$XDG_CONFIG_HOME/bash-harness/AGENTS.md` (default `~/.config/bash-harness/AGENTS.md`), then `AGENTS.md` directly in the working directory. Project guidance takes precedence. There is no Git, parent-directory or skills discovery. Reference additional files for the model to read through Bash.
+
+Missing files are skipped. Files must be regular UTF-8 files totaling at most 64 KiB. Project symlinks must resolve inside the working directory. Resume and fork reuse the snapshot, even if a fork changes directories. Start a new session to pick up edits.
+
+Guidance appears only in the model's copy of step 1's user message, before the prompt. It is not a system instruction or part of ACP replay. `compact_after: 0` drops it with the first prompt; include any still-relevant rules in the handoff.
+
+## Bash
+
+`bash(command, timeout_sec?, max_inline_bytes?, compact_after?)` runs a fresh `bash -c` in the session directory with stdin from `/dev/null`. Calls in a batch run in order.
+
+| Bash variable | Lifetime and use |
+| --- | --- |
+| `$AGENT_SESSION` | Session JSONL transcript, including compacted history. Treat as read-only. |
+| `$AGENT_SCRATCH` | Session directory for persistent scripts and temporary files. |
+| `$AGENT_MEDIA` | Per-call directory. Copy files here for the model to inspect. Removed after the call. |
+| `$AGENT_MCP_SOCKET` | Set when the client supplies [MCP servers](#mcp-from-bash). |
+
+**Timeout:** 120 seconds by default; positive fractions are allowed. Timeout and cancellation terminate the process group and preserve partial output. Background jobs can survive normal exit. Redirect their output, save their PIDs and clean them up. Use `wait` for work that must finish within a call.
+
+**Output:** The model and terminal receive combined stdout and stderr at completion. Above `max_inline_bytes` (default 32 KiB), they see the head, tail, byte counts and a private log path. A failed log write is reported without stopping the command. `0` hides the preview, not diagnostics or the path. Displayed text escapes NUL and replaces invalid UTF-8. Logs contain at most the first 32 MiB of raw bytes and are marked partial after timeout, cancellation, incomplete pipe reads or log truncation.
+
+### Media
+
+Put files directly in `$AGENT_MEDIA`, not in subdirectories. Invalid Bash attachments produce inline errors alongside valid files. Invalid prompt attachments reject the prompt. Render document pages to images or extract text first.
+
+| Modality | Formats | Validation |
+| --- | --- | --- |
+| `image` | PNG, JPEG, GIF, WebP | Decode in the declared format with a 128 MiB allocation budget. |
+| `audio` | WAV, MP3 | File signature and size. |
+| `video` | MP4, WebM | File signature and size. Requires client and provider support for `input_video` with `video_url`. |
+
+### Context and compaction
+
+A user prompt is one step. A model response with all its tool results is another. After each step the model receives a separate `user` message, for example `[step=1 | last_ctx=0/200000 (0%)]`. The final response's meter appears on the next request. `last_ctx` is the latest reported `usage.input_tokens`, not an estimate: it excludes that response and subsequent tool results. ACP `usage_update` also reports only measured counts.
+
+The model is instructed to compact at natural boundaries and before continuing at 80% or higher. The harness does not enforce that threshold or summarize automatically. A handoff still shows the **pre-compaction** measurement; the next reported count reflects the cut.
+
+To compact, print a handoff and name the last completed active step to **keep**. After a prompt at step 1 and an exploratory batch at step 2:
 
 ```json
 {"command":"cat \"$AGENT_SCRATCH/handoff.txt\"","compact_after":1,"max_inline_bytes":65536}
 ```
 
-This retains the prompt and replaces the exploration with combined output and any media. Use `2` to retain the batch as well, or `0` to replace all active history, including the request. Invalid boundaries are rejected before Bash runs. The command must exit 0, its complete output must fit the inline budget, and the new context must leave at least 10% estimated headroom. Only this check uses a local estimate; it makes no extra API calls. Success skips the rest of the batch.
+This keeps the prompt and replaces the exploration with combined output and any media. Use `2` to keep the batch as well, or `0` to replace all active history, including the request. Invalid boundaries are rejected before Bash runs.
 
-On failure, history is preserved. The tool reports the reason without inlining any command output or media. If the command produced output, the harness also tries to save the raw combined stdout and stderr to a private log (first 32 MiB) and returns its path. You can inspect or edit the log before retrying, or use `cat` with a larger inline budget to retry a complete handoff without regenerating it.
+- **Success** requires exit 0, complete output within the inline budget and at least 10% estimated context headroom. The check is local. Success skips remaining calls in the batch.
+- **Failure** preserves history and reports the reason without previewing output or media. If there was output, the tool tries to save a private raw log with the same 32 MiB cap. Inspect or edit the log, or `cat` a complete log with a larger inline budget to retry.
 
 ## MCP from Bash
 
-Supply `mcpServers` on each new, resumed or forked session. Examples for stdio (absolute executable path) and Streamable HTTP:
+Supply `mcpServers` on each new, resumed or forked session. All supplied servers are available. Example with stdio (absolute executable path) and Streamable HTTP:
 
 ```json
 {
@@ -108,7 +126,7 @@ Supply `mcpServers` on each new, resumed or forked session. Examples for stdio (
 }
 ```
 
-All servers supplied by the client are available to the session. When at least one is configured, Bash receives `AGENT_MCP_SOCKET` and an `mcp` command on `PATH` (equivalent to `bash-harness mcp`):
+With at least one server configured, Bash gets `mcp` on `PATH` (equivalent to `bash-harness mcp`):
 
 ```sh
 mcp list
@@ -121,7 +139,7 @@ printf '%s' '{"query":"example"}' | mcp call search find -
 
 `list` does not connect. Other commands connect on first use and reuse the connection within the session. Stdio servers run in the session directory with the inherited environment minus `OPENAI_API_KEY` and `AGENT_MCP_SOCKET`, plus client overrides.
 
-`mcp call [--full] SERVER TOOL [JSON|-]` takes a JSON object (default `{}`, `-` reads stdin). It prints `structuredContent` when non-null, otherwise the `content` array of blocks. Use `--full` to print the complete MCP result instead. Tool errors (`isError: true`) follow the same output rules on stdout and exit 1. Connection and protocol errors go to stderr and exit 2.
+`mcp call [--full] SERVER TOOL [JSON|-]` accepts an object (default `{}`, `-` reads stdin). It prints non-null `structuredContent`, otherwise the `content` array. Use `--full` for the complete result. Tool errors (`isError: true`) follow the same stdout rules and exit 1. CLI, connection and protocol errors go to stderr and exit 2.
 
 ## Development
 
