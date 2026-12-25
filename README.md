@@ -2,7 +2,7 @@
 
 A Linux [ACP v2](https://agentclientprotocol.com/) server for the OpenAI Responses API. The model gets one tool, `bash`, and decides when to compact its context. An ACP client drives the session over stdio. There is no REPL.
 
-**Run only with trusted clients and projects.** Bash inherits the server user's environment (including credentials), filesystem and network access. Clients can supply MCP executables and URLs. The harness has no sandbox or permission prompts. For isolation, run the whole server in a VM or container. Rewind changes history, not files.
+**Run only with trusted clients and projects.** Bash inherits the server user's environment (including credentials), filesystem and network access. Clients can supply MCP executables and URLs. The harness has no sandbox or permission prompts. For isolation, run the whole server in a VM or container. Rewind changes the transcript, not workspace files.
 
 ## Run
 
@@ -68,6 +68,8 @@ One session is active at a time. While a turn runs, further prompts queue on dis
 | `session/list`, `session/set_title`, `session/delete` | Manage stored sessions. Delete removes the ledger and scratch, not shared media or spill logs. |
 
 Advertise `capabilities.session.cursors: {}` for `cursor_update` notifications with forkable positions, or `rewind: {}` as above for both operations. Compaction expires cursors in the replaced history.
+
+**Rewind is an in-place fork.** It permanently removes the selected user message and all later turns from the session transcript. Step and turn numbers resume from the retained prefix. Rewinding to the first prompt starts again at step 1 with the original guidance. The session ID, title, model, effort, scratch directory and workspace are unchanged. Rewind requires an empty prompt queue. Use fork instead to keep both histories.
 
 If a queued prompt cannot start, a `notice` explains why. Restore a missing attachment and resume, or select an available model or effort if the saved selection is unavailable. The queue stays in order.
 

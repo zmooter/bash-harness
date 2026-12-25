@@ -27,12 +27,14 @@ Persist the stop reason and usage before announcing idle. A failed ledger write 
 | `queued` | Accept a prompt for later insertion. |
 | `item` | Record a Responses item with turn, step and any ACP identifiers, request usage or step boundary. |
 | `compact` | Keep steps through `compact_after` and replace the active tail with a handoff. |
-| `rewind` | Remove turns starting at a user cursor from both views. |
+| `rewind` (legacy) | On replay only, remove turns starting at a user cursor from both views. |
 | `turn_end` | End a turn at its last complete step, dropping any unfinished tail from both views. |
 
 Both views index the same records. **ACP history** retains compacted messages, tools, terminal output and compaction summaries. Replay does not need spill logs. **Model input** contains only active items and handoffs.
 
-Cursors point immediately before user messages. Only active cursors are advertised; a cut expires those in the discarded tail. Rewind appends a record without rolling back files or recycling step numbers. Fork copies the ledger prefix before a cursor (or through the end), excluding queue entries. It gets fresh scratch and can change directories without changing the prefix sent to the model.
+Cursors point immediately before user messages. Only active cursors are advertised; a cut expires those in the discarded tail. Fork and rewind both copy the ledger prefix before a cursor, excluding queue entries so discarded prompts cannot reappear on resume. Folding that prefix restores both views, turn and step counters, and usage. Fork can also copy through the end. It gets fresh scratch and can change directories without changing the prefix sent to the model.
+
+Rewind requires an idle session with an empty queue. Keep the session ID, scratch directory and any later title or configuration changes. Write, sync and fold a locked replacement ledger before atomically renaming it over the original. Hold both locks across the rename and check the inode after acquiring a session lock to reject stale opens. The discarded turns are no longer in `$AGENT_SESSION`; workspace files are not rolled back.
 
 **Recovery:** A record needs its final newline. Reject corrupt complete lines rather than silently deleting them. Trim an unterminated final line and append a cancelled `turn_end` for an interrupted turn. Both views discard the unfinished step; its records and step number remain in the ledger. This preserves interleaved queue and title records without rewriting the transcript. Step boundaries do not depend on provider usage. Report repairs as live notices. Never rerun commands: they may already have changed the workspace.
 

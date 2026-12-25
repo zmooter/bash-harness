@@ -1622,6 +1622,7 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
     let root = dir.path();
     let mut h = Harness::new(root);
     h.prompt("first");
+    let cursor = h.updates.last().unwrap()["cursorId"].clone();
     let image = json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}],"idempotencyKey":"image"});
     let queued = h.rpc("session/prompt", image.clone());
     let media = root.join("media");
@@ -1630,6 +1631,13 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
     h.end();
     let notice = h.until("sessionUpdate", "notice");
     assert!(notice["title"].as_str().unwrap().contains("queue paused"));
+    let error = h.raw("session/rewind", json!({"cursorId":cursor}));
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("queued prompts")
+    );
     let last = h.prompt("last");
     assert!(
         h.raw(
@@ -1749,6 +1757,67 @@ fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
 }
 
 #[test]
+fn rewind_to_start_restores_guidance_and_keeps_session_preferences() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("AGENTS.md"), "original rules").unwrap();
+    let mut h = Harness::new(root);
+    h.prompt("start");
+    let cursor = h.updates.last().unwrap()["cursorId"].clone();
+    let initial = h.end();
+    fs::write(root.join("AGENTS.md"), "changed rules").unwrap();
+    h.rpc("session/set_title", json!({"title":"keep this"}));
+    h.rpc(
+        "session/set_config_option",
+        json!({"configId":"model","type":"id","value":"text"}),
+    );
+    h.rpc(
+        "session/set_config_option",
+        json!({"configId":"effort","type":"id","value":"none"}),
+    );
+    h.prompt("discard this too");
+    h.end();
+    h.rpc("session/rewind", json!({"cursorId":cursor}));
+    h.prompt("start");
+    let next = h.end();
+    assert_eq!(next["input"], initial["input"]);
+    assert_same_prefix(&initial, &next);
+    assert_eq!(next["model"], "text");
+    assert_eq!(next["reasoning"]["effort"], "none");
+    let path = root.join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
+    let records = fs::read_to_string(path).unwrap();
+    assert!(!records.contains("discard this too"));
+    let last: Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
+    assert_eq!(last["turn"], 1);
+    h.rpc("session/close", json!({}));
+    let resumed = h.rpc("session/resume", json!({}));
+    assert_eq!(resumed["configOptions"][0]["currentValue"], "text");
+    assert_eq!(resumed["configOptions"][1]["currentValue"], "none");
+    assert_eq!(
+        h.rpc("session/list", json!({}))["sessions"][0]["title"],
+        "keep this"
+    );
+}
+
+#[test]
+fn rewind_does_not_overwrite_external_edits() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    let original = h.prompt("start");
+    let cursor = h.updates.last().unwrap()["cursorId"].clone();
+    h.end();
+    let path = dir
+        .path()
+        .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{}", json!({"type":"title","title":"external"})).unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(h.raw("session/rewind", json!({"cursorId":cursor}))["error"].is_object());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(h.prompt("start"), original);
+}
+
+#[test]
 fn fork_rewind_and_torn_line_recovery() {
     let dir = tempdir().unwrap();
     let root = dir.path();
@@ -1760,9 +1829,10 @@ fn fork_rewind_and_torn_line_recovery() {
         "setup",
         r#"touch workspace "$AGENT_SCRATCH/keep"; printf '\377'"#,
     )]);
-    h.end();
+    // The queue entry precedes the cut, but its user message does not.
     let removed = h.prompt("remove");
-    let cursor = h.updates.last().unwrap()["cursorId"].clone();
+    h.end();
+    let cursor = h.until("sessionUpdate", "cursor_update")["cursorId"].clone();
     let before = h.end();
     h.rpc("session/fork", json!({"cursorId":cursor,"cwd":root}));
     assert!(
@@ -1772,7 +1842,7 @@ fn fork_rewind_and_torn_line_recovery() {
             .join("keep")
             .exists()
     );
-    h.prompt("branch");
+    h.prompt("remove");
     let branch = h.end();
     assert_same_prefix(&before, &branch);
     assert!(meter(&branch["input"][8]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
@@ -1804,6 +1874,11 @@ fn fork_rewind_and_torn_line_recovery() {
         h.updates.last().unwrap()["sessionUpdate"],
         "session_rewound"
     );
+    let transcript = fs::read_to_string(&path).unwrap();
+    assert!(!transcript.contains(removed.as_str().unwrap()));
+    assert!(!transcript.contains(cursor.as_str().unwrap()));
+    assert!(fs::File::open(&path).unwrap().try_lock().is_err());
+    assert!(h.raw("session/rewind", json!({"cursorId":cursor}))["error"].is_object());
     h.rpc("session/close", json!({}));
     h.updates.clear();
     h.rpc(
@@ -1813,10 +1888,15 @@ fn fork_rewind_and_torn_line_recovery() {
     assert!(!h.updates.iter().any(|u| u["messageId"] == removed));
     assert!(h.terminal_outputs()[0].starts_with("�\n[exit=0"));
     assert!(root.join("workspace").exists());
+    assert!(
+        root.join("scratch")
+            .join(sid.as_str().unwrap())
+            .join("keep")
+            .exists()
+    );
     assert_ne!(h.prompt("remove"), removed);
     let rewound = h.end();
-    assert_same_prefix(&before, &rewound);
-    assert!(meter(&rewound["input"][8]).contains("[step=6 | last_ctx=8600/10000 (86%)]"));
+    assert_eq!(rewound, branch);
     let listed = h.rpc("session/list", json!({}));
     assert_eq!(listed["sessions"][0]["title"], "original");
 }

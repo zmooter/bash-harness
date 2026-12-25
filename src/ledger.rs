@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Write},
-    os::unix::fs::{DirBuilderExt, FileExt},
+    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -106,6 +106,7 @@ pub enum Record {
         #[serde(flatten)]
         handoff: Handoff,
     },
+    // Read legacy append-only rewinds; new rewinds replace the ledger.
     Rewind {
         turn: u64,
         cursor_id: String,
@@ -180,9 +181,19 @@ fn locked(root: &Path, sid: &str) -> Result<(PathBuf, File)> {
     let path = root.join("sessions").join(format!("{sid}.jsonl"));
     let file = File::options().read(true).write(true).open(&path)?;
     file.try_lock().context("session already in use")?;
-    // A concurrent delete holds the lock until it has unlinked the file.
-    fs::metadata(&path)?;
+    // A delete or rewind may have unlinked this inode between open and lock.
+    check_current(&file, &path)?;
     Ok((path, file))
+}
+
+fn check_current(file: &File, path: &Path) -> Result<()> {
+    let held = file.metadata()?;
+    let current = fs::metadata(path)?;
+    ensure!(
+        (held.dev(), held.ino()) == (current.dev(), current.ino()),
+        "ledger replaced; reopen the session"
+    );
+    Ok(())
 }
 
 // Only newline-terminated records count. Listing ignores a torn tail;
@@ -202,7 +213,7 @@ fn scan(file: &File, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<Optio
     Ok(None)
 }
 
-fn publish(path: &Path, records: &[Record]) -> Result<File> {
+fn stage(path: &Path, records: &[Record]) -> Result<NamedTempFile> {
     let dir = path.parent().unwrap();
     let mut tmp = NamedTempFile::new_in(dir)?;
     tmp.as_file().try_lock()?;
@@ -215,12 +226,20 @@ fn publish(path: &Path, records: &[Record]) -> Result<File> {
         writer.flush()?;
     }
     tmp.as_file().sync_all()?;
-    let file = tmp.persist(path)?;
-    File::open(dir)?.sync_all()?;
-    Ok(file)
+    Ok(tmp)
 }
 
 impl Ledger {
+    // A queued submission is already represented by its user item once consumed.
+    // Copying the queue record alone could resurrect a discarded prompt on resume.
+    fn branch_prefix(&self, end: usize) -> Vec<Record> {
+        self.records[..end]
+            .iter()
+            .filter(|r| !matches!(r, Record::Queued { .. }))
+            .cloned()
+            .collect()
+    }
+
     pub fn create(
         settings: &Settings,
         cwd: PathBuf,
@@ -233,11 +252,7 @@ impl Ledger {
                 Some(cid) => src.cursor(cid)?,
                 None => src.records.len(),
             };
-            let mut prefix: Vec<_> = src.records[..end]
-                .iter()
-                .filter(|r| !matches!(r, Record::Queued { .. }))
-                .cloned()
-                .collect();
+            let mut prefix = src.branch_prefix(end);
             if let Record::Meta { cwd: original, .. } = &mut prefix[0] {
                 *original = cwd;
             }
@@ -249,7 +264,8 @@ impl Ledger {
                 config: settings.default.clone(),
             }]
         };
-        let file = publish(&path, &records)?;
+        let file = stage(&path, &records)?.persist(&path)?;
+        File::open(path.parent().unwrap())?.sync_all()?;
         Self::fold(settings, sid, path, file, records)
     }
 
@@ -400,14 +416,19 @@ impl Ledger {
         self.records.push(rec);
     }
 
-    pub fn append(&mut self, rec: Record) -> Result<()> {
-        let mut line = serde_json::to_vec(&rec)?;
-        line.push(b'\n');
-        // Do not overwrite an external edit or append after a failed rollback.
+    // Do not overwrite an external edit or append after a failed rollback.
+    fn check_length(&self) -> Result<()> {
         ensure!(
             self.file.metadata()?.len() == self.end,
             "ledger length changed; reopen the session"
         );
+        Ok(())
+    }
+
+    pub fn append(&mut self, rec: Record) -> Result<()> {
+        let mut line = serde_json::to_vec(&rec)?;
+        line.push(b'\n');
+        self.check_length()?;
         if let Err(error) = self
             .file
             .write_all_at(&line, self.end)
@@ -493,14 +514,33 @@ impl Ledger {
             .context("unknown or expired cursor")
     }
 
-    pub fn rewind(&mut self, cursor: &str) -> Result<()> {
-        let turn = self.records[self.cursor(cursor)?]
-            .turn()
-            .context("cursor outside a turn")?;
-        self.append(Record::Rewind {
-            turn,
-            cursor_id: cursor.into(),
-        })
+    pub fn rewind(&mut self, settings: &Settings, cursor: &str) -> Result<()> {
+        ensure!(self.queue.is_empty(), "cannot rewind with queued prompts");
+        let end = self.cursor(cursor)?;
+        let mut records = self.branch_prefix(end);
+        // Title and model preferences belong to the session, not the conversation.
+        records.extend(
+            self.records[end..]
+                .iter()
+                .filter(|r| matches!(r, Record::Title { .. } | Record::Config { .. }))
+                .cloned(),
+        );
+
+        // Fold before committing. Both inodes stay locked across the rename, and
+        // no fallible work separates the on-disk swap from the in-memory swap.
+        let dir = File::open(self.path.parent().unwrap())?;
+        let (file, tmp) = stage(&self.path, &records)?.into_parts();
+        let replacement = Self::fold(settings, self.id.clone(), self.path.clone(), file, records)?;
+        check_current(&self.file, &self.path)?;
+        self.check_length()?;
+        tmp.persist(&self.path)?;
+        *self = replacement;
+        if let Err(error) = dir.sync_all() {
+            self.notices.push(format!(
+                "Rewound session, but could not sync its directory: {error}"
+            ));
+        }
+        Ok(())
     }
 
     pub fn list(root: &Path, filter: Option<&Path>) -> Result<Value> {

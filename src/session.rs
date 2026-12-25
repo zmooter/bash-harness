@@ -151,7 +151,11 @@ impl Session {
             self.events.rewind,
             "client did not advertise rewind support"
         );
-        self.idle()?.rewind(cursor)?;
+        let mut log = self.idle()?;
+        log.rewind(&self.settings, cursor)?;
+        for notice in log.notices.drain(..) {
+            self.events.notice(&notice);
+        }
         self.events
             .update(json!({"sessionUpdate":"session_rewound","cursorId":cursor}));
         Ok(())
