@@ -1,5 +1,5 @@
 use crate::{
-    config::{Model, RetryPolicy, Settings},
+    config::{Config, RetryPolicy, Settings},
     id,
     ledger::{Handoff, Item, Ledger, PromptPrefix, Record},
     media,
@@ -18,10 +18,10 @@ use std::{
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio_util::io::StreamReader;
 
-const INSTRUCTIONS: &str = r#"Your only tool is bash.
+const INSTRUCTIONS: &str = r#"You are running in bash-harness on Linux. Your only tool is bash. The harness provides no sandbox. Use pwd and date for the current directory and time.
 
 Environment:
-- "$AGENT_SESSION": Session transcript, including history before compaction.
+- "$AGENT_SESSION": Read-only JSONL history before the current step, including compacted steps. One step per line: step, turn, role, optional text, calls, handoff. Interrupted steps may have changed the workspace.
 - "$AGENT_SCRATCH": Persistent session directory for temporary files and reusable scripts.
 - "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
 - If "$AGENT_MCP_SOCKET" is set, access host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.
@@ -30,16 +30,23 @@ Each user prompt is one step. Each model response, including all its tool result
 
 Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing work. Ignore last_ctx immediately after compaction: it still reflects pre-compaction usage."#;
 
-pub fn step_footer(model: &Model, step: u64, tokens: usize) -> String {
-    let size = model.context_window;
+pub fn step_footer(config: &Config, step: u64, tokens: usize) -> String {
+    let size = config.context_window;
     let percent = tokens.saturating_mul(100) / size;
     format!("[step={step} | last_ctx={tokens}/{size} ({percent}%)]")
 }
 
 impl PromptPrefix {
-    pub fn new(sid: &str, step_one_guidance: String) -> Self {
+    pub fn new(sid: &str, step_one_guidance: String, config: &Config) -> Self {
+        let inputs = std::iter::once("text")
+            .chain(config.modalities.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(", ");
         Self {
-            instructions: INSTRUCTIONS.to_owned(),
+            instructions: format!(
+                "{INSTRUCTIONS}\n\nConfigured model: {}\nReasoning effort: {}\nSupported inputs: {inputs}",
+                config.model, config.effort
+            ),
             step_one_guidance,
             tools: vec![bash_tool()],
             prompt_cache_key: sid.to_owned(),
@@ -78,7 +85,7 @@ fn bash_tool() -> Value {
             },"required":["command"],"additionalProperties":false}})
 }
 
-pub fn request(settings: &Settings, model: &Model, log: &Ledger) -> Result<Value> {
+pub fn request(settings: &Settings, log: &Ledger) -> Result<Value> {
     let prefix = log.prefix();
     let mut input = Vec::with_capacity(log.active.len());
     for &i in &log.active {
@@ -92,14 +99,14 @@ pub fn request(settings: &Settings, model: &Model, log: &Ledger) -> Result<Value
         }
     }
     let mut body = json!({
-        "model":model.id,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
+        "model":log.config.model,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
         "prompt_cache_key":prefix.prompt_cache_key,"reasoning":{"effort":log.config.effort,"summary":"auto"},
         "instructions":prefix.instructions,"tools":prefix.tools,
     });
     // Hydrated input can include many base64 attachments. Move it, don't
     // recursively serialize a second copy through json!.
     body["input"] = Value::Array(input);
-    if let Some(limit) = model.max_output_tokens {
+    if let Some(limit) = settings.model(&log.config)?.max_output_tokens {
         body["max_output_tokens"] = limit.get().into();
     }
     Ok(body)
@@ -156,7 +163,7 @@ pub fn compact_boundary(log: &Ledger, after: &Value) -> Result<u64> {
     Ok(step)
 }
 
-fn prefix_usage(log: &Ledger, model: &Model, after: u64) -> usize {
+fn prefix_usage(log: &Ledger, after: u64) -> usize {
     // The first discarded item can measure the retained prefix exactly. Otherwise
     // walk back to the nearest matching measurement, estimating the uncovered tail.
     let prompt = log.prefix();
@@ -169,17 +176,16 @@ fn prefix_usage(log: &Ledger, model: &Model, after: u64) -> usize {
             tail = tail.saturating_add(estimate(&prompt.model_input(record), footer));
         }
         if let Record::Item { data, .. } = record
-            && let Some(request) = &data.request
-            && request.model == model.id
+            && let Some(tokens) = data.input_tokens
         {
-            return request.input_tokens.saturating_add(tail);
+            return tokens.saturating_add(tail);
         }
     }
     let tool_bytes: usize = prompt.tools.iter().map(|tool| tool.to_string().len()).sum();
     tail.saturating_add((prompt.instructions.len() + tool_bytes).div_ceil(4))
 }
 
-pub fn handoff(model: &Model, log: &Ledger, compact_after: u64, out: &Output) -> Result<Handoff> {
+pub fn handoff(log: &Ledger, compact_after: u64, out: &Output) -> Result<Handoff> {
     let summary = out.handoff()?;
     let mut content = vec![input_text(&format!(
         "Handoff from step {}:\n{summary}",
@@ -187,11 +193,10 @@ pub fn handoff(model: &Model, log: &Ledger, compact_after: u64, out: &Output) ->
     ))];
     content.extend_from_slice(&out.media);
     let seed = json!({"type":"message","role":"user","content":content});
-    let footer = step_footer(model, log.step, log.last_input_tokens());
-    let used =
-        prefix_usage(log, model, compact_after).saturating_add(estimate(&seed, Some(&footer)));
+    let footer = step_footer(&log.config, log.step, log.last_input_tokens());
+    let used = prefix_usage(log, compact_after).saturating_add(estimate(&seed, Some(&footer)));
     ensure!(
-        used <= model.context_window - model.context_window.div_ceil(10),
+        used <= log.config.context_window - log.config.context_window.div_ceil(10),
         "prefix and handoff too large; use an earlier cut or shorter summary"
     );
     Ok(Handoff {

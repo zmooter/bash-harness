@@ -17,7 +17,7 @@ base64 = "0.22"
 fastrand = "2"
 futures-util = "0.3"
 httpdate = "1"
-nix = { version = "0.30", features = ["signal", "process"] }
+nix = { version = "0.30", features = ["signal", "process", "fs"] }
 mcp-cli = { path = "crates/mcp-cli" }
 reqwest.workspace = true
 serde = { version = "1", features = ["derive"] }

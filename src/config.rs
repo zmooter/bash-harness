@@ -27,15 +27,22 @@ impl Model {
         self.default_effort.as_deref().unwrap_or(&self.efforts[0])
     }
 
-    pub fn supports(&self, kind: &str) -> bool {
-        self.modalities.iter().any(|m| m == kind)
+    pub fn selection(&self, effort: &str) -> Config {
+        Config {
+            model: self.id.clone(),
+            effort: effort.to_owned(),
+            context_window: self.context_window,
+            modalities: self.modalities.clone(),
+        }
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     pub model: String,
     pub effort: String,
+    pub context_window: usize,
+    pub modalities: Vec<String>,
 }
 
 pub struct RetryPolicy {
@@ -165,8 +172,7 @@ impl Settings {
         }
         let models = load_models()?;
         let first = models.first().context("AGENT_MODELS cannot be empty")?;
-        let model = first.id.clone();
-        let effort = first.default_effort().to_owned();
+        let default = first.selection(first.default_effort());
         let global_instructions = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -188,7 +194,7 @@ impl Settings {
             project_instructions,
             root: fs::canonicalize(root)?,
             models,
-            default: Config { model, effort },
+            default,
             media_bytes: size("AGENT_MEDIA_BYTES", 20 * 1024 * 1024)?,
             endpoint: endpoint()?,
             api_key: env::var("OPENAI_API_KEY").ok().filter(|s| !s.is_empty()),
@@ -218,34 +224,45 @@ impl Settings {
     }
 
     pub fn select(&self, current: &Config, id: &str, value: &str) -> Result<Config> {
-        let mut config = current.clone();
         match id {
             "model" => {
                 let model = self.lookup(value)?;
-                config.model = value.into();
-                if !model.efforts.contains(&config.effort) {
-                    config.effort = model.default_effort().to_owned();
-                }
+                let effort = if model.efforts.contains(&current.effort) {
+                    &current.effort
+                } else {
+                    model.default_effort()
+                };
+                Ok(model.selection(effort))
             }
             "effort" => {
-                config.effort = value.into();
+                let config = self.lookup(&current.model)?.selection(value);
                 self.model(&config)?;
+                Ok(config)
             }
             _ => anyhow::bail!("unknown option: {id}"),
         }
-        Ok(config)
     }
 
-    pub fn options(&self, config: &Config) -> Value {
+    pub fn options(&self, config: &Config, locked: bool) -> Value {
         let option = |v: &str| json!({"value":v,"name":v});
-        let efforts = self
-            .lookup(&config.model)
-            .map_or(&[][..], |m| m.efforts.as_slice());
+        let mut models = vec![option(&config.model)];
+        let mut efforts = vec![option(&config.effort)];
+        if !locked {
+            models = self.models.iter().map(|m| option(&m.id)).collect();
+            if let Ok(model) = self.lookup(&config.model) {
+                efforts = model.efforts.iter().map(|e| option(e)).collect();
+                if !model.efforts.contains(&config.effort) {
+                    efforts.push(option(&config.effort));
+                }
+            } else {
+                models.push(option(&config.model));
+            }
+        }
         json!([
             {"configId":"model","name":"Model","category":"model","type":"select","currentValue":config.model,
-             "options":self.models.iter().map(|m| option(&m.id)).collect::<Vec<_>>()},
+             "options":models},
             {"configId":"effort","name":"Reasoning effort","category":"thought_level","type":"select","currentValue":config.effort,
-             "options":efforts.iter().map(|e| option(e)).collect::<Vec<_>>()}
+             "options":efforts}
         ])
     }
 }

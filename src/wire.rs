@@ -131,9 +131,13 @@ impl Events {
             json!({"sessionUpdate":"terminal_update","terminalId":terminal,"capabilities":null,
             "exitStatus":{"exitCode":data.exit_code}}),
         );
+        let status = match data.status.as_deref() {
+            Some("skipped") => Some("cancelled"),
+            status => status,
+        };
         self.update(
             json!({"sessionUpdate":"tool_call_update","toolCallId":data.item["call_id"],
-            "status":data.status,"capabilities":null,"rawOutput":text}),
+            "status":status,"capabilities":null,"rawOutput":text}),
         );
         Ok(())
     }

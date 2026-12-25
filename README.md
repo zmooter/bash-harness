@@ -6,7 +6,7 @@ A Linux [ACP v2](https://agentclientprotocol.com/) server for the OpenAI Respons
 
 ## Run
 
-Build with stable Rust and put Bash on `PATH`:
+Build with stable Rust and put Bash on `PATH`. Session history uses Linux `memfd_create` and `/proc/self/fd`:
 
 ```sh
 cargo build --release --locked
@@ -22,7 +22,7 @@ export AGENT_MODELS='[
 ```
 
 - `AGENT_MODELS` must be a nonempty JSON array. Each model needs a unique `id` and a positive `context_window` in tokens. New sessions start with the first model.
-- `efforts` defaults to `["low","medium","high"]`. `default_effort` selects an entry without changing the display order; it defaults to the first. Switching models keeps the current effort if supported, otherwise uses the new default. Resume uses the saved settings.
+- `efforts` defaults to `["low","medium","high"]`. `default_effort` selects an entry without changing the display order; it defaults to the first. Choosing a model before the first prompt keeps the current effort if supported, otherwise uses the new model’s default.
 - `max_output_tokens` limits **one response, including reasoning**. Omit it to use the endpoint default. If a turn ends with `max_tokens` before an answer or tool call, check this limit.
 - Text is always enabled. List only [modalities](#media) supported in both prompts and tool outputs.
 
@@ -56,7 +56,9 @@ Stdin and stdout carry newline-delimited JSON-RPC 2.0 using the ACP v2 preview i
 
 Keep stdin open. A prompt returns a `messageId` without waiting for generation. Retry with the same `idempotencyKey` to avoid duplicate submissions. Read `session/update` notifications through the idle `state_update`. Chunks append; final snapshots replace content for the same ID. Terminal output is base64 encoded.
 
-One session is active at a time. While a turn runs, further prompts queue on disk in order. Open, fork, rewind or change `model` and `effort` while idle.
+One session is active at a time. While a turn runs, further prompts queue on disk in order. Open, fork or rewind while idle.
+
+**Choose `model` and `effort` before the first prompt.** The first accepted prompt locks both to avoid replaying opaque reasoning with a different configuration. The client receives a `config_option_update` with just the selected values. Reasserting them is a no-op. Cancellation, compaction (even `compact_after: 0`), resume and forks with retained history do not unlock them. To choose again, start a new session or fork/rewind before the first prompt if its cursor is still active.
 
 | Operation | Behavior |
 | --- | --- |
@@ -64,14 +66,14 @@ One session is active at a time. While a turn runs, further prompts queue on dis
 | `tool_call/cancel`, `terminal/cancel` | Requests. Stop only the matching command and let the model continue. |
 | `session/close` | Cancel the turn and leave queued prompts for resume. |
 | `session/resume` | Send `sessionId` and `cwd`. Include `"replayFrom":{"type":"start"}` for full history through `replay_complete`; omit for no replay. A `state_update` precedes the response. |
-| `session/fork`, `session/rewind` | Pass `cursorId` to branch or rewind to just before a user message. Fork without a cursor copies through the end. Forks get fresh scratch and no queue. |
+| `session/fork`, `session/rewind` | Pass `cursorId` to branch or rewind to just before a user message. Fork without a cursor copies through the end. Forks get fresh scratch and no queue, and can specify a different `cwd`. |
 | `session/list`, `session/set_title`, `session/delete` | Manage stored sessions. Delete removes the ledger and scratch, not shared media or spill logs. |
 
 Advertise `capabilities.session.cursors: {}` for `cursor_update` notifications with forkable positions, or `rewind: {}` as above for both operations. Compaction expires cursors in the replaced history.
 
 **Rewind is an in-place fork.** It permanently removes the selected user message and all later turns from the session transcript. Step and turn numbers resume from the retained prefix. Rewinding to the first prompt starts again at step 1 with the original guidance. The session ID, title, model, effort, scratch directory and workspace are unchanged. Rewind requires an empty prompt queue. Use fork instead to keep both histories.
 
-If a queued prompt cannot start, a `notice` explains why. Restore a missing attachment and resume, or select an available model or effort if the saved selection is unavailable. The queue stays in order.
+The first prompt also fixes the context window and supported input types. A larger window or additional input types on restart apply to new conversations, not existing ones. `max_output_tokens` remains adjustable at startup. If the saved model or effort is unavailable or its capabilities have shrunk, you can still replay the conversation. Generation fails rather than switching settings. A `notice` explains a paused queue. Restore the configuration or missing attachment and resume; queued prompts stay in order.
 
 ### Session guidance
 
@@ -87,7 +89,7 @@ Guidance appears only in the model's copy of step 1's user message, before the p
 
 | Bash variable | Lifetime and use |
 | --- | --- |
-| `$AGENT_SESSION` | Session JSONL transcript, including compacted history. Treat as read-only. |
+| `$AGENT_SESSION` | Read-only, in-memory JSONL history. One line per step before the current batch, including compacted steps. |
 | `$AGENT_SCRATCH` | Session directory for persistent scripts and temporary files. |
 | `$AGENT_MEDIA` | Per-call directory. Copy files here for the model to inspect. Removed after the call. |
 | `$AGENT_MCP_SOCKET` | Set when the client supplies [MCP servers](#mcp-from-bash). |
@@ -95,6 +97,26 @@ Guidance appears only in the model's copy of step 1's user message, before the p
 **Timeout:** 120 seconds by default; positive fractions are allowed. Timeout and cancellation terminate the process group and preserve partial output. Background jobs can survive normal exit. Redirect their output, save their PIDs and clean them up. Use `wait` for work that must finish within a call.
 
 **Output:** The model and terminal receive combined stdout and stderr at completion. Above `max_inline_bytes` (default 32 KiB), they see the head, tail, byte counts and a private log path. A failed log write is reported without stopping the command. `0` hides the preview, not diagnostics or the path. Displayed text escapes NUL and replaces invalid UTF-8. Logs contain at most the first 32 MiB of raw bytes and are marked partial after timeout, cancellation, incomplete pipe reads or log truncation.
+
+### Reading history
+
+`$AGENT_SESSION` is an inherited file descriptor path, not the on-disk ledger. Read it directly inside the call. Do not resolve it with `realpath` or pass the path alone to a process that closes inherited descriptors (such as Python `subprocess` by default). Line N is step N. For example:
+
+```sh
+sed -n '42p' "$AGENT_SESSION"
+jq -r 'select(.role == "user") | .text' "$AGENT_SESSION"
+jq -r '.calls[]? | .command' "$AGENT_SESSION"
+```
+
+```jsonl
+{"step":1,"turn":1,"role":"user","text":"Check the tests."}
+{"step":2,"turn":1,"role":"assistant","calls":[{"command":"cargo test","status":"completed","exit":0,"seconds":1.2,"output":"ok\n"}]}
+{"step":3,"turn":1,"role":"assistant","text":"The tests passed.","stop_reason":"end_turn"}
+```
+
+`text`, visible `reasoning` summaries, `media` paths and `calls` are optional. Calls include inline output and a `spill_path` when available. A successful compaction puts its summary in `handoff` alongside `compact_after`, not in a second user message. The last step of a finished turn carries `stop_reason`. No queued prompts, encrypted reasoning, meters or current-batch results appear here.
+
+An `interrupted: true` step was dropped from replay and model input during crash recovery. A call with `status: "unknown"` has no recorded result and **may have run**. Check the workspace before repeating it. This differs from `skipped` (not run) and `cancelled` (interrupted by cancellation).
 
 ### Media
 

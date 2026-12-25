@@ -271,6 +271,20 @@ fn tool_text<'a>(body: &'a Value, call_id: &str) -> &'a str {
     result["output"].as_str().unwrap()
 }
 
+fn history_lines(body: &Value, id: &str) -> Vec<Value> {
+    let output = tool_text(body, id);
+    let (lines, exit) = output.rsplit_once('\n').unwrap();
+    assert!(exit.starts_with("[exit=0 |"), "{output}");
+    let history: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    for (i, step) in history.iter().enumerate() {
+        assert_eq!(step["step"], i + 1);
+    }
+    history
+}
+
 fn call(name: &str, command: &str) -> Value {
     call_with(name, json!({"command":command}))
 }
@@ -720,7 +734,7 @@ fn invalid_guidance_does_not_publish_a_partial_session() {
 }
 
 #[test]
-fn model_switch_enforces_efforts_and_preserves_supported_choices_across_resume() {
+fn model_and_effort_lock_on_first_prompt_and_follow_retained_history() {
     let root = tempdir().unwrap();
     let models = r#"[
         {"id":"first","context_window":10000,"default_effort":"medium","max_output_tokens":8192},
@@ -732,11 +746,8 @@ fn model_switch_enforces_efforts_and_preserves_supported_choices_across_resume()
     let effort = &new["configOptions"][1];
     assert_eq!(effort["currentValue"], "medium");
     assert_eq!(effort["options"][0]["value"], "low");
-    h.prompt("start");
-    let first = h.end();
-    assert_eq!(first["reasoning"]["effort"], "medium");
-    assert_eq!(first["max_output_tokens"], 8192);
-
+    // A rejected prompt cannot lock the defaults.
+    assert!(h.raw("session/prompt", json!({"prompt":[]}))["error"].is_object());
     let set = |id: &str, value: &str| json!({"type":"id","configId":id,"value":value});
     let method = "session/set_config_option";
     let second = h.rpc(method, set("model", "second"));
@@ -748,18 +759,83 @@ fn model_switch_enforces_efforts_and_preserves_supported_choices_across_resume()
         -32602
     );
     h.rpc(method, set("effort", "none"));
-    h.prompt("second");
-    let body = h.end();
-    assert_eq!(body["reasoning"]["effort"], "none");
-    assert!(body.get("max_output_tokens").is_none());
-
     h.rpc(method, set("effort", "high"));
     let first = h.rpc(method, set("model", "first"));
     assert_eq!(first["configOptions"][1]["currentValue"], "high");
+    h.rpc(method, set("model", "second"));
+    h.rpc(method, set("effort", "none"));
+    h.prompt("start");
+    let cursor = h.updates.last().unwrap()["cursorId"].clone();
+    let locked = h
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u["sessionUpdate"] == "config_option_update")
+        .unwrap()["configOptions"]
+        .clone();
+    for option in locked.as_array().unwrap() {
+        assert_eq!(option["options"].as_array().unwrap().len(), 1);
+        assert_eq!(option["currentValue"], option["options"][0]["value"]);
+    }
+    assert_eq!(
+        h.rpc(method, set("model", "second"))["configOptions"],
+        locked
+    );
+    assert_eq!(
+        h.raw(method, set("effort", "high"))["error"]["code"],
+        -32602
+    );
+    let body = h.end();
+    assert_eq!(body["reasoning"]["effort"], "none");
+    assert!(body.get("max_output_tokens").is_none());
+    let instructions = body["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Configured model: second"));
+    assert!(instructions.contains("Reasoning effort: none"));
+    assert_eq!(
+        h.raw(method, set("model", "first"))["error"]["code"],
+        -32602
+    );
     h.rpc("session/close", json!({}));
-    h.rpc("session/resume", json!({"cwd":root.path()}));
-    h.prompt("resumed");
-    assert_eq!(h.end()["reasoning"]["effort"], "high");
+    let resumed = h.rpc("session/resume", json!({"cwd":root.path()}));
+    assert_eq!(resumed["configOptions"], locked);
+    assert_eq!(
+        h.rpc(method, set("effort", "none"))["configOptions"],
+        locked
+    );
+    assert_eq!(
+        h.raw(method, set("effort", "high"))["error"]["code"],
+        -32602
+    );
+    let branch = h.rpc("session/fork", json!({}));
+    assert_eq!(branch["configOptions"], locked);
+    h.prompt("follow-up");
+    let later = h.updates.last().unwrap()["cursorId"].clone();
+    assert_same_prefix(&body, &h.end());
+    h.rpc("session/rewind", json!({"cursorId":later}));
+    assert_eq!(
+        h.raw(method, set("model", "first"))["error"]["code"],
+        -32602
+    );
+    let empty = h.rpc("session/fork", json!({"cursorId":cursor}));
+    assert_eq!(
+        empty["configOptions"][0]["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    h.rpc(method, set("model", "first"));
+    h.prompt("start");
+    let fresh = h.end();
+    assert_eq!(fresh["model"], "first");
+    assert_eq!(fresh["reasoning"]["effort"], "medium");
+    assert_eq!(fresh["max_output_tokens"], 8192);
+    assert!(
+        fresh["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Configured model: first")
+    );
 }
 
 #[test]
@@ -1152,11 +1228,7 @@ fn meter_always_shows_the_last_reported_input() {
         .map(|u| u["used"].as_u64().unwrap())
         .collect();
     assert_eq!(updates, [8000, 8600]);
-    h.rpc(
-        "session/set_config_option",
-        json!({"configId":"model","type":"id","value":"text"}),
-    );
-    h.prompt("different model");
+    h.prompt("next turn");
     let changed = h.end();
     assert_eq!(
         meter(changed["input"].as_array().unwrap().last().unwrap()),
@@ -1664,16 +1736,18 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
 }
 
 #[test]
-fn incompatible_saved_settings_pause_the_queue_until_reconfigured() {
+fn unavailable_settings_pause_the_queue_until_restored() {
     let replacement =
         json!({"id":"new","context_window":10000,"efforts":["high"],"modalities":["image"]});
     let changed_efforts =
         json!({"id":"vision","context_window":10000,"efforts":["high"],"modalities":["image"]});
     let lost_images = json!({"id":"vision","context_window":10000});
+    let smaller_window = json!({"id":"vision","context_window":5000,"modalities":["image"]});
     for (models, option, value) in [
         (json!([replacement]), "model", "new"),
         (json!([changed_efforts]), "effort", "high"),
         (json!([lost_images, replacement]), "model", "new"),
+        (json!([smaller_window]), "effort", "high"),
     ] {
         let root = tempdir().unwrap();
         let mut h = Harness::new(root.path());
@@ -1684,15 +1758,26 @@ fn incompatible_saved_settings_pause_the_queue_until_reconfigured() {
         drop(h);
 
         let mut h = Harness::launch(root.path(), &[("AGENT_MODELS", &models.to_string())]);
-        h.sid = sid;
-        h.rpc("session/resume", json!({"cwd":root.path()}));
-        assert_eq!(h.updates.last().unwrap()["state"], "idle");
-        h.rpc(
-            "session/set_config_option",
-            json!({"configId":option,"type":"id","value":value}),
+        h.sid = sid.clone();
+        let resumed = h.rpc(
+            "session/resume",
+            json!({"cwd":root.path(),"replayFrom":{"type":"start"}}),
         );
+        assert_eq!(h.updates.last().unwrap()["state"], "idle");
+        assert_eq!(resumed["configOptions"][0]["currentValue"], "vision");
+        assert_eq!(
+            h.raw(
+                "session/set_config_option",
+                json!({"configId":option,"type":"id","value":value}),
+            )["error"]["code"],
+            -32602
+        );
+        drop(h);
+        let mut h = Harness::launch(root.path(), &[]);
+        h.sid = sid;
+        h.rpc("session/resume", json!({}));
         let request = h.end();
-        assert_eq!(request["reasoning"]["effort"], "high");
+        assert_eq!(request["reasoning"]["effort"], "low");
         assert_eq!(request["input"][2]["content"][0]["text"], "queued");
         assert_eq!(h.prompt("queued"), queued);
     }
@@ -1728,7 +1813,16 @@ fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
     );
     h.updates.clear();
     h.rpc("session/resume", json!({}));
-    let after = h.end();
+    let after = h.respond(&[call("inspect", r#"cat "$AGENT_SESSION""#)]);
+    let history = history_lines(&h.end(), "inspect");
+    assert_eq!(history.len(), 4);
+    assert_eq!(history[1]["handoff"], "keep\n");
+    assert_eq!(history[2]["interrupted"], true);
+    assert_eq!(history[2]["stop_reason"], "cancelled");
+    assert_eq!(history[2]["calls"][0]["output"], "first\n");
+    assert_eq!(history[2]["calls"][1]["status"], "unknown");
+    assert_eq!(history[2]["calls"][2]["status"], "unknown");
+    assert_eq!(history[3]["text"], "next");
     assert!(fs::read(&path).unwrap().starts_with(&interrupted));
     assert!(h.updates.iter().any(|u| u["sessionUpdate"] == "notice"));
     assert!(h.updates.iter().any(|u| u["messageId"] == queued));
@@ -1737,10 +1831,9 @@ fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
     assert_eq!(after["input"][0], before["input"][0]);
     assert_eq!(after["input"][2]["content"][0]["text"], "next");
     // The interrupted step is still in the ledger; never reuse its number.
-    assert_eq!(
-        meter(&after["input"][3]),
-        "[step=4 | last_ctx=8600/10000 (86%)]"
-    );
+    let footer = meter(&after["input"][3]);
+    assert!(footer.contains("Step 3 was interrupted"));
+    assert!(footer.ends_with("[step=4 | last_ctx=8600/10000 (86%)]"));
     h.rpc("session/close", json!({}));
     h.updates.clear();
     h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
@@ -1767,6 +1860,22 @@ fn rewind_to_start_restores_guidance_and_keeps_session_preferences() {
     let initial = h.end();
     fs::write(root.join("AGENTS.md"), "changed rules").unwrap();
     h.rpc("session/set_title", json!({"title":"keep this"}));
+    h.prompt("discard this too");
+    h.end();
+    h.rpc("session/rewind", json!({"cursorId":cursor}));
+    let options = h
+        .updates
+        .iter()
+        .rev()
+        .find(|u| u["sessionUpdate"] == "config_option_update")
+        .unwrap();
+    assert_eq!(
+        options["configOptions"][0]["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     h.rpc(
         "session/set_config_option",
         json!({"configId":"model","type":"id","value":"text"}),
@@ -1775,13 +1884,10 @@ fn rewind_to_start_restores_guidance_and_keeps_session_preferences() {
         "session/set_config_option",
         json!({"configId":"effort","type":"id","value":"none"}),
     );
-    h.prompt("discard this too");
-    h.end();
-    h.rpc("session/rewind", json!({"cursorId":cursor}));
     h.prompt("start");
     let next = h.end();
     assert_eq!(next["input"], initial["input"]);
-    assert_same_prefix(&initial, &next);
+    assert_ne!(initial["instructions"], next["instructions"]);
     assert_eq!(next["model"], "text");
     assert_eq!(next["reasoning"]["effort"], "none");
     let path = root.join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
@@ -1987,4 +2093,172 @@ fn cancellation_scope_and_timeouts() {
     let _held = read_post(&h.provider, "/v1/responses");
     h.cancel();
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
+    h.prompt("inspect cancellations");
+    h.respond(&[call_with(
+        "history",
+        json!({"command":r#"cat "$AGENT_SESSION""#, "max_inline_bytes":65536}),
+    )]);
+    let body = h.end();
+    let lines = history_lines(&body, "history");
+    let timed_out = &lines[1]["calls"][2];
+    assert_eq!(timed_out["status"], "failed");
+    assert!(Path::new(timed_out["spill_path"].as_str().unwrap()).is_file());
+    assert_eq!(lines[4]["calls"][0]["status"], "cancelled");
+    assert_eq!(lines[4]["calls"][1]["status"], "skipped");
+    assert_eq!(lines[4]["stop_reason"], "cancelled");
+    assert!(lines[4].get("interrupted").is_none());
+    assert_eq!(lines[5]["role"], "user");
+    assert_eq!(lines[5]["stop_reason"], "cancelled");
+}
+
+#[test]
+fn bash_history_is_one_read_only_line_per_prior_step() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.rpc(
+        "session/prompt",
+        json!({"prompt":[
+            {"type":"text","text":"one\ntwo"},
+            {"type":"image","mimeType":"image/png","data":PNG}
+        ]}),
+    );
+    h.prompt("queued");
+    let inspect = r#"cat "$AGENT_SESSION""#;
+    let checked = r#"
+        set -e
+        [[ $(readlink "$AGENT_SESSION") == /memfd:* ]]
+        [[ $(stat -Lc '%a' "$AGENT_SESSION") == 400 ]]
+        if { echo bad >&"${AGENT_SESSION##*/}"; } 2>/dev/null; then exit 1; fi
+        # Owner permissions alone do not prevent reopening /proc/self/fd/N.
+        chmod 600 "$AGENT_SESSION"
+        if { echo bad >> "$AGENT_SESSION"; } 2>/dev/null; then exit 1; fi
+        if { : > "$AGENT_SESSION"; } 2>/dev/null; then exit 1; fi
+        chmod 400 "$AGENT_SESSION"
+        [[ $(wc -l < "$AGENT_SESSION") == 1 ]]
+        cat "$AGENT_SESSION"
+    "#;
+    h.respond(&[
+        json!({"type":"reasoning","encrypted_content":"secret","summary":[{"text":"visible"}]}),
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]}),
+        call("check", checked),
+        call("again", inspect),
+        call("media", r#"cp media/*.png "$AGENT_MEDIA/out.png"; printf 'a\nb'; exit 3"#),
+    ]);
+    let first = h.respond(&[
+        compact("compact", "printf handoff", 0),
+        call("skip", "echo skipped"),
+    ]);
+    let user = history_lines(&first, "check");
+    assert_eq!(user, history_lines(&first, "again"));
+    assert_eq!(user.len(), 1);
+    assert_eq!(user[0]["text"], "one\ntwo");
+    assert!(Path::new(user[0]["media"][0].as_str().unwrap()).is_file());
+    h.respond(&[call("inspect", inspect)]);
+    let history = history_lines(&h.end(), "inspect");
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0], user[0]);
+    assert!(!json!(history).to_string().contains("secret"));
+    assert_eq!(history[1]["text"], "checking");
+    assert_eq!(history[1]["reasoning"], "visible");
+    let calls = &history[1]["calls"];
+    assert_eq!(calls[0]["command"], checked);
+    assert_eq!(calls[2]["exit"], 3);
+    assert_eq!(calls[2]["media"], user[0]["media"]);
+    assert_eq!(calls[2]["output"], "a\nb");
+    assert_eq!(history[2]["compact_after"], 0);
+    assert_eq!(history[2]["handoff"], "handoff");
+    assert!(history[2]["calls"][0].get("output").is_none());
+    assert_eq!(history[2]["calls"][1]["status"], "skipped");
+    h.respond(&[call("queued", r#"tail -n 2 "$AGENT_SESSION""#)]);
+    let next = h.end();
+    let mut lines = tool_text(&next, "queued").lines();
+    let end: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let queued: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(end["step"], 5);
+    assert_eq!(end["stop_reason"], "end_turn");
+    assert_eq!(
+        queued,
+        json!({"step":6,"turn":2,"role":"user","text":"queued"})
+    );
+    assert_eq!(
+        h.raw(
+            "session/set_config_option",
+            json!({"configId":"effort","type":"id","value":"high"})
+        )["error"]["code"],
+        -32602
+    );
+}
+
+#[test]
+fn history_is_rebuilt_for_rewind_resume_and_fork() {
+    let dir = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("first");
+    h.end();
+    h.prompt("discard");
+    let cursor = h.updates.last().unwrap()["cursorId"].clone();
+    let inspect = call("inspect", r#"cat "$AGENT_SESSION""#);
+    h.respond(std::slice::from_ref(&inspect));
+    assert_eq!(history_lines(&h.end(), "inspect")[2]["text"], "discard");
+    h.rpc("session/rewind", json!({"cursorId":cursor}));
+    h.prompt("replace");
+    let cursor = h.updates.last().unwrap()["cursorId"].clone();
+    h.respond(std::slice::from_ref(&inspect));
+    let history = history_lines(&h.end(), "inspect");
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[2]["text"], "replace");
+    h.rpc("session/close", json!({}));
+    h.rpc("session/resume", json!({}));
+    h.prompt("resume");
+    h.respond(std::slice::from_ref(&inspect));
+    assert_eq!(history_lines(&h.end(), "inspect")[..3], history);
+    h.rpc(
+        "session/fork",
+        json!({"cursorId":cursor, "cwd":other.path()}),
+    );
+    h.prompt("branch");
+    h.respond(&[inspect, call("directory", "pwd")]);
+    let fork = h.end();
+    assert!(tool_text(&fork, "directory").starts_with(other.path().to_str().unwrap()));
+    let fork = history_lines(&fork, "inspect");
+    assert_eq!(fork.len(), 3);
+    assert_eq!(fork[..2], history[..2]);
+    assert_eq!(fork[2]["text"], "branch");
+}
+
+#[test]
+fn runtime_capabilities_freeze_at_first_acceptance_but_output_cap_is_tunable() {
+    let root = tempdir().unwrap();
+    let h = Harness::new(root.path());
+    let sid = h.sid.clone();
+    drop(h);
+
+    // Even after restart, an unused session can take the current defaults for
+    // the selected ID. No capabilities were promised to a provider yet.
+    let text_only = r#"[{"id":"vision","context_window":12000}]"#;
+    let mut h = Harness::launch(root.path(), &[("AGENT_MODELS", text_only)]);
+    h.sid = sid.clone();
+    h.rpc("session/resume", json!({}));
+    h.prompt("first");
+    let first = h.end();
+    let instructions = first["instructions"].as_str().unwrap();
+    assert!(instructions.ends_with("Supported inputs: text"));
+    assert!(!instructions.contains("Context window:"));
+    drop(h);
+
+    let expanded = r#"[{"id":"vision","context_window":24000,"modalities":["image"],"max_output_tokens":1234}]"#;
+    let mut h = Harness::launch(root.path(), &[("AGENT_MODELS", expanded)]);
+    h.sid = sid;
+    h.rpc("session/resume", json!({}));
+    let image = json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}]});
+    assert!(h.raw("session/prompt", image)["error"].is_object());
+    h.prompt("second");
+    let second = h.end();
+    assert_same_prefix(&first, &second);
+    assert_eq!(
+        meter(&second["input"][5]),
+        "[step=3 | last_ctx=8600/12000 (71%)]"
+    );
+    assert_eq!(second["max_output_tokens"], 1234);
 }

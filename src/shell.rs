@@ -1,5 +1,5 @@
 use crate::{
-    config::{Model, Settings},
+    config::{Config, Settings},
     id, media,
 };
 use anyhow::{Result, ensure};
@@ -11,8 +11,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
-    fs::Permissions,
+    fs::{File, Permissions},
     io::Write,
+    os::fd::AsRawFd,
     os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::Stdio,
@@ -43,9 +44,10 @@ struct Args {
 }
 
 pub struct Invocation {
+    pub config: Config,
     pub cwd: PathBuf,
     pub scratch: PathBuf,
-    pub transcript: PathBuf,
+    pub transcript: File,
     pub cancel: CancellationToken,
 }
 
@@ -285,7 +287,6 @@ impl Invocation {
     pub async fn run(
         &self,
         settings: &Settings,
-        model: &Model,
         args: Value,
         mcp: Option<&mcp_cli::Environment>,
     ) -> Result<Output> {
@@ -310,6 +311,17 @@ impl Invocation {
         if let Some(mcp) = mcp {
             mcp.apply(&mut command);
         }
+        let fd = self.transcript.as_raw_fd();
+        // SAFETY: only async-signal-safe fcntl in the child. The reader lives
+        // through spawn. Neither it nor the writer leaks into unrelated execs.
+        unsafe {
+            command.pre_exec(move || {
+                if nix::libc::fcntl(fd, nix::libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let mut child = command
             .arg("-c")
             .arg(args.command)
@@ -317,7 +329,7 @@ impl Invocation {
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
             .stderr(writer)
-            .env("AGENT_SESSION", &self.transcript)
+            .env("AGENT_SESSION", format!("/proc/self/fd/{fd}"))
             .env("AGENT_SCRATCH", &self.scratch)
             .env("AGENT_MEDIA", media_dir.path())
             .process_group(0)
@@ -387,11 +399,12 @@ impl Invocation {
         result.seconds = start.elapsed().as_secs_f64();
         capture.finish(&mut result, args.compact_after.is_some());
         if !result.cancelled {
-            result.media = media::collect(settings, model, media_dir.path(), &mut diagnostic)
-                .unwrap_or_else(|e| {
-                    diagnostic.push_str(&format!("\nCannot read AGENT_MEDIA: {e}"));
-                    vec![]
-                });
+            result.media =
+                media::collect(settings, &self.config, media_dir.path(), &mut diagnostic)
+                    .unwrap_or_else(|e| {
+                        diagnostic.push_str(&format!("\nCannot read AGENT_MEDIA: {e}"));
+                        vec![]
+                    });
         }
         // Only command output belongs in the handoff, not harness diagnostics.
         result.command_len = result.text.len();

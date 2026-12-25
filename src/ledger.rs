@@ -1,6 +1,8 @@
 use crate::{
     config::{Config, Settings},
-    guidance, id,
+    guidance,
+    history::Transcript,
+    id,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -26,16 +28,9 @@ pub struct Submission {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PromptPrefix {
     pub instructions: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub step_one_guidance: String,
     pub tools: Vec<Value>,
     pub prompt_cache_key: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct RequestUsage {
-    pub model: String,
-    pub input_tokens: usize,
 }
 
 pub fn input_tokens(usage: &Value) -> Option<usize> {
@@ -47,7 +42,7 @@ pub struct Item {
     pub item: Value,
     // On the first response item: measures the active prefix *before* this item.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub request: Option<RequestUsage>,
+    pub input_tokens: Option<usize>,
     // A rendered footer marks the last record of a complete step, even without usage.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub footer: Option<String>,
@@ -63,6 +58,8 @@ pub struct Item {
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spill_path: Option<PathBuf>,
 }
@@ -87,9 +84,6 @@ pub enum Record {
     Title {
         title: String,
     },
-    Config {
-        config: Config,
-    },
     Queued {
         #[serde(flatten)]
         prompt: Submission,
@@ -105,11 +99,6 @@ pub enum Record {
         step: u64,
         #[serde(flatten)]
         handoff: Handoff,
-    },
-    // Read legacy append-only rewinds; new rewinds replace the ledger.
-    Rewind {
-        turn: u64,
-        cursor_id: String,
     },
     TurnEnd {
         turn: u64,
@@ -155,7 +144,8 @@ impl Record {
 
 pub struct Ledger {
     pub id: String,
-    pub path: PathBuf,
+    path: PathBuf,
+    transcript: Transcript,
     pub scratch: PathBuf,
     file: File,
     // The file holds exactly `records`, in `end` bytes.
@@ -259,7 +249,11 @@ impl Ledger {
             prefix
         } else {
             vec![Record::Meta {
-                prefix: PromptPrefix::new(&sid, guidance::snapshot(settings, &cwd)?),
+                prefix: PromptPrefix::new(
+                    &sid,
+                    guidance::snapshot(settings, &cwd)?,
+                    &settings.default,
+                ),
                 cwd,
                 config: settings.default.clone(),
             }]
@@ -320,6 +314,7 @@ impl Ledger {
         let mut log = Self {
             id,
             path,
+            transcript: Transcript::default(),
             end: file.metadata()?.len(),
             file,
             scratch,
@@ -346,7 +341,7 @@ impl Ledger {
             .iter()
             .rev()
             .find_map(|&i| match &self.records[i] {
-                Record::Item { data, .. } => data.request.as_ref().map(|r| r.input_tokens),
+                Record::Item { data, .. } => data.input_tokens,
                 Record::TurnEnd { usage, .. } => input_tokens(usage),
                 _ => None,
             })
@@ -372,7 +367,6 @@ impl Ledger {
         let i = self.records.len();
         match &rec {
             Record::Meta { .. } | Record::Title { .. } => {}
-            Record::Config { config } => self.config = config.clone(),
             Record::Queued { prompt } => self.queue.push_back(prompt.clone()),
             Record::Item { data, .. } => {
                 // Message IDs are unique, so only the queued prompt's own item matches.
@@ -387,12 +381,6 @@ impl Ledger {
                 self.active
                     .truncate(self.through(handoff.compact_after).len());
                 self.active.push(i);
-            }
-            Record::Rewind { turn, .. } => {
-                for view in [&mut self.active, &mut self.history] {
-                    let keep = view.partition_point(|&i| self.records[i].turn().unwrap() < *turn);
-                    view.truncate(keep);
-                }
             }
             Record::TurnEnd { .. } => {
                 // A turn ends at its last complete step. Live turns only end there;
@@ -459,7 +447,18 @@ impl Ledger {
         })
     }
 
-    pub fn insert(&mut self, p: Submission, footer: String) -> Result<()> {
+    pub fn insert(&mut self, p: Submission, mut footer: String) -> Result<()> {
+        // Recovery keeps the interrupted step number but removes it from active input.
+        if self
+            .active
+            .last()
+            .is_some_and(|&i| self.records[i].step() != Some(self.step))
+        {
+            footer = format!(
+                "[Step {} was interrupted. Commands may have changed the workspace; check before repeating them.]\n{footer}",
+                self.step
+            );
+        }
         let data = Item {
             item: p.item,
             footer: Some(footer),
@@ -514,18 +513,47 @@ impl Ledger {
             .context("unknown or expired cursor")
     }
 
+    pub fn transcript(&mut self, settings: &Settings) -> Result<File> {
+        self.transcript
+            .reader(&self.records, self.step, &settings.root)
+    }
+
+    pub fn options(&self, settings: &Settings) -> Value {
+        settings.options(&self.config, self.turn != 0)
+    }
+
+    // Before the first prompt there is no provider history to invalidate. Replace
+    // the metadata and frozen instructions together, not as replayable switches.
+    pub fn configure(&mut self, settings: &Settings, config: Config) -> Result<()> {
+        ensure!(
+            self.turn == 0,
+            "model and effort are locked after the first prompt"
+        );
+        let mut records = self.records.clone();
+        records[0] = Record::Meta {
+            cwd: self.cwd.clone(),
+            prefix: PromptPrefix::new(&self.id, self.prefix().step_one_guidance.clone(), &config),
+            config,
+        };
+        self.replace(settings, records)
+    }
+
     pub fn rewind(&mut self, settings: &Settings, cursor: &str) -> Result<()> {
         ensure!(self.queue.is_empty(), "cannot rewind with queued prompts");
         let end = self.cursor(cursor)?;
         let mut records = self.branch_prefix(end);
-        // Title and model preferences belong to the session, not the conversation.
+        // The title belongs to the session, not the conversation.
         records.extend(
             self.records[end..]
                 .iter()
-                .filter(|r| matches!(r, Record::Title { .. } | Record::Config { .. }))
+                .filter(|r| matches!(r, Record::Title { .. }))
                 .cloned(),
         );
 
+        self.replace(settings, records)
+    }
+
+    fn replace(&mut self, settings: &Settings, records: Vec<Record>) -> Result<()> {
         // Fold before committing. Both inodes stay locked across the rename, and
         // no fallible work separates the on-disk swap from the in-memory swap.
         let dir = File::open(self.path.parent().unwrap())?;
@@ -537,7 +565,7 @@ impl Ledger {
         *self = replacement;
         if let Err(error) = dir.sync_all() {
             self.notices.push(format!(
-                "Rewound session, but could not sync its directory: {error}"
+                "Replaced ledger, but could not sync its directory: {error}"
             ));
         }
         Ok(())

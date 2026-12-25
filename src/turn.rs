@@ -1,7 +1,7 @@
 use crate::{
-    config::{Model, Settings},
+    config::Settings,
     id,
-    ledger::{Handoff, Item, Ledger, Record, RequestUsage, input_tokens},
+    ledger::{Handoff, Item, Ledger, Record, input_tokens},
     responses,
     shell::{Invocation, Output},
     wire::{Events, arguments, compacted},
@@ -48,7 +48,6 @@ impl Worker {
 
     pub fn start(
         settings: Rc<Settings>,
-        model: Model,
         log: SharedLog,
         events: Events,
         mcp: Option<mcp_cli::Environment>,
@@ -56,7 +55,6 @@ impl Worker {
         let control = Rc::new(Control::default());
         let turn = Turn {
             settings,
-            model,
             log,
             events,
             mcp,
@@ -72,7 +70,6 @@ impl Worker {
 
 struct Turn {
     settings: Rc<Settings>,
-    model: Model,
     log: SharedLog,
     events: Events,
     mcp: Option<mcp_cli::Environment>,
@@ -133,7 +130,7 @@ impl Turn {
     }
 
     async fn request(&self) -> Result<responses::Response> {
-        let body = responses::request(&self.settings, &self.model, &self.log.borrow())?;
+        let body = responses::request(&self.settings, &self.log.borrow())?;
         responses::stream(&self.settings, body, &self.events).await
     }
 
@@ -144,14 +141,11 @@ impl Turn {
         let step = log.step + 1;
         self.usage = response.usage;
         let measured = input_tokens(&self.usage);
-        let mut request = measured.map(|input_tokens| RequestUsage {
-            model: self.model.id.clone(),
-            input_tokens,
-        });
+        let mut request = measured;
         let mut calls = Vec::new();
         let mut items = response.items.into_iter();
         while let Some(mut data) = items.next() {
-            data.request = request.take();
+            data.input_tokens = request.take();
             if data.item["type"] == "function_call" {
                 calls.push(data.clone());
             } else {
@@ -159,13 +153,13 @@ impl Turn {
                 if items.len() == 0 && calls.is_empty() {
                     // A single-item response hasn't stored its usage yet.
                     let tokens = measured.unwrap_or_else(|| log.last_input_tokens());
-                    data.footer = Some(responses::step_footer(&self.model, step, tokens));
+                    data.footer = Some(responses::step_footer(&log.config, step, tokens));
                 }
             }
             log.append(Record::Item { turn, step, data })?;
         }
         if let Some(tokens) = measured {
-            self.events.usage(tokens, self.model.context_window);
+            self.events.usage(tokens, log.config.context_window);
         }
         Ok(calls)
     }
@@ -187,7 +181,7 @@ impl Turn {
                 compact = handoff;
                 output
             };
-            self.finish_call(call, out, calls.len() == 0 && compact.is_none())?;
+            self.finish_call(call, out, skip, calls.len() == 0 && compact.is_none())?;
         }
         if let Some(handoff) = compact {
             self.commit(handoff)?;
@@ -210,7 +204,7 @@ impl Turn {
         let result = match boundary {
             Ok(step) => {
                 out = self.execute(call, args).await;
-                responses::handoff(&self.model, &self.log.borrow(), step, &out)
+                responses::handoff(&self.log.borrow(), step, &out)
             }
             Err(error) => Err(error),
         };
@@ -254,28 +248,34 @@ impl Turn {
 
     async fn execute(&self, call: &Item, args: Value) -> Output {
         let cancel = self.control.cancel.child_token();
+        let invocation = {
+            let mut log = self.log.borrow_mut();
+            Invocation {
+                config: log.config.clone(),
+                cwd: log.cwd.clone(),
+                scratch: log.scratch.clone(),
+                transcript: match log.transcript(&self.settings) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        return Output::error(format!("Cannot prepare session history: {e:#}"));
+                    }
+                },
+                cancel: cancel.clone(),
+            }
+        };
         *self.control.target.borrow_mut() = Some(Target {
             call: call.item["call_id"].as_str().unwrap().into(),
             terminal: call.terminal_id.clone().unwrap(),
-            cancel: cancel.clone(),
+            cancel,
         });
-        let invocation = {
-            let log = self.log.borrow();
-            Invocation {
-                cwd: log.cwd.clone(),
-                scratch: log.scratch.clone(),
-                transcript: log.path.clone(),
-                cancel,
-            }
-        };
         let result = invocation
-            .run(&self.settings, &self.model, args, self.mcp.as_ref())
+            .run(&self.settings, args, self.mcp.as_ref())
             .await;
         *self.control.target.borrow_mut() = None;
         result.unwrap_or_else(|e| Output::error(format!("bash error: {e}")))
     }
 
-    fn finish_call(&self, call: Item, out: Output, last: bool) -> Result<()> {
+    fn finish_call(&self, call: Item, out: Output, skipped: bool, last: bool) -> Result<()> {
         let mut log = self.log.borrow_mut();
         let turn = log.turn;
         let step = log.step;
@@ -302,11 +302,12 @@ impl Turn {
         let data = Item {
             item,
             footer: last
-                .then(|| responses::step_footer(&self.model, step, log.last_input_tokens())),
+                .then(|| responses::step_footer(&log.config, step, log.last_input_tokens())),
             terminal_id: call.terminal_id,
             exit_code: out.code,
             spill_path: out.spill_path,
-            status: Some(status.into()),
+            status: Some(if skipped { "skipped" } else { status }.into()),
+            seconds: (!skipped).then_some(out.seconds),
             ..Item::default()
         };
         log.append(Record::Item { turn, step, data })?;

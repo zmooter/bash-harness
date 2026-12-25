@@ -1,5 +1,5 @@
 use crate::{
-    config::{Model, Settings},
+    config::Settings,
     id,
     ledger::{Ledger, Record, Submission},
     media, responses,
@@ -18,24 +18,6 @@ pub struct Session {
     pub worker: Option<Worker>,
     pub broker: Option<mcp_cli::Broker>,
     pub settings: Rc<Settings>,
-}
-
-// A model's modalities may change between restarts even if its ID doesn't.
-// Check the full input before consuming a prompt, not at provider request time.
-fn check_media<'a>(
-    log: &'a Ledger,
-    model: &Model,
-    pending: impl IntoIterator<Item = &'a Submission>,
-) -> Result<()> {
-    let active = log.active.iter().map(|&i| log.records[i].input());
-    let pending = pending.into_iter().map(|p| &p.item);
-    for (kind, _) in active.chain(pending).flat_map(media::references) {
-        ensure!(
-            model.supports(kind),
-            "model does not support retained {kind}"
-        );
-    }
-    Ok(())
 }
 
 impl Session {
@@ -61,10 +43,18 @@ impl Session {
         {
             return Ok(json!({"messageId":mid}));
         }
-        let model = self.settings.model(&self.log.borrow().config)?;
+        let mut log = self.log.borrow_mut();
+        let model = self.settings.model(&log.config)?;
+        if log.turn == 0 {
+            // An empty session can outlive a change to the model catalog.
+            let selection = model.selection(&log.config.effort);
+            if selection != log.config {
+                log.configure(&self.settings, selection)?;
+            }
+        }
         let item = media::prompt(
             &self.settings,
-            model,
+            &log.config,
             p["prompt"].as_array().context("expected prompt blocks")?,
         )?;
         let prompt = Submission {
@@ -74,17 +64,19 @@ impl Session {
             item,
         };
         let result = json!({"messageId":prompt.message_id});
-        if self.worker.is_some() || !self.log.borrow().queue.is_empty() {
-            self.log.borrow_mut().append(Record::Queued { prompt })?;
+        if self.worker.is_some() || !log.queue.is_empty() {
+            log.append(Record::Queued { prompt })?;
+            drop(log);
             self.dequeue();
         } else {
+            drop(log);
             self.start(prompt)?;
         }
         Ok(result)
     }
 
     // Failure leaves the head in place. The client can repair the session and
-    // retry by resuming or selecting a different model, without losing the FIFO.
+    // retry by resuming with the original settings, without losing the FIFO.
     pub fn dequeue(&mut self) {
         if self.worker.is_some() {
             return;
@@ -100,19 +92,32 @@ impl Session {
     fn start(&mut self, prompt: Submission) -> Result<()> {
         let mut log = self.log.borrow_mut();
         let model = self.settings.model(&log.config)?;
-        check_media(&log, model, [&prompt])?;
-        let footer = responses::step_footer(model, log.step + 1, log.last_input_tokens());
+        // Check availability before consuming the FIFO. A larger catalog entry
+        // must not silently expand the window or input types in a frozen prefix.
+        ensure!(
+            model.context_window >= log.config.context_window
+                && log
+                    .config
+                    .modalities
+                    .iter()
+                    .all(|kind| model.modalities.contains(kind)),
+            "model {} no longer supports the saved context window or input types",
+            model.id
+        );
+        let footer = responses::step_footer(&log.config, log.step + 1, log.last_input_tokens());
         // Fail before consuming the queue entry if an attachment cannot be read.
         let content = media::replay(&self.settings, &prompt.item)?;
         let mid = prompt.message_id.clone();
         let cursor = prompt.cursor_id.clone();
         log.insert(prompt, footer)?;
+        if log.turn == 1 {
+            self.publish_options(&log);
+        }
         self.events
             .update(json!({"sessionUpdate":"state_update","state":"running"}));
         self.events.user(&mid, Some(&cursor), content);
         self.worker = Some(Worker::start(
             self.settings.clone(),
-            model.clone(),
             self.log.clone(),
             self.events.clone(),
             self.broker.as_ref().map(mcp_cli::Broker::environment),
@@ -125,25 +130,34 @@ impl Session {
         Ok(self.log.borrow_mut())
     }
 
-    pub fn configure(&mut self, p: &Value) -> Result<Value> {
-        let mut log = self.idle()?;
+    fn publish_options(&self, log: &Ledger) -> Value {
+        let options = log.options(&self.settings);
+        self.events
+            .update(json!({"sessionUpdate":"config_option_update","configOptions":options}));
+        options
+    }
+
+    pub fn configure(&self, p: &Value) -> Result<Value> {
         let req: v2::SetSessionConfigOptionRequest = serde::Deserialize::deserialize(p)?;
         let v2::SessionConfigOptionValue::Id { value } = req.value else {
             bail!("expected id value")
         };
-        let config = self
-            .settings
-            .select(&log.config, &req.config_id.0, &value.0)?;
-        if config.model != log.config.model {
-            check_media(&log, self.settings.model(&config)?, &log.queue)?;
+        let mut log = self.log.borrow_mut();
+        let id = req.config_id.0.as_ref();
+        let current = match id {
+            "model" => &log.config.model,
+            "effort" => &log.config.effort,
+            _ => bail!("unknown option: {id}"),
+        };
+        if current == value.0.as_ref() {
+            return Ok(json!({"configOptions":log.options(&self.settings)}));
         }
-        log.append(Record::Config { config })?;
-        let options = self.settings.options(&log.config);
-        drop(log);
-        self.events
-            .update(json!({"sessionUpdate":"config_option_update","configOptions":options}));
-        self.dequeue();
-        Ok(json!({"configOptions":options}))
+        let config = self.settings.select(&log.config, id, &value.0)?;
+        log.configure(&self.settings, config)?;
+        for notice in log.notices.drain(..) {
+            self.events.notice(&notice);
+        }
+        Ok(json!({"configOptions":self.publish_options(&log)}))
     }
 
     pub fn rewind(&self, cursor: &str) -> Result<()> {
@@ -155,6 +169,9 @@ impl Session {
         log.rewind(&self.settings, cursor)?;
         for notice in log.notices.drain(..) {
             self.events.notice(&notice);
+        }
+        if log.turn == 0 {
+            self.publish_options(&log);
         }
         self.events
             .update(json!({"sessionUpdate":"session_rewound","cursorId":cursor}));

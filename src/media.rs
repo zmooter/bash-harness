@@ -1,4 +1,4 @@
-use crate::config::{Model, Settings};
+use crate::config::{Config, Settings};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use image::{ImageFormat, ImageReader, Limits};
@@ -59,16 +59,16 @@ fn validate(ext: &str, mime: &str, bytes: &[u8]) -> Result<()> {
 
 fn store(
     settings: &Settings,
-    model: &Model,
+    config: &Config,
     (ext, mime): (&str, &str),
     bytes: &[u8],
     label: Option<&str>,
 ) -> Result<[Value; 2]> {
     let kind = mime.split_once('/').unwrap().0;
     ensure!(
-        model.supports(kind),
-        "{} does not accept {kind}; choose another model or convert the file",
-        model.id
+        config.modalities.iter().any(|m| m == kind),
+        "{} does not accept {kind}; convert the file or start a session with another model",
+        config.model
     );
     ensure!(
         !bytes.is_empty() && bytes.len() <= settings.media_bytes,
@@ -101,7 +101,7 @@ fn store(
     Ok([json!({"type":"input_text","text":text}), part])
 }
 
-pub fn prompt(settings: &Settings, model: &Model, blocks: &[Value]) -> Result<Value> {
+pub fn prompt(settings: &Settings, config: &Config, blocks: &[Value]) -> Result<Value> {
     ensure!(!blocks.is_empty(), "empty prompt");
     let mut parts = Vec::new();
     for b in blocks {
@@ -127,7 +127,7 @@ pub fn prompt(settings: &Settings, model: &Model, blocks: &[Value]) -> Result<Va
                     data.len() <= settings.media_bytes.div_ceil(3).saturating_mul(4),
                     "media too large"
                 );
-                parts.extend(store(settings, model, format, &B64.decode(data)?, None)?);
+                parts.extend(store(settings, config, format, &B64.decode(data)?, None)?);
             }
             kind => bail!("unsupported block: {kind}; render documents to images or use bash"),
         }
@@ -154,7 +154,7 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn ingest(settings: &Settings, model: &Model, path: &Path) -> Result<[Value; 2]> {
+fn ingest(settings: &Settings, config: &Config, path: &Path) -> Result<[Value; 2]> {
     ensure!(
         !path.is_dir(),
         "directory; place files directly in $AGENT_MEDIA"
@@ -170,12 +170,12 @@ fn ingest(settings: &Settings, model: &Model, path: &Path) -> Result<[Value; 2]>
         .file_name()
         .context("missing filename")?
         .to_string_lossy();
-    store(settings, model, format, &bytes, Some(&name))
+    store(settings, config, format, &bytes, Some(&name))
 }
 
 pub fn collect(
     settings: &Settings,
-    model: &Model,
+    config: &Config,
     dir: &Path,
     errors: &mut String,
 ) -> Result<Vec<Value>> {
@@ -185,7 +185,7 @@ pub fn collect(
     names.sort();
     let mut parts = Vec::new();
     for name in names {
-        match ingest(settings, model, &dir.join(&name)) {
+        match ingest(settings, config, &dir.join(&name)) {
             Ok(data) => parts.extend(data),
             Err(e) => errors.push_str(&format!("\nMedia error ({}): {e}", name.to_string_lossy())),
         }
@@ -248,19 +248,35 @@ pub fn hydrate(settings: &Settings, mut item: Value) -> Result<Value> {
     Ok(item)
 }
 
+// Native attachments are preceded by a model-only path label. Neither the
+// ACP user message nor the history's text should treat it as user input.
+fn prompt_parts(parts: &[Value]) -> impl Iterator<Item = &Value> {
+    parts.iter().enumerate().filter_map(|(i, part)| {
+        parts
+            .get(i + 1)
+            .and_then(reference)
+            .is_none()
+            .then_some(part)
+    })
+}
+
+pub fn prompt_text(item: &Value) -> impl Iterator<Item = &str> {
+    prompt_parts(item["content"].as_array().map_or(&[][..], Vec::as_slice))
+        .filter_map(|part| part["text"].as_str())
+}
+
 pub fn replay(settings: &Settings, item: &Value) -> Result<Vec<Value>> {
     let parts = item["content"]
         .as_array()
         .context("invalid user message in ledger")?;
-    // Each native attachment is preceded by a model-only path label.
     let mut blocks = Vec::new();
-    for (i, part) in parts.iter().enumerate() {
+    for part in prompt_parts(parts) {
         if let Some((kind, name)) = reference(part) {
             let (mime, bytes) = load(settings, name)?;
             let mut block = json!({"type":kind,"mimeType":mime});
             block["data"] = B64.encode(bytes).into();
             blocks.push(block);
-        } else if parts.get(i + 1).and_then(reference).is_none() {
+        } else {
             blocks.push(json!({"type":"text","text":part["text"]}));
         }
     }

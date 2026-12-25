@@ -1,5 +1,6 @@
 mod config;
 mod guidance;
+mod history;
 mod ledger;
 mod mcp;
 mod media;
@@ -152,7 +153,7 @@ impl Server {
         if resume && !p["replayFrom"].is_null() {
             events.replay(settings, &log.borrow())?;
         }
-        let mut result = json!({"configOptions":settings.options(&log.borrow().config)});
+        let mut result = json!({"configOptions":log.borrow().options(settings)});
         if !resume {
             result["sessionId"] = events.sid.clone().into();
         }
