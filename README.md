@@ -87,7 +87,9 @@ To compact, print a handoff and name the last completed active step to **keep**.
 {"command":"cat \"$AGENT_SCRATCH/handoff.txt\"","compact_after":1,"max_inline_bytes":65536}
 ```
 
-This retains the prompt and replaces the exploration with combined output and any media. Use `2` to retain the batch as well, or `0` to replace all active history, including the request. Invalid boundaries are rejected before Bash runs. The command must exit 0, its complete output must fit the inline budget, and the new context must leave at least 10% estimated headroom. Only this check uses a local estimate; it makes no extra API calls. On failure, history is preserved and the tool reports the reason instead of returning command output or media. Success skips the rest of the batch.
+This retains the prompt and replaces the exploration with combined output and any media. Use `2` to retain the batch as well, or `0` to replace all active history, including the request. Invalid boundaries are rejected before Bash runs. The command must exit 0, its complete output must fit the inline budget, and the new context must leave at least 10% estimated headroom. Only this check uses a local estimate; it makes no extra API calls. Success skips the rest of the batch.
+
+On failure, history is preserved. The tool reports the reason without inlining any command output or media. If the command produced output, the harness also tries to save the raw combined stdout and stderr to a private log (first 32 MiB) and returns its path. Timeouts, cancellations, incomplete reads and capped logs are marked partial. You can inspect or edit the log before retrying, or use `cat` with a larger inline budget to retry a complete handoff without regenerating it.
 
 ## MCP from Bash
 

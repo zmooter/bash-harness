@@ -179,10 +179,7 @@ impl Turn<'_> {
             self.events
                 .tool(&call, &self.log.borrow().cwd, &args, !skip);
             let out = if skip {
-                Output {
-                    cancelled: true,
-                    ..Output::error("Skipped: batch stopped".into())
-                }
+                Output::skipped()
             } else if call.item["name"] != "bash" {
                 Output::error("Only bash is supported".into())
             } else if let Some(after) = args.get("compact_after") {
@@ -197,11 +194,8 @@ impl Turn<'_> {
                 }) {
                     Ok(handoff) => compact = Some(handoff),
                     Err(e) => {
-                        let msg = format!("Compaction aborted: {e}");
-                        self.events.update(json!({"sessionUpdate":"compaction_update","compactionId":id(),"status":"failed","error":msg}));
-                        out.text = msg;
-                        out.command_len = 0;
-                        out.media.clear();
+                        out.abort_compaction(self.settings, &e);
+                        self.events.update(json!({"sessionUpdate":"compaction_update","compactionId":id(),"status":"failed","error":out.text}));
                     }
                 }
                 out
@@ -293,7 +287,7 @@ impl Turn<'_> {
             context: last.then(|| responses::step_footer(&log, self.model, step)),
             terminal_id: call.terminal_id,
             exit_code: out.code,
-            spill_path: out.spill.map(|spill| spill.path),
+            spill_path: out.spill_path,
             status: Some(status.into()),
             ..Item::default()
         };

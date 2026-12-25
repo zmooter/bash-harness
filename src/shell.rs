@@ -11,16 +11,14 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
-    fs::{File, Permissions},
+    fs::Permissions,
     io::Write,
-    os::unix::{
-        fs::{OpenOptionsExt, PermissionsExt},
-        process::ExitStatusExt,
-    },
+    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::PathBuf,
     process::Stdio,
     time::{Duration, Instant},
 };
+use tempfile::NamedTempFile;
 use tokio::{
     io::AsyncReadExt,
     net::unix::pipe,
@@ -41,6 +39,7 @@ struct Args {
     command: String,
     timeout_sec: Option<f64>,
     max_inline_bytes: Option<usize>,
+    compact_after: Option<u64>,
 }
 
 pub struct Invocation {
@@ -53,19 +52,15 @@ pub struct Invocation {
 #[derive(Default)]
 pub struct Output {
     pub text: String,
-    pub command_len: usize,
-    pub spill: Option<Spill>,
-    pub incomplete: bool,
+    pub spill_path: Option<PathBuf>,
+    command_len: usize,
+    incomplete: bool,
+    raw: Vec<u8>,
+    overflow: Option<(usize, usize)>,
     pub code: Option<i32>,
     pub cancelled: bool,
     pub seconds: f64,
     pub media: Vec<Value>,
-}
-
-pub struct Spill {
-    pub path: PathBuf,
-    total: usize,
-    cap: usize,
 }
 
 impl Output {
@@ -73,6 +68,13 @@ impl Output {
         Self {
             text,
             ..Self::default()
+        }
+    }
+
+    pub fn skipped() -> Self {
+        Self {
+            cancelled: true,
+            ..Self::error("Skipped: batch stopped".into())
         }
     }
 
@@ -92,14 +94,60 @@ impl Output {
             !self.incomplete,
             "output pipe was left open; wait for background writers or redirect their output"
         );
-        if let Some(spill) = &self.spill {
+        if let Some((total, cap)) = self.overflow {
             anyhow::bail!(
-                "handoff is {} bytes, exceeding max_inline_bytes={}; shorten or redirect output or raise the budget",
-                spill.total,
-                spill.cap
+                "handoff is {total} bytes, exceeding max_inline_bytes={cap}; shorten or redirect output or raise the budget"
             );
         }
         Ok(summary)
+    }
+
+    pub fn abort_compaction(&mut self, settings: &Settings, reason: &anyhow::Error) {
+        self.text = format!("Compaction aborted: {reason}");
+        self.command_len = 0;
+        self.media.clear();
+        // Overflow already streamed to disk. Otherwise save the original bytes,
+        // not the display text (which escapes NULs and replaces invalid UTF-8).
+        let total = if let Some((total, _)) = self.overflow {
+            total
+        } else if !self.raw.is_empty() {
+            self.spill_path = start_spill(settings, &self.raw).and_then(finish_spill).ok();
+            self.raw.len()
+        } else {
+            return;
+        };
+        if let Some(path) = &self.spill_path {
+            let label = spill_label(total, self.incomplete || self.code.is_none());
+            self.text
+                .push_str(&format!("\n[{label}: {}]", path.display()));
+        } else {
+            self.text.push_str("\n[Could not save command output]");
+        }
+    }
+}
+
+fn start_spill(settings: &Settings, bytes: &[u8]) -> Result<NamedTempFile> {
+    let mut file = tempfile::Builder::new()
+        .prefix(&id())
+        .rand_bytes(0)
+        .suffix(".log")
+        .permissions(Permissions::from_mode(0o600))
+        .tempfile_in(settings.root.join("spills"))?;
+    file.write_all(&bytes[..bytes.len().min(SPILL_LIMIT)])?;
+    Ok(file)
+}
+
+fn finish_spill(file: NamedTempFile) -> Result<PathBuf> {
+    Ok(file.keep()?.1)
+}
+
+fn spill_label(total: usize, incomplete: bool) -> String {
+    if total > SPILL_LIMIT {
+        format!("partial log (first {SPILL_LIMIT} bytes)")
+    } else if incomplete {
+        "partial log".to_owned()
+    } else {
+        "full output".to_owned()
     }
 }
 
@@ -149,63 +197,80 @@ struct Capture {
     bytes: VecDeque<u8>,
     head: Vec<u8>,
     total: usize,
-    spill: Option<(File, PathBuf)>,
+    spill: Option<NamedTempFile>,
+    compact: bool,
+    cap: usize,
 }
 
 impl Capture {
-    fn push(&mut self, settings: &Settings, cap: usize, data: &[u8]) -> Result<()> {
+    fn push(&mut self, settings: &Settings, data: &[u8]) -> Result<()> {
         let offset = self.total;
         self.total += data.len();
-        self.bytes.extend(data);
-        if self.total <= cap {
+        if offset <= self.cap || !self.compact {
+            self.bytes.extend(data);
+        }
+        if self.total <= self.cap {
             return Ok(());
         }
-        if let Some((file, _)) = &mut self.spill {
-            let n = data.len().min(SPILL_LIMIT.saturating_sub(offset));
-            file.write_all(&data[..n])?;
-        } else {
-            let path = settings.root.join("spills").join(format!("{}.log", id()));
-            let mut file = File::options()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?;
+        if let Err(e) = self.write_spill(settings, offset, data) {
+            if !self.compact {
+                return Err(e);
+            }
+            // Keep draining and counting: a failed log must not mask the rejection.
+            self.spill = None;
+        }
+        if self.compact {
+            // No head or tail preview for rejected handoffs.
+            self.bytes.clear();
+            return Ok(());
+        }
+        if offset <= self.cap {
             let bytes = self.bytes.make_contiguous();
-            file.write_all(&bytes[..self.total.min(SPILL_LIMIT)])?;
-            self.spill = Some((file, path));
-            let head = trim_head(bytes, cap / 4);
+            let head = trim_head(bytes, self.cap / 4);
             self.head.extend_from_slice(&bytes[..head]);
         }
         // The real tail may be beyond the spill limit. Keep one extra byte for line alignment.
-        let keep = cap - cap / 4 + 1;
+        let keep = self.cap - self.cap / 4 + 1;
         self.bytes.drain(..self.bytes.len() - keep);
         Ok(())
     }
 
-    fn finish(mut self, cap: usize, out: &mut Output) {
-        if let Some((_, path)) = self.spill {
-            let tail = trim_tail(self.bytes.make_contiguous());
-            let saved = if self.total > SPILL_LIMIT {
-                format!("partial log (first {SPILL_LIMIT} bytes)")
-            } else {
-                "full output".to_owned()
-            };
-            out.text = format!(
-                "{}\n[truncated: showed {} of {} bytes; {saved}: {}]\n{}",
-                model_text(&self.head),
-                self.head.len() + tail.len(),
-                self.total,
-                path.display(),
-                model_text(tail)
-            );
-            out.spill = Some(Spill {
-                path,
-                total: self.total,
-                cap,
-            });
-        } else {
-            out.text = model_text(self.bytes.make_contiguous());
+    fn write_spill(&mut self, settings: &Settings, offset: usize, data: &[u8]) -> Result<()> {
+        if offset <= self.cap {
+            self.spill = Some(start_spill(settings, self.bytes.make_contiguous())?);
+        } else if let Some(file) = &mut self.spill {
+            let n = data.len().min(SPILL_LIMIT.saturating_sub(offset));
+            file.write_all(&data[..n])?;
         }
+        Ok(())
+    }
+
+    fn finish(mut self, out: &mut Output) -> Result<()> {
+        if self.total <= self.cap {
+            out.text = model_text(self.bytes.make_contiguous());
+            if self.compact {
+                out.raw = self.bytes.into();
+            }
+            return Ok(());
+        }
+        out.overflow = Some((self.total, self.cap));
+        if self.compact {
+            out.spill_path = self.spill.and_then(|file| finish_spill(file).ok());
+            return Ok(());
+        }
+        let path = finish_spill(self.spill.expect("overflow created a spill"))?;
+        let tail = trim_tail(self.bytes.make_contiguous());
+        let saved = spill_label(self.total, false);
+        out.text = format!(
+            "{}\n[truncated: showed {} of {} bytes; {saved}: {}]\n{}",
+            model_text(&self.head),
+            self.head.len() + tail.len(),
+            self.total,
+            path.display(),
+            model_text(tail)
+        );
+        out.spill_path = Some(path);
+        Ok(())
     }
 }
 
@@ -262,7 +327,11 @@ impl Invocation {
         drop(command); // Close the parent's copies of the pipe writers.
         let pid = Pid::from_raw(child.id().unwrap() as i32);
         let mut group = KillGroupOnDrop(Some(pid));
-        let mut capture = Capture::default();
+        let mut capture = Capture {
+            cap,
+            compact: args.compact_after.is_some(),
+            ..Capture::default()
+        };
         let mut result = Output::default();
         let read = async {
             let mut buf = [0; 8192];
@@ -271,7 +340,7 @@ impl Invocation {
                 if n == 0 {
                     return Ok::<_, anyhow::Error>(());
                 }
-                capture.push(settings, cap, &buf[..n])?;
+                capture.push(settings, &buf[..n])?;
             }
         };
         let mut diagnostic = String::new();
@@ -314,7 +383,7 @@ impl Invocation {
             }
         }
         result.seconds = start.elapsed().as_secs_f64();
-        capture.finish(cap, &mut result);
+        capture.finish(&mut result)?;
         if !result.cancelled {
             result.media = media::collect(settings, model, media_dir.path(), &mut diagnostic)
                 .unwrap_or_else(|e| {

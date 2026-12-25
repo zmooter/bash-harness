@@ -249,6 +249,16 @@ fn call_with(name: &str, args: Value) -> Value {
     json!({"type":"function_call","call_id":name,"name":"bash","arguments":args.to_string()})
 }
 
+fn compaction_log<'a>(output: &'a str, label: &str) -> &'a Path {
+    let line = output.lines().nth(1).unwrap();
+    let path = line
+        .strip_prefix(&format!("[{label}: "))
+        .unwrap()
+        .strip_suffix(']')
+        .unwrap();
+    Path::new(path)
+}
+
 fn assert_same_prefix(original: &Value, replay: &Value) {
     for key in ["instructions", "tools", "prompt_cache_key"] {
         // Also check tool property order, which JSON object equality ignores.
@@ -498,11 +508,12 @@ fn guidance_counts_toward_compaction_headroom_but_not_the_initial_meter() {
         message_status(&first["input"][0]),
         "[step=1 | last_ctx=0/10000 (0%)]"
     );
-    assert!(
-        h.end()["input"][2]["output"]
-            .as_str()
-            .unwrap()
-            .contains("too large")
+    let body = h.end();
+    let output = body["input"][2]["output"].as_str().unwrap();
+    assert!(output.contains("too large") && !output.contains("0000000000"));
+    assert_eq!(
+        fs::read(compaction_log(output, "full output")).unwrap(),
+        vec![b'0'; 3000]
     );
 }
 
@@ -1240,7 +1251,7 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
     let prefix = h.respond(json!([call_with(
         "fail",
         json!({
-            "command":"printf '%0500d' 1; exit 1", "compact_after":0
+            "command":r"printf 'private\0\xff'; printf diagnostic >&2; exit 1", "compact_after":0
         })
     )]));
     let retry = h.respond(json!([
@@ -1253,7 +1264,10 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
         call("skip", "touch skipped")
     ]));
     let failed = retry["input"][4]["output"].as_str().unwrap();
-    assert!(failed.starts_with("Compaction aborted: command exited with status 1\n[exit=1 |"));
+    assert!(failed.starts_with("Compaction aborted: command exited with status 1\n"));
+    assert!(failed.contains("\n[exit=1 |") && !failed.contains("diagnostic"));
+    let file = compaction_log(failed, "full output");
+    assert_eq!(fs::read(file).unwrap(), b"private\0\xffdiagnostic");
     let after = h.end();
     assert_eq!(after["input"].as_array().unwrap().len(), 3);
     assert_eq!(
@@ -1283,7 +1297,7 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
 }
 
 #[test]
-fn failed_compaction_reports_timeout_without_partial_output() {
+fn failed_compaction_saves_timeout_output_only_in_a_partial_log() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("keep this");
@@ -1296,7 +1310,18 @@ fn failed_compaction_reports_timeout_without_partial_output() {
     )]));
     let body = h.end();
     let output = body["input"][2]["output"].as_str().unwrap();
-    assert!(output.starts_with("Compaction aborted: Command timed out after 0.1s\n[exit=failed |"));
+    assert!(output.starts_with("Compaction aborted: Command timed out after 0.1s\n"));
+    assert!(output.contains("\n[exit=failed |") && !output.contains("diagnostic"));
+    let file = compaction_log(output, "partial log");
+    assert_eq!(fs::read(file).unwrap(), b"partial\ndiagnostic\n");
+    assert_eq!(h.terminal_outputs(), [output]);
+    assert!(
+        h.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "compaction_update"
+                && u["status"] == "failed"
+                && u["error"] == output.split_once("\n[exit=").unwrap().0)
+    );
 }
 
 #[test]
@@ -1328,12 +1353,76 @@ fn compaction_rejects_unfinished_steps_and_never_truncates_a_handoff() {
     assert!(
         error.starts_with("Compaction aborted: handoff is 5 bytes")
             && error.contains("max_inline_bytes=4")
+            && error.lines().count() == 3
     );
+    assert_eq!(
+        fs::read(compaction_log(error, "full output")).unwrap(),
+        b"12345"
+    );
+    assert_eq!(fs::read_dir(dir.path().join("spills")).unwrap().count(), 1);
     assert!(
         input[6]["output"]
             .as_str()
             .unwrap()
             .starts_with("continued")
+    );
+}
+
+#[test]
+fn oversized_handoff_can_be_retried_from_its_spill() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("keep this");
+    h.respond(json!([call_with(
+        "generate",
+        json!({
+            "command":"printf '%020000d' 1; printf end >&2", "compact_after":0, "max_inline_bytes":0
+        })
+    )]));
+    let failed = h.end();
+    let output = failed["input"][2]["output"].as_str().unwrap();
+    let path = compaction_log(output, "full output");
+    assert_eq!(path.metadata().unwrap().len(), 20003);
+    h.prompt("retry");
+    h.respond(json!([call_with("retry", json!({
+        "command":format!("cat '{}'", path.display()), "compact_after":0, "max_inline_bytes":20003
+    }))]));
+    let handoff = h.end();
+    assert_eq!(handoff["input"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        handoff["input"][0]["content"][0]["text"],
+        format!("Handoff from step 5:\n{:020000}end", 1)
+    );
+    assert_eq!(fs::read_dir(dir.path().join("spills")).unwrap().count(), 1);
+}
+
+#[test]
+fn failed_compaction_keeps_the_original_error_if_spilling_fails() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    fs::remove_dir(dir.path().join("spills")).unwrap();
+    h.prompt("keep this");
+    h.respond(json!([
+        call_with("exit", json!({"command":"echo secret; exit 7", "compact_after":0})),
+        call_with("overflow", json!({"command":"printf '%060000d' 1; touch completed", "compact_after":0, "max_inline_bytes":0})),
+        call_with("empty", json!({"command":"exit 2", "compact_after":0}))
+    ]));
+    let input = h.end()["input"].clone();
+    let failed = input[4]["output"].as_str().unwrap();
+    assert!(failed.starts_with(
+        "Compaction aborted: command exited with status 7\n[Could not save command output]"
+    ));
+    let long = input[5]["output"].as_str().unwrap();
+    assert!(
+        long.starts_with("Compaction aborted: handoff is 60000 bytes")
+            && long.contains("[Could not save command output]")
+    );
+    assert!(dir.path().join("completed").exists());
+    assert!(
+        input[6]["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("Compaction aborted: command exited with status 2\n[exit=2 |")
     );
 }
 
@@ -1373,6 +1462,7 @@ fn compaction_checks_headroom_and_reseeds_with_media() {
             .contains("Compaction aborted")
     );
     let fresh = h.end();
+    assert_eq!(fs::read_dir(dir.path().join("spills")).unwrap().count(), 0);
     assert_eq!(fresh["input"].as_array().unwrap().len(), 1);
     assert_eq!(
         fresh["input"][0]["content"][0]["text"],
