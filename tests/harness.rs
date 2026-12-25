@@ -236,7 +236,7 @@ impl Harness {
 
 fn meter(item: &Value) -> &str {
     assert_eq!(item["type"], "message");
-    assert_eq!(item["role"], "developer");
+    assert_eq!(item["role"], "user");
     assert_eq!(item["content"].as_array().unwrap().len(), 1);
     assert_eq!(item["content"][0]["type"], "input_text");
     item["content"][0]["text"].as_str().unwrap()
@@ -330,7 +330,16 @@ fn resume_active_session_replays_without_relocking_or_interrupting_work() {
     h.prompt("second");
     let second = h.end();
     assert_eq!(second["input"][0], first["input"][0]);
-    assert_eq!(second["input"][3]["content"][0]["text"], "second");
+    assert_eq!(second["input"][2]["role"], "assistant");
+    assert_eq!(
+        meter(&second["input"][3]),
+        "[step=2 | last_ctx=8600/10000 (86%)]"
+    );
+    assert_eq!(second["input"][4]["content"][0]["text"], "second");
+    assert_eq!(
+        meter(&second["input"][5]),
+        "[step=3 | last_ctx=8600/10000 (86%)]"
+    );
 }
 
 #[test]
@@ -453,7 +462,7 @@ fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
     assert_same_prefix(&first, &resumed);
     assert_eq!(resumed["input"][0], first["input"][0]);
     assert_eq!(
-        resumed["input"][3]["content"],
+        resumed["input"][4]["content"],
         json!([{"type":"input_text", "text":"remove"}])
     );
     h.rpc("session/rewind", json!({"cursorId":cursor}));
@@ -974,6 +983,29 @@ fn spill_limit_preserves_the_actual_tail_and_does_not_stop_the_command() {
 }
 
 #[test]
+fn clearing_scratch_preserves_media_until_the_call_ends() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.rpc(
+        "session/prompt",
+        json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}]}),
+    );
+    let first = h.respond(json!([call(
+        "cleanup",
+        r#"cp media/*.png "$AGENT_MEDIA/keep.png"
+           find "$AGENT_SCRATCH" -mindepth 1 -delete
+           echo "$AGENT_MEDIA" > drop-path"#
+    )]));
+    let after = h.end();
+    assert_eq!(
+        after["input"][3]["output"][2],
+        first["input"][0]["content"][1]
+    );
+    let path = fs::read_to_string(dir.path().join("drop-path")).unwrap();
+    assert!(!Path::new(path.trim_end()).exists());
+}
+
+#[test]
 fn malformed_images_are_rejected_before_entering_model_history() {
     use base64::{Engine, engine::general_purpose::STANDARD as B64};
     let dir = tempdir().unwrap();
@@ -1108,8 +1140,12 @@ fn streams_serial_tools_media_and_durable_fifo() {
     let status = meter(&input[7]);
     assert_eq!(status, "[step=2 | last_ctx=8600/10000 (86%)]");
     let next = h.end();
-    assert_eq!(next["input"][9]["content"][0]["text"], "next");
-    assert!(meter(&next["input"][10]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
+    assert_eq!(
+        meter(&next["input"][9]),
+        "[step=3 | last_ctx=8600/10000 (86%)]"
+    );
+    assert_eq!(next["input"][10]["content"][0]["text"], "next");
+    assert!(meter(&next["input"][11]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
     for update in [
         "agent_message_chunk",
         "agent_thought_chunk",
@@ -1259,7 +1295,7 @@ fn compaction_can_keep_a_whole_batch_or_just_the_prompt_in_the_same_turn() {
         &resumed["input"].as_array().unwrap()[..7],
         last["input"].as_array().unwrap()
     );
-    assert!(meter(&resumed["input"][9]).contains("[step=7 | last_ctx=8600/10000 (86%)]"));
+    assert!(meter(&resumed["input"][10]).contains("[step=7 | last_ctx=8600/10000 (86%)]"));
 }
 
 #[test]
@@ -1383,13 +1419,13 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
     let file = compaction_log(failed, "full output");
     assert_eq!(fs::read(file).unwrap(), b"private\0\xffdiagnostic");
     let after = h.end();
-    assert_eq!(after["input"].as_array().unwrap().len(), 5);
+    assert_eq!(after["input"].as_array().unwrap().len(), 6);
     assert_eq!(
-        after["input"].as_array().unwrap()[..3],
-        prefix["input"].as_array().unwrap()[..3]
+        after["input"].as_array().unwrap()[..4],
+        prefix["input"].as_array().unwrap()[..4]
     );
     assert_eq!(
-        after["input"][3]["content"][0]["text"],
+        after["input"][4]["content"][0]["text"],
         "Handoff from step 5:\nhandoff\nstderr\ndone\n"
     );
     assert!(!dir.path().join("skipped").exists());
@@ -1623,8 +1659,8 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
     assert_eq!(h.updates[end + 1]["state"], "running");
     assert_eq!(h.updates[end + 2]["messageId"], queued["messageId"]);
     assert_eq!(h.rpc("session/prompt", image), queued);
-    assert_eq!(h.end()["input"][3]["content"][1]["type"], "input_image");
-    assert_eq!(h.end()["input"][6]["content"][0]["text"], "last");
+    assert_eq!(h.end()["input"][4]["content"][1]["type"], "input_image");
+    assert_eq!(h.end()["input"][8]["content"][0]["text"], "last");
     assert_eq!(h.prompt("last"), last);
 }
 
@@ -1726,10 +1762,10 @@ fn fork_rewind_and_torn_line_recovery() {
     h.prompt("branch");
     let branch = h.end();
     assert_same_prefix(&before, &branch);
-    assert!(meter(&branch["input"][7]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
+    assert!(meter(&branch["input"][8]).contains("[step=4 | last_ctx=8600/10000 (86%)]"));
     assert_eq!(
-        branch["input"].as_array().unwrap()[..6],
-        before["input"].as_array().unwrap()[..6]
+        branch["input"].as_array().unwrap()[..7],
+        before["input"].as_array().unwrap()[..7]
     );
     h.rpc("session/delete", json!({}));
     h.sid = sid.clone();
@@ -1762,7 +1798,7 @@ fn fork_rewind_and_torn_line_recovery() {
     assert_ne!(h.prompt("remove"), removed);
     let rewound = h.end();
     assert_same_prefix(&before, &rewound);
-    assert!(meter(&rewound["input"][7]).contains("[step=6 | last_ctx=8600/10000 (86%)]"));
+    assert!(meter(&rewound["input"][8]).contains("[step=6 | last_ctx=8600/10000 (86%)]"));
     let listed = h.rpc("session/list", json!({}));
     assert_eq!(listed["sessions"][0]["title"], "original");
 }

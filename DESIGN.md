@@ -37,7 +37,7 @@ A cursor is anchored immediately before a user message. Compaction expires curso
 
 Preserve the exact prefix for provider caching and encrypted reasoning. Snapshot the harness instructions and Bash schema once, not on every request. Save rendered `AGENTS.md` guidance separately in `meta`. Prepend it only to the model's copy of the step 1 user prompt, not to the first item of every request. Compaction estimates use the same projection. A handoff replacing step 1 does not inherit the guidance.
 
-Store the rendered context footer separately from the original message and send it as a standalone `developer` message after the user prompt, last tool result or handoff. It does not create a step or appear in ACP terminal output. Never reformat an old footer on resume.
+Store the rendered context footer separately from the original message and send it as a standalone `user` message after every completed step: the user prompt, final response, last tool result or handoff. It does not create a step or appear in ACP terminal output. Never reformat an old footer on resume.
 
 Store the model and `usage.input_tokens` on the first response item when reported. This measures everything **before** that item, not the response or the subsequent tool results. Derive `last_ctx` from the latest measurement in history, starting at zero. Compaction preserves that history, so a handoff shows the pre-compaction measurement. Rewind removes measurements along with the discarded turns. Missing usage leaves the meter unchanged. Only measured counts produce ACP usage updates.
 

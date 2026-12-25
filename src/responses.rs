@@ -21,12 +21,11 @@ Environment:
 - "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
 - If "$AGENT_MCP_SOCKET" is set, access host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.
 
-Each user message and each model response including all its tool results is one step. Developer messages report the step number and last_ctx. last_ctx is the last reported request input token count (initially zero), excluding the response and subsequent tool results.
+Each user prompt is one step. Each model response, including all its tool results, is another. The harness adds [step=… | last_ctx=…] after each step. last_ctx is the last reported input token count.
 
 Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing work. Ignore last_ctx immediately after compaction: it still reflects pre-compaction usage."#;
 
-pub fn step_footer(log: &Ledger, model: &Model, step: u64) -> StepEnd {
-    let tokens = log.last_input_tokens();
+pub fn step_footer(model: &Model, step: u64, tokens: usize) -> StepEnd {
     let size = model.context_window;
     let percent = tokens.saturating_mul(100) / size;
     StepEnd {
@@ -89,7 +88,7 @@ pub fn request(settings: &Settings, model: &Model, log: &Ledger) -> Result<Value
         )?);
         if let Some(footer) = record.context().and_then(|c| c.footer.as_deref()) {
             input.push(json!({
-                "type":"message", "role":"developer",
+                "type":"message", "role":"user",
                 "content":[{"type":"input_text", "text":footer}]
             }));
         }
@@ -189,7 +188,7 @@ pub fn handoff(model: &Model, log: &Ledger, compact_after: u64, out: &Output) ->
     ];
     content.extend_from_slice(&out.media);
     let seed = json!({"type":"message","role":"user","content":content});
-    let context = step_footer(log, model, log.step);
+    let context = step_footer(model, log.step, log.last_input_tokens());
     let used = prefix_usage(log, model, compact_after)
         .saturating_add(estimate(&seed, context.footer.as_deref()));
     ensure!(

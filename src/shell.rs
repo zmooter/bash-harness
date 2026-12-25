@@ -301,8 +301,9 @@ impl Invocation {
         ensure!(!limit.is_zero(), "timeout_sec must be positive");
         let cap = args.max_inline_bytes.unwrap_or(DEFAULT_INLINE_BYTES);
         let media_dir = tempfile::Builder::new()
+            .prefix(".media-")
             .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(&self.scratch)?;
+            .tempdir_in(&settings.root)?;
         let start = Instant::now();
         let (writer, mut out) = pipe::pipe()?;
         let writer = writer.into_blocking_fd()?;

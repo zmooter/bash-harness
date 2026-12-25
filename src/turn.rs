@@ -1,7 +1,7 @@
 use crate::{
     config::{Model, Settings},
     id,
-    ledger::{Handoff, Item, Ledger, Record, RequestUsage, StepEnd, input_tokens},
+    ledger::{Handoff, Item, Ledger, Record, RequestUsage, input_tokens},
     responses,
     shell::{Invocation, Output},
     wire::{Events, arguments, compacted},
@@ -157,7 +157,9 @@ impl Turn<'_> {
             } else {
                 self.events.agent(&data);
                 if items.len() == 0 && calls.is_empty() {
-                    data.context = Some(StepEnd::default());
+                    // A single-item response hasn't stored its usage yet.
+                    let tokens = measured.unwrap_or_else(|| log.last_input_tokens());
+                    data.context = Some(responses::step_footer(self.model, step, tokens));
                 }
             }
             log.append(Record::Item { turn, step, data })?;
@@ -284,7 +286,8 @@ impl Turn<'_> {
             json!({"type":"function_call_output","call_id":call.item["call_id"],"output":output});
         let data = Item {
             item,
-            context: last.then(|| responses::step_footer(&log, self.model, step)),
+            context: last
+                .then(|| responses::step_footer(self.model, step, log.last_input_tokens())),
             terminal_id: call.terminal_id,
             exit_code: out.code,
             spill_path: out.spill_path,
