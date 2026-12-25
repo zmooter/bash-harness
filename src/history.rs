@@ -6,7 +6,7 @@ use nix::sys::memfd::{MFdFlags, memfd_create};
 use serde_json::{Value, json};
 use std::{
     fs::{File, Permissions},
-    io::{BufWriter, Write},
+    io::{BufWriter, Seek, Write},
     os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::Path,
 };
@@ -24,6 +24,11 @@ impl Transcript {
     }
 
     pub fn reader(&mut self, records: &[Record], current: u64, root: &Path) -> Result<File> {
+        // Only our writer advances this offset. Don't append at a stale position
+        // if a command reopened the unsealed memfd and changed its length.
+        if self.file.stream_position()? != self.file.metadata()?.len() {
+            *self = Self::new()?;
+        }
         let mut writer = BufWriter::new(&self.file);
         while self.next < records.len() {
             let (Record::Prompt { step, turn, .. } | Record::Response { step, turn, .. }) =

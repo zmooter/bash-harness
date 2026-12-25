@@ -137,3 +137,30 @@ fn history_is_rebuilt_for_rewind_resume_and_fork() {
     assert_eq!(fork[..2], history[..2]);
     assert_eq!(fork[2]["text"], "branch");
 }
+
+#[test]
+fn changed_memfd_length_rebuilds_from_the_ledger() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("still here");
+    let inspect = r#"cat "$AGENT_SESSION""#;
+    h.respond(&[
+        call(
+            "truncate",
+            r#"chmod 600 "$AGENT_SESSION" && : > "$AGENT_SESSION""#,
+        ),
+        call("same_batch", inspect),
+        call(
+            "append",
+            r#"chmod 600 "$AGENT_SESSION" && echo junk >> "$AGENT_SESSION""#,
+        ),
+    ]);
+    let before = h.respond(&[call("next_batch", inspect)]);
+    let original = history_lines(&before, "same_batch");
+    assert_eq!(original[0]["text"], "still here");
+    let rebuilt = history_lines(&h.end(), "next_batch");
+    assert_eq!(rebuilt.len(), 2);
+    assert_eq!(rebuilt[0], original[0]);
+    assert_eq!(rebuilt[1]["calls"][0]["exit"], 0);
+    assert_eq!(rebuilt[1]["calls"][2]["exit"], 0);
+}

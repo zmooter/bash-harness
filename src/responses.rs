@@ -86,7 +86,7 @@ impl PromptPrefix {
             _ => unreachable!("only active records have model input"),
         }
         if let Some(footer) = record.footer() {
-            items.push(Cow::Owned(message(vec![input_text(footer)])));
+            items.push(Cow::Owned(footer_message(footer)));
         }
         Ok(items)
     }
@@ -96,6 +96,10 @@ fn message(content: Vec<Value>) -> Value {
     let mut item = json!({"type":"message", "role":"user"});
     item["content"] = Value::Array(content);
     item
+}
+
+fn footer_message(footer: &str) -> Value {
+    message(vec![input_text(footer)])
 }
 
 fn with_media(text: String, out: &Output) -> Vec<Value> {
@@ -246,7 +250,7 @@ pub fn handoff(
     };
     let used = prefix_usage(log, compact_after)?
         .saturating_add(estimate(&seed(&handoff, out)))
-        .saturating_add(estimate(&input_text(&handoff.footer)));
+        .saturating_add(estimate(&footer_message(&handoff.footer)));
     ensure!(
         used <= log.config.context_window - log.config.context_window.div_ceil(10),
         "prefix and handoff too large; use an earlier cut or shorter summary"

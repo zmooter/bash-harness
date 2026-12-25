@@ -218,6 +218,7 @@ impl Turn {
             if after.is_some() {
                 capture.check_handoff()?;
             }
+            // The first prompt locked the media configuration for this turn.
             let out = capture.render(&self.settings, &log.config);
             let handoff = after
                 .map(|step| responses::handoff(&log, step, &call.acp_id, &out))

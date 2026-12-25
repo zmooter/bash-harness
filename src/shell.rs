@@ -233,7 +233,13 @@ impl Capture {
 
     pub fn check_handoff(&self) -> Result<()> {
         let Some(code) = self.code else {
-            anyhow::bail!("{}", self.diagnostic.trim());
+            let reason = self
+                .diagnostic
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("command did not exit normally");
+            anyhow::bail!("{reason}");
         };
         ensure!(code == 0, "command exited with status {code}");
         ensure!(
@@ -281,8 +287,8 @@ impl Capture {
         }
     }
 
-    // Render without losing the original bytes: the headroom check can still
-    // reject an otherwise complete result after media collection.
+    // Overflow spills are finalized here, so reject oversized handoffs first.
+    // Keep inline bytes until the headroom check can no longer reject the cut.
     pub fn render(&mut self, settings: &Settings, config: &Config) -> Output {
         let path = self.spill.take().and_then(keep_spill);
         let text = if self.total <= self.cap {
