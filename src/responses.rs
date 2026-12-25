@@ -21,9 +21,9 @@ Environment:
 - "$AGENT_MEDIA": Copy supported media here to inspect it. Extract text or render document pages as images first.
 - If "$AGENT_MCP_SOCKET" is set, access host-provided MCP tools through the `mcp` CLI in Bash. Use `mcp list` and `mcp --help` to discover and invoke them.
 
-Each user message and each model response including all its tool results is one step. Developer messages report the step number and last_ctx. last_ctx is the last reported request input token count (initially zero), excluding the response and subsequent tool results. On a handoff it still reflects the pre-compaction request.
+Each user message and each model response including all its tool results is one step. Developer messages report the step number and last_ctx. last_ctx is the last reported request input token count (initially zero), excluding the response and subsequent tool results.
 
-Consider compacting at 85% unless you just compacted. Preserve outstanding requests, relevant findings, decisions, and remaining work. If dropping step 1, carry forward only the guidance that still applies."#;
+Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing work. Ignore the reading on a handoff: it reflects usage before compaction."#;
 
 pub fn step_footer(log: &Ledger, model: &Model, step: u64) -> StepEnd {
     let tokens = log.last_input_tokens();

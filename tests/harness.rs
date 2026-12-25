@@ -1246,7 +1246,9 @@ fn full_handoff_shows_pre_compaction_usage_until_the_next_measurement() {
         json!({"command":"echo done", "compact_after":0})
     )]));
     let instructions = first["instructions"].as_str().unwrap();
-    assert!(instructions.contains("85%") && instructions.contains("unless you just compacted"));
+    assert!(instructions.contains("Consider compacting at natural task boundaries"));
+    assert!(instructions.contains("If last_ctx is 80% or higher, you must compact"));
+    assert!(instructions.contains("Ignore the reading on a handoff"));
     let fresh = json!({"type":"response.completed","response":{
         "output":[call("next", "echo ok")], "usage":{"input_tokens":1234}
     }});
