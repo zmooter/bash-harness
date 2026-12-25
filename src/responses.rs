@@ -23,7 +23,7 @@ Environment:
 
 Each user message and each model response including all its tool results is one step. Developer messages report the step number and last_ctx. last_ctx is the last reported request input token count (initially zero), excluding the response and subsequent tool results.
 
-Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing work. Ignore the reading on a handoff: it reflects usage before compaction."#;
+Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing work. Ignore last_ctx immediately after compaction: it still reflects pre-compaction usage."#;
 
 pub fn step_footer(log: &Ledger, model: &Model, step: u64) -> StepEnd {
     let tokens = log.last_input_tokens();
@@ -73,7 +73,7 @@ fn bash_tool() -> Value {
                 "max_inline_bytes":{"type":"integer","minimum":0,"default":DEFAULT_INLINE_BYTES,
                     "description":format!("Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and path to a log containing up to the first {SPILL_LIMIT_MIB} MiB. Zero suppresses inline output.")},
                 "compact_after":{"type":"integer","minimum":0,
-                    "description":"Keep history through this completed active step (0 keeps none). Replace the rest with combined output and media. Requires exit 0 and complete output within max_inline_bytes. Failure returns the reason and a log path for any captured output when available, never a preview. Success skips remaining calls in this batch."}
+                    "description":"Keep history through this completed active step (0 keeps none). Replace the rest with a handoff consisting of the command's combined output and media. Requires exit 0 and complete output within max_inline_bytes. Failure returns the reason and a log path for any captured output when available, never a preview. Success skips remaining calls in this batch."}
             },"required":["command"],"additionalProperties":false}})
 }
 
