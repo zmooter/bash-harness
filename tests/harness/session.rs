@@ -133,7 +133,12 @@ fn streams_serial_tools_media_and_durable_fifo() {
     }
     let file = root.join(format!("sessions/{}.jsonl", sid.as_str().unwrap()));
     let ledger = fs::read_to_string(file).unwrap();
-    assert!(ledger.contains("media://") && !ledger.contains(PNG));
+    assert!(
+        ledger.contains(
+            "media://4ff6ab670a58c14270e034e2090d9a432caa263a14e0a25785386b0c12f880b5.png"
+        )
+    );
+    assert!(!ledger.contains(PNG));
     assert_eq!(fs::read_dir(root.join("media")).unwrap().count(), 1);
     let mut second = Harness::launch(root, &[]);
     assert!(

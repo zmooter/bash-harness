@@ -42,7 +42,7 @@ Backoff starts at 500 ms and doubles up to a 60-second cap. Each wait is randomi
 
 ## ACP exchange
 
-Stdin and stdout carry newline-delimited JSON-RPC 2.0 using the ACP v2 preview in `agent-client-protocol-schema` 1.26.0. Send these lines in order, substituting an existing directory and the returned session ID:
+Stdin and stdout carry newline-delimited JSON-RPC 2.0 using the ACP v2 preview in `agent-client-protocol-schema` 1.26.1. Send these lines in order, substituting an existing directory and the returned session ID:
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"example","version":"1"},"capabilities":{"session":{"rewind":{}}}}}

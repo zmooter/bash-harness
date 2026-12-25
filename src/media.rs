@@ -109,7 +109,7 @@ fn store(
         "media must contain 1..={MEDIA_BYTES} bytes"
     );
     validate(ext, mime, bytes)?;
-    let name = format!("{:x}.{ext}", Sha256::digest(bytes));
+    let name = format!("{}.{ext}", hex::encode(Sha256::digest(bytes)));
     let dir = settings.root.join("media");
     let path = dir.join(&name);
     if !path.exists() {
