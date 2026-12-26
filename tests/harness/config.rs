@@ -1,46 +1,102 @@
 use super::*;
 
 #[test]
+fn config_path_and_state_defaults() {
+    let root = tempdir().unwrap();
+    let home = root.path();
+    let default = home.join(".config/bash-harness/config.json");
+    let xdg = home.join("xdg");
+    let custom = xdg.join("bash-harness/config.json");
+    let config = json!({"models":[{"id":"first","context_window":10000}]}).to_string();
+    let mut cmd = Harness::command(home);
+    cmd.current_dir(home).stdin(Stdio::null());
+    fs::write(home.join("config.json"), &config).unwrap();
+    let output = cmd.output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(default.to_str().unwrap()));
+    fs::create_dir_all(default.parent().unwrap()).unwrap();
+    fs::write(&default, &config).unwrap();
+    assert!(cmd.status().unwrap().success());
+    assert!(home.join(".local/state/bash-harness/sessions").is_dir());
+
+    fs::write(&default, "invalid").unwrap();
+    fs::create_dir_all(custom.parent().unwrap()).unwrap();
+    fs::write(&custom, &config).unwrap();
+    cmd.env("XDG_CONFIG_HOME", &xdg);
+    assert!(cmd.status().unwrap().success());
+    cmd.env("AGENT_CONFIG", &default);
+    let output = cmd.output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(default.to_str().unwrap()));
+    cmd.env("AGENT_CONFIG", "config.json");
+    assert!(!cmd.output().unwrap().status.success());
+}
+
+#[test]
 fn invalid_configuration_fails_at_startup() {
     let root = tempdir().unwrap();
+    let path = root.path().join("invalid.json");
+    let mut cmd = Harness::command(root.path());
+    cmd.env("AGENT_CONFIG", &path);
     for (name, value, expected) in [
-        ("AGENT_MAX_RETRIES", "-1", "nonnegative"),
-        ("AGENT_READ_TIMEOUT_SEC", "-1", "AGENT_READ_TIMEOUT_SEC"),
+        ("max_retries", json!(-1), "max_retries"),
+        ("read_timeout_sec", json!(-1), "read_timeout_sec"),
+        ("read_timeout_sec", json!(u64::MAX), "read_timeout_sec"),
+        ("request_timeout_sec", json!(0), "must be positive"),
         (
-            "AGENT_READ_TIMEOUT_SEC",
-            "18446744073709551615",
-            "too large",
+            "request_timeout_sec",
+            json!("invalid"),
+            "request_timeout_sec",
         ),
-        ("AGENT_REQUEST_TIMEOUT_SEC", "0", "must be positive"),
+        ("project_instructions", json!(1), "project_instructions"),
+        ("state_dir", json!("relative"), "state_dir"),
+        ("base_url", json!("file:///test"), "base_url"),
+        ("max_retrys", json!(0), "max_retrys"),
+        ("models", json!([]), "models"),
         (
-            "AGENT_REQUEST_TIMEOUT_SEC",
-            "invalid",
-            "AGENT_REQUEST_TIMEOUT_SEC",
+            "models",
+            json!([{"id":"typo","context_window":10000,"effort":"low"}]),
+            "`effort`",
         ),
         (
-            "AGENT_MODELS",
-            r#"[{"id":"limited","context_window":10000,"efforts":["low"],"default_effort":"high"}]"#,
+            "models",
+            json!([{"id":"limited","context_window":false}]),
+            "models[0].context_window",
+        ),
+        (
+            "models",
+            json!([{"id":"limited","context_window":10000,"efforts":["low"],"default_effort":"high"}]),
             "default_effort",
         ),
     ] {
-        let output = Harness::command(root.path())
-            .env(name, value)
-            .output()
-            .unwrap();
+        let mut settings = json!({"models":[{"id":"test","context_window":10000}]});
+        settings[name] = value;
+        fs::write(&path, settings.to_string()).unwrap();
+        let output = cmd.output().unwrap();
         assert!(!output.status.success());
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains(expected), "{error}");
+        assert!(
+            error.contains(path.to_str().unwrap()) && error.contains(expected),
+            "{error}"
+        );
+    }
+    for invalid in [
+        "{}",
+        r#"{"models":[{"id":"test","context_window":10000}]} {}"#,
+    ] {
+        fs::write(&path, invalid).unwrap();
+        assert!(!cmd.output().unwrap().status.success());
     }
 }
 
 #[test]
 fn model_and_effort_lock_on_first_prompt_and_follow_retained_history() {
     let root = tempdir().unwrap();
-    let models = r#"[
+    let models = json!([
         {"id":"first","context_window":10000,"default_effort":"medium","max_output_tokens":8192},
         {"id":"second","context_window":10000,"efforts":["none","high"],"default_effort":"high"}
-    ]"#;
-    let mut h = Harness::launch(root.path(), &[("AGENT_MODELS", models)]);
+    ]);
+    let mut h = Harness::launch(root.path(), json!({"models":models}));
     let new = h.rpc("session/new", json!({"cwd":root.path()}));
     let _: v2::NewSessionResponse = serde_json::from_value(new.clone()).unwrap();
     let effort = &new["configOptions"][1];
@@ -138,10 +194,7 @@ fn unavailable_settings_pause_the_queue_until_restored() {
         json!({"id":"vision", "context_window":10000}),
         json!({"id":"vision", "context_window":5000, "modalities":["image"]}),
     ] {
-        let mut h = Harness::launch(
-            root.path(),
-            &[("AGENT_MODELS", &json!([model]).to_string())],
-        );
+        let mut h = Harness::launch(root.path(), json!({"models":[model]}));
         let resumed = h.rpc(
             "session/resume",
             json!({"sessionId":sid, "replayFrom":{"type":"start"}}),
@@ -156,7 +209,7 @@ fn unavailable_settings_pause_the_queue_until_restored() {
             assert!(offered.iter().any(|o| o["value"] == saved));
         }
     }
-    let mut h = Harness::launch(root.path(), &[]);
+    let mut h = Harness::launch(root.path(), json!({}));
     h.sid = sid;
     h.rpc("session/resume", json!({}));
     let request = h.end();
@@ -217,8 +270,8 @@ fn runtime_capabilities_freeze_at_first_acceptance_but_output_cap_is_tunable() {
 
     // Even after restart, an unused session can take the current defaults for
     // the selected ID. No capabilities were promised to a provider yet.
-    let text_only = r#"[{"id":"vision","context_window":12000}]"#;
-    let mut h = Harness::launch(root.path(), &[("AGENT_MODELS", text_only)]);
+    let text_only = json!([{"id":"vision","context_window":12000}]);
+    let mut h = Harness::launch(root.path(), json!({"models":text_only}));
     h.sid = sid.clone();
     h.rpc("session/resume", json!({}));
     h.prompt("first");
@@ -227,8 +280,8 @@ fn runtime_capabilities_freeze_at_first_acceptance_but_output_cap_is_tunable() {
     assert!(instructions.ends_with("Supported inputs: text"));
     drop(h);
 
-    let expanded = r#"[{"id":"vision","context_window":24000,"modalities":["image"],"max_output_tokens":1234}]"#;
-    let mut h = Harness::launch(root.path(), &[("AGENT_MODELS", expanded)]);
+    let expanded = json!([{"id":"vision","context_window":24000,"modalities":["image"],"max_output_tokens":1234}]);
+    let mut h = Harness::launch(root.path(), json!({"models":expanded}));
     h.sid = sid;
     h.rpc("session/resume", json!({}));
     let image = json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}]});

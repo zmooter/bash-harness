@@ -2,6 +2,10 @@
 
 Give the model one tool, **Bash**. Linux already handles files, search, scripting and processes. The harness connects an ACP client to a model, persists their conversation and manages context and media. Isolation and multi-agent orchestration belong outside it. See the [README](README.md) for setup and wire examples.
 
+## Startup configuration
+
+Read a single JSON file before accepting ACP requests. `AGENT_CONFIG` selects a file instead of the XDG default; it does not relocate global guidance. Never discover settings in the project: `base_url` decides where the harness sends `OPENAI_API_KEY` and conversation data. Validate the file and build process-wide `Settings` once. Session `Config` is a separate snapshot of the model selection, not a copy of the startup file.
+
 ## One foreground turn
 
 `main` polls ACP input and the turn on a single Tokio thread. A separate thread reads blocking stdin. A `Session` owns the locked ledger and an optional `Worker`. The worker owns the turn future: when a client request wins `select!`, the running command or model stream must survive. Never hold a ledger borrow across an await.
@@ -18,7 +22,7 @@ Persist the stop reason before announcing idle. Usage belongs to the response, o
 
 ## One ledger, three views
 
-`$AGENT_STATE_DIR/sessions/<id>.jsonl` is authoritative. Publish new ledgers atomically. Append and sync each record before applying it in memory. Opening a session folds records through the same transitions as live writes.
+`<state_dir>/sessions/<id>.jsonl` is authoritative. Publish new ledgers atomically. Append and sync each record before applying it in memory. Opening a session folds records through the same transitions as live writes.
 
 | Record | Effect |
 | --- | --- |

@@ -3,7 +3,11 @@ use super::*;
 #[test]
 fn session_opens_ignore_client_mcp_servers() {
     let root = tempdir().unwrap();
-    let mut h = Harness::spawn(root.path(), &[("T3_ACP_MCP_NODE", "/client/node")]);
+    let mut h = Harness::spawn(
+        root.path(),
+        json!({}),
+        &[("T3_ACP_MCP_NODE", "/client/node")],
+    );
     let init = h.initialize(json!({}));
     assert!(init.capabilities.session.unwrap().mcp.is_none());
     // T3 Code supplies servers even when the agent does not advertise MCP.
@@ -141,7 +145,7 @@ fn streams_serial_tools_media_and_durable_fifo() {
     );
     assert!(!ledger.contains(PNG));
     assert_eq!(fs::read_dir(root.join("media")).unwrap().count(), 1);
-    let mut second = Harness::launch(root, &[]);
+    let mut second = Harness::launch(root, json!({}));
     assert!(
         second
             .raw("session/resume", json!({"sessionId":sid,"cwd":root}))
@@ -162,8 +166,8 @@ fn streams_serial_tools_media_and_durable_fifo() {
 #[test]
 fn audio_and_video_round_trip_with_distinct_provider_encodings() {
     let dir = tempdir().unwrap();
-    let models = r#"[{"id":"multi","modalities":["audio","video"],"context_window":10000}]"#;
-    let mut h = Harness::launch(dir.path(), &[("AGENT_MODELS", models)]);
+    let models = json!([{"id":"multi","modalities":["audio","video"],"context_window":10000}]);
+    let mut h = Harness::launch(dir.path(), json!({"models":models}));
     h.rpc("session/new", json!({"cwd":dir.path()}));
     let audio = B64.encode(b"RIFF0000WAVE");
     let video = B64.encode(b"\0\0\0\x18ftypisom");
@@ -189,7 +193,7 @@ fn audio_and_video_round_trip_with_distinct_provider_encodings() {
 fn cursor_updates_follow_client_capabilities_across_turns_and_replay() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let mut h = Harness::spawn(root, &[]);
+    let mut h = Harness::spawn(root, json!({}), &[]);
     assert_eq!(
         h.raw("initialize", json!({"protocolVersion":1}))["error"]["code"],
         -32022
@@ -223,7 +227,7 @@ fn cursor_updates_follow_client_capabilities_across_turns_and_replay() {
     );
     drop(h);
 
-    let mut h = Harness::spawn(root, &[]);
+    let mut h = Harness::spawn(root, json!({}), &[]);
     h.initialize(json!({"cursors":{}}));
     h.rpc("session/resume", replay);
     let cursor = h

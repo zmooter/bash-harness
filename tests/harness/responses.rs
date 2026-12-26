@@ -101,7 +101,7 @@ fn disconnect_retracts_partial_output_and_cancels_pending_calls_before_retry() {
 }
 
 fn with_short_timeout(root: &Path) -> Harness {
-    let mut h = Harness::launch(root, &[("AGENT_REQUEST_TIMEOUT_SEC", "1")]);
+    let mut h = Harness::launch(root, json!({"request_timeout_sec":1}));
     h.rpc("session/new", json!({"cwd":root}));
     h
 }
@@ -135,10 +135,7 @@ fn timeout_without_retries_reports_an_error_and_advances_the_queue() {
     let root = tempdir().unwrap();
     let mut h = Harness::launch(
         root.path(),
-        &[
-            ("AGENT_REQUEST_TIMEOUT_SEC", "1"),
-            ("AGENT_MAX_RETRIES", "0"),
-        ],
+        json!({"request_timeout_sec":1,"max_retries":0}),
     );
     h.rpc("session/new", json!({"cwd":root.path()}));
     h.prompt("first");
@@ -204,7 +201,7 @@ fn retries_are_bounded_and_report_the_final_error() {
 #[test]
 fn retry_budget_is_configurable_but_provider_wait_is_bounded() {
     let root = tempdir().unwrap();
-    let mut h = Harness::launch(root.path(), &[("AGENT_MAX_RETRIES", "3")]);
+    let mut h = Harness::launch(root.path(), json!({"max_retries":3}));
     h.rpc("session/new", json!({"cwd":root.path()}));
     h.prompt("custom");
     for _ in 0..3 {
@@ -217,7 +214,7 @@ fn retry_budget_is_configurable_but_provider_wait_is_bounded() {
 
     let sid = h.sid.clone();
     drop(h);
-    let mut h = Harness::launch(root.path(), &[("AGENT_MAX_RETRIES", "0")]);
+    let mut h = Harness::launch(root.path(), json!({"max_retries":0}));
     h.sid = sid;
     h.rpc("session/resume", json!({}));
     h.prompt("disabled");
@@ -384,10 +381,7 @@ fn cancelling_a_stream_clears_messages_and_pending_tools() {
 #[test]
 fn read_timeout_resets_on_heartbeats_but_fires_on_a_stalled_stream() {
     let root = tempdir().unwrap();
-    let mut h = Harness::launch(
-        root.path(),
-        &[("AGENT_READ_TIMEOUT_SEC", "1"), ("AGENT_MAX_RETRIES", "0")],
-    );
+    let mut h = Harness::launch(root.path(), json!({"read_timeout_sec":1,"max_retries":0}));
     h.rpc("session/new", json!({"cwd":root.path()}));
     h.prompt("think");
     let mut socket = open_stream(&h);
@@ -413,11 +407,7 @@ fn heartbeats_cannot_extend_the_absolute_deadline() {
     let root = tempdir().unwrap();
     let mut h = Harness::launch(
         root.path(),
-        &[
-            ("AGENT_REQUEST_TIMEOUT_SEC", "1"),
-            ("AGENT_READ_TIMEOUT_SEC", "0"),
-            ("AGENT_MAX_RETRIES", "0"),
-        ],
+        json!({"request_timeout_sec":1,"read_timeout_sec":0,"max_retries":0}),
     );
     h.rpc("session/new", json!({"cwd":root.path()}));
     h.prompt("think");

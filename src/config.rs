@@ -12,6 +12,7 @@ use std::{
 };
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Model {
     pub id: String,
     pub context_window: usize,
@@ -62,32 +63,39 @@ fn default_efforts() -> Vec<String> {
     vec!["low".into(), "medium".into(), "high".into()]
 }
 
-fn number(name: &str, default: usize) -> Result<usize> {
-    match env::var(name) {
-        Err(env::VarError::NotPresent) => Ok(default),
-        value => value
-            .with_context(|| name.to_owned())?
-            .parse()
-            .with_context(|| format!("{name} must be a nonnegative integer")),
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SettingsFile {
+    models: Vec<Model>,
+    base_url: String,
+    state_dir: Option<PathBuf>,
+    project_instructions: bool,
+    request_timeout_sec: u32,
+    read_timeout_sec: u32,
+    max_retries: usize,
+}
+
+impl Default for SettingsFile {
+    fn default() -> Self {
+        Self {
+            models: vec![],
+            base_url: "https://api.openai.com/v1".into(),
+            state_dir: None,
+            project_instructions: true,
+            request_timeout_sec: 600,
+            read_timeout_sec: 90,
+            max_retries: 10,
+        }
     }
 }
 
-fn seconds(name: &str, default: usize) -> Result<Duration> {
-    let value =
-        u32::try_from(number(name, default)?).with_context(|| format!("{name} is too large"))?;
-    Ok(Duration::from_secs(value.into()))
-}
-
-fn load_models() -> Result<Vec<Model>> {
-    let models: Vec<Model> = serde_json::from_str(
-        &env::var("AGENT_MODELS").context("set AGENT_MODELS to a JSON list of models")?,
-    )
-    .context("invalid AGENT_MODELS")?;
+fn validate_models(models: &[Model]) -> Result<Config> {
+    let first = models.first().context("models must be a nonempty array")?;
     let mut ids = HashSet::new();
-    for m in &models {
+    for (i, m) in models.iter().enumerate() {
         ensure!(
             !m.id.trim().is_empty() && ids.insert(&m.id),
-            "empty or duplicate model ID: {:?}",
+            "models[{i}].id is empty or duplicated: {:?}",
             m.id
         );
         ensure!(
@@ -101,7 +109,7 @@ fn load_models() -> Result<Vec<Model>> {
                 && m.efforts
                     .iter()
                     .all(|e| !e.trim().is_empty() && efforts.insert(e)),
-            "invalid or duplicate reasoning effort for {}",
+            "invalid or duplicate entries in efforts for {}",
             m.id
         );
         if let Some(default) = &m.default_effort {
@@ -115,18 +123,18 @@ fn load_models() -> Result<Vec<Model>> {
             m.modalities
                 .iter()
                 .all(|s| matches!(s.as_str(), "image" | "audio" | "video")),
-            "unknown media modality"
+            "invalid modalities for {}",
+            m.id
         );
     }
-    Ok(models)
+    Ok(first.selection(first.default_effort()))
 }
 
-fn endpoint() -> Result<String> {
-    let base = env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
-    let mut url = reqwest::Url::parse(&base).context("invalid OPENAI_BASE_URL")?;
+fn endpoint(base: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse(base).context("invalid base_url")?;
     ensure!(
         matches!(url.scheme(), "http" | "https"),
-        "OPENAI_BASE_URL must be HTTP(S)"
+        "base_url must be HTTP(S)"
     );
     let path = url.path().trim_end_matches('/');
     let root = if path.is_empty() { "/v1" } else { path };
@@ -134,23 +142,49 @@ fn endpoint() -> Result<String> {
     Ok(url.into())
 }
 
-impl Settings {
-    pub fn load() -> Result<Self> {
-        let root = match env::var_os("AGENT_STATE_DIR") {
-            Some(path) => PathBuf::from(path),
-            None => PathBuf::from(env::var_os("HOME").context("set AGENT_STATE_DIR or HOME")?)
+impl SettingsFile {
+    fn build(self, global_instructions: Option<PathBuf>) -> Result<Settings> {
+        let default = validate_models(&self.models)?;
+        let endpoint = endpoint(&self.base_url)?;
+        ensure!(
+            self.request_timeout_sec > 0,
+            "request_timeout_sec must be positive"
+        );
+        let mut http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(self.request_timeout_sec.into()));
+        if self.read_timeout_sec != 0 {
+            http = http.read_timeout(Duration::from_secs(self.read_timeout_sec.into()));
+        }
+        let root = match self.state_dir {
+            Some(path) => path,
+            None => PathBuf::from(env::var_os("HOME").context("set state_dir or HOME")?)
                 .join(".local/state/bash-harness"),
         };
+        ensure!(root.is_absolute(), "state_dir must be an absolute path");
         for dir in ["sessions", "media", "spills", "scratch"] {
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(root.join(dir))?;
+                .create(root.join(dir))
+                .with_context(|| format!("creating {dir} in state_dir {}", root.display()))?;
         }
-        let models = load_models()?;
-        let first = models.first().context("AGENT_MODELS cannot be empty")?;
-        let default = first.selection(first.default_effort());
-        let global_instructions = env::var_os("XDG_CONFIG_HOME")
+        Ok(Settings {
+            global_instructions,
+            project_instructions: self.project_instructions,
+            root: fs::canonicalize(root)?,
+            models: self.models,
+            default,
+            endpoint,
+            api_key: env::var("OPENAI_API_KEY").ok().filter(|s| !s.is_empty()),
+            http: http.build()?,
+            max_retries: self.max_retries,
+        })
+    }
+}
+
+impl Settings {
+    pub fn load() -> Result<Self> {
+        let config_dir = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
             .or_else(|| {
@@ -159,41 +193,29 @@ impl Settings {
                     .filter(|path| path.is_absolute())
                     .map(|home| home.join(".config"))
             })
-            .map(|dir| dir.join("bash-harness/AGENTS.md"));
-        let project_instructions = match env::var_os("AGENT_PROJECT_INSTRUCTIONS") {
-            None => true,
-            Some(v) if v == "1" => true,
-            Some(v) if v == "0" => false,
-            _ => anyhow::bail!("AGENT_PROJECT_INSTRUCTIONS must be 0 or 1"),
+            .map(|dir| dir.join("bash-harness"));
+        let path = match env::var_os("AGENT_CONFIG") {
+            Some(path) => PathBuf::from(path),
+            None => config_dir
+                .as_ref()
+                .context("set AGENT_CONFIG, XDG_CONFIG_HOME or HOME")?
+                .join("config.json"),
         };
-        let timeout = seconds("AGENT_REQUEST_TIMEOUT_SEC", 600)?;
-        ensure!(
-            !timeout.is_zero(),
-            "AGENT_REQUEST_TIMEOUT_SEC must be positive"
-        );
-        let mut http = reqwest::Client::builder().timeout(timeout);
-        let read_timeout = seconds("AGENT_READ_TIMEOUT_SEC", 90)?;
-        if !read_timeout.is_zero() {
-            http = http.read_timeout(read_timeout);
-        }
-        Ok(Self {
-            global_instructions,
-            project_instructions,
-            root: fs::canonicalize(root)?,
-            models,
-            default,
-            endpoint: endpoint()?,
-            api_key: env::var("OPENAI_API_KEY").ok().filter(|s| !s.is_empty()),
-            http: http.build()?,
-            max_retries: number("AGENT_MAX_RETRIES", 10)?,
-        })
+        ensure!(path.is_absolute(), "AGENT_CONFIG must be an absolute path");
+        let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let mut de = serde_json::Deserializer::from_slice(&bytes);
+        let context = || format!("loading {}", path.display());
+        let file: SettingsFile = serde_path_to_error::deserialize(&mut de).with_context(context)?;
+        de.end().with_context(context)?;
+        file.build(config_dir.map(|dir| dir.join("AGENTS.md")))
+            .with_context(context)
     }
 
     fn lookup(&self, id: &str) -> Result<&Model> {
         self.models
             .iter()
             .find(|m| m.id == id)
-            .with_context(|| format!("model {id:?} not in AGENT_MODELS"))
+            .with_context(|| format!("model {id:?} not in the configured model catalog"))
     }
 
     // A saved selection can outlive its model or effort. Don't start a

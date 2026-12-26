@@ -12,29 +12,36 @@ Build with stable Rust. You need Bash on `PATH` and Linux with `memfd_create` an
 cargo build --release --locked
 ```
 
-Configure your ACP client to launch the absolute path to `target/release/bash-harness`. Set `OPENAI_API_KEY` if your endpoint requires it. Set `AGENT_MODELS` to a nonempty JSON array, replacing the example IDs and limits with real ones:
+Configure your ACP client to launch the absolute path to `target/release/bash-harness`. If the endpoint requires a bearer token, set `OPENAI_API_KEY` in the launch environment, not in the file.
 
-```sh
-export AGENT_MODELS='[
-  {"id":"vision","context_window":128000,"max_output_tokens":16384,"modalities":["image"],"default_effort":"medium"},
-  {"id":"text","context_window":64000,"efforts":["high","none"]}
-]'
+### Configuration
+
+Create `~/.config/bash-harness/config.json` (or `$XDG_CONFIG_HOME/bash-harness/config.json` when `XDG_CONFIG_HOME` is an absolute path). Replace the example IDs and limits with real ones:
+
+```json
+{
+  "models": [
+    {"id":"vision","context_window":128000,"max_output_tokens":16384,"modalities":["image"],"default_effort":"medium"},
+    {"id":"text","context_window":64000,"efforts":["high","none"]}
+  ]
+}
 ```
 
-- Each model needs a unique `id` and a positive `context_window` in tokens. The first model is the default.
+To use another file, set `AGENT_CONFIG` to its **absolute path** in the ACP client's launch environment. The harness reads exactly one file at startup. It never searches the project for configuration. A missing file, invalid setting or unknown field (including inside a model) stops startup. Restart the harness to pick up changes.
+
+- `models` is required and must be a nonempty array. Each model needs a unique `id` and a positive `context_window` in tokens. The first model is the default.
 - `efforts` defaults to `["low","medium","high"]`. `default_effort` selects an entry without reordering the list and defaults to the first. Switching models keeps the current effort if supported.
 - `max_output_tokens` limits **one response, including reasoning**. Omit it for the endpoint default. Check this limit if a turn ends with `max_tokens` before an answer or tool call.
 - Text is always enabled. List only [modalities](#media) supported in both prompts and tool outputs.
 
-| Other startup settings | Default | Purpose |
+| Optional top-level field | Default | Purpose |
 | --- | --- | --- |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | API root. Append `/responses`, or `/v1/responses` for a bare origin. |
-| `OPENAI_API_KEY` | unset | Optional bearer token. |
-| `AGENT_STATE_DIR` | `$HOME/.local/state/bash-harness` | Sessions, scratch, shared media and spill logs. Use separate directories for unrelated endpoints. |
-| `AGENT_PROJECT_INSTRUCTIONS` | `1` | Set to `0` to disable project guidance, not global guidance. |
-| `AGENT_REQUEST_TIMEOUT_SEC` | `600` | Time limit for each Responses API attempt, in positive whole seconds. |
-| `AGENT_READ_TIMEOUT_SEC` | `90` | Maximum wait for response headers or the next body read, in whole seconds. `0` disables this timeout. |
-| `AGENT_MAX_RETRIES` | `10` | Retries per Responses request, in addition to the first attempt. `0` disables retries. |
+| `base_url` | `https://api.openai.com/v1` | API root. The harness appends `/responses`, or `/v1/responses` for a bare origin. |
+| `state_dir` | `$HOME/.local/state/bash-harness` | Absolute path for sessions, scratch, shared media and spill logs. Use separate directories for unrelated endpoints. |
+| `project_instructions` | `true` | Set to `false` to disable project guidance, not global guidance. |
+| `request_timeout_sec` | `600` | Time limit for each Responses API attempt, in positive whole seconds. |
+| `read_timeout_sec` | `90` | Maximum wait for response headers or the next body read, in whole seconds. `0` disables this timeout. |
+| `max_retries` | `10` | Retries per Responses request, in addition to the first attempt. `0` disables retries. |
 
 ### Timeouts and retries
 

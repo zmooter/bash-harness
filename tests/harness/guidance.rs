@@ -29,7 +29,7 @@ fn resume_and_fork_reuse_the_recorded_prefix_not_the_current_template() {
     }
     drop(file);
 
-    let mut h = Harness::launch(root, &[]);
+    let mut h = Harness::launch(root, json!({}));
     h.sid = sid.clone();
     h.rpc("session/resume", json!({}));
     h.prompt("resume");
@@ -58,7 +58,7 @@ fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
     fs::write(cwd.join("AGENTS.md"), "local rules").unwrap();
     fs::write(cwd.join("child/AGENTS.md"), "child rules").unwrap();
 
-    let mut h = Harness::launch(home, &[]);
+    let mut h = Harness::launch(home, json!({}));
     h.rpc("session/new", json!({"cwd":cwd}));
     fs::remove_file(global).unwrap();
     fs::write(cwd.join("AGENTS.md"), "changed rules").unwrap();
@@ -127,13 +127,12 @@ fn disabling_project_guidance_still_loads_global_xdg_rules() {
     let config = home.join("config");
     fs::create_dir_all(config.join("bash-harness")).unwrap();
     fs::write(config.join("bash-harness/AGENTS.md"), "global rules").unwrap();
-    let mut h = Harness::launch(
+    let mut h = Harness::spawn(
         home,
-        &[
-            ("AGENT_PROJECT_INSTRUCTIONS", "0"),
-            ("XDG_CONFIG_HOME", config.to_str().unwrap()),
-        ],
+        json!({"project_instructions":false}),
+        &[("XDG_CONFIG_HOME", config.to_str().unwrap())],
     );
+    h.initialize(json!({}));
     h.rpc("session/new", json!({"cwd":home}));
     h.prompt("global only");
     let body = h.end();
@@ -171,7 +170,7 @@ fn invalid_guidance_does_not_publish_a_partial_session() {
     let cwd = root.join("project");
     fs::create_dir(&cwd).unwrap();
     let path = cwd.join("AGENTS.md");
-    let mut h = Harness::launch(root, &[]);
+    let mut h = Harness::launch(root, json!({}));
     for bytes in [vec![0xff], vec![b'x'; 65537]] {
         fs::write(&path, bytes).unwrap();
         let reply = h.raw("session/new", json!({"cwd":cwd}));

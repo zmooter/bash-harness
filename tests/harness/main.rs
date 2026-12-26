@@ -89,22 +89,28 @@ impl Harness {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bash-harness"));
         cmd.env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", root)
-            .env("AGENT_STATE_DIR", root)
-            .env("AGENT_MODELS", r#"[
-                {"id":"vision","modalities":["image"],"context_window":10000,"max_output_tokens":8192},
-                {"id":"text","context_window":10000,"efforts":["high","none"]}
-            ]"#);
+            .env("HOME", root);
         cmd
     }
 
-    fn spawn(root: &Path, env: &[(&str, &str)]) -> Self {
+    fn spawn(root: &Path, options: Value, env: &[(&str, &str)]) -> Self {
         let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut settings = json!({
+            "state_dir": root,
+            "base_url": format!("http://{}", provider.local_addr().unwrap()),
+            "models": [
+                {"id":"vision","modalities":["image"],"context_window":10000,"max_output_tokens":8192},
+                {"id":"text","context_window":10000,"efforts":["high","none"]}
+            ]
+        });
+        settings
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        let path = root.join("test-config.json");
+        fs::write(&path, settings.to_string()).unwrap();
         let mut child = Self::command(root)
-            .env(
-                "OPENAI_BASE_URL",
-                format!("http://{}", provider.local_addr().unwrap()),
-            )
+            .env("AGENT_CONFIG", path)
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -137,14 +143,14 @@ impl Harness {
         serde_json::from_value(init).unwrap()
     }
 
-    fn launch(root: &Path, env: &[(&str, &str)]) -> Self {
-        let mut h = Self::spawn(root, env);
+    fn launch(root: &Path, options: Value) -> Self {
+        let mut h = Self::spawn(root, options, &[]);
         h.initialize(json!({"rewind":{}}));
         h
     }
 
     fn new(root: &Path) -> Self {
-        let mut h = Self::launch(root, &[]);
+        let mut h = Self::launch(root, json!({}));
         h.rpc("session/new", json!({"cwd":root}));
         h
     }

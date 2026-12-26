@@ -93,7 +93,7 @@ impl Turn {
             }
         };
         if reason == "max_tokens" {
-            self.events.notice("The model reached its output limit, including reasoning tokens. Check max_output_tokens in AGENT_MODELS and the endpoint limit.");
+            self.events.notice("The model reached its output limit, including reasoning tokens. Check max_output_tokens in the model catalog and the endpoint limit.");
         }
         self.events
             .update(json!({"sessionUpdate":"state_update","state":"idle","stopReason":reason}));
