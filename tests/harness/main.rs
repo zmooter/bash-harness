@@ -217,8 +217,11 @@ impl Harness {
     fn terminal_outputs(&self) -> Vec<String> {
         self.updates
             .iter()
-            .filter(|u| u["sessionUpdate"] == "terminal_output_chunk")
-            .map(|u| String::from_utf8(B64.decode(u["data"].as_str().unwrap()).unwrap()).unwrap())
+            .filter(|u| u["sessionUpdate"] == "terminal_update" && u["exitStatus"].is_object())
+            .map(|u| {
+                String::from_utf8(B64.decode(u["output"]["data"].as_str().unwrap()).unwrap())
+                    .unwrap()
+            })
             .collect()
     }
 

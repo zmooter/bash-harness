@@ -1,6 +1,7 @@
 use crate::{
     config::{Config, Settings},
     id, media,
+    wire::PREVIEW_INTERVAL,
 };
 use anyhow::{Context, Result, ensure};
 use nix::{
@@ -24,13 +25,15 @@ use tokio::{
     io::AsyncReadExt,
     net::unix::pipe,
     process::Command,
-    time::{sleep, timeout},
+    time::{MissedTickBehavior, interval_at, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_INLINE_BYTES: usize = 32 * 1024;
-const SPILL_LIMIT: usize = 32 * 1024 * 1024;
+// The inline preview and the raw spill file each have this ceiling.
+pub const OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
+const PREVIEW_CHUNK: usize = 32 * 1024;
 const SIGTERM_GRACE: Duration = Duration::from_millis(150);
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
@@ -61,13 +64,15 @@ impl<'a> BashArgs<'a> {
                 })
                 .transpose()
         };
+        let max_inline_bytes = integer("max_inline_bytes")?.unwrap_or(DEFAULT_INLINE_BYTES as u64);
+        ensure!(
+            max_inline_bytes <= OUTPUT_LIMIT as u64,
+            "max_inline_bytes must be at most {OUTPUT_LIMIT}"
+        );
         Ok(Self {
             command,
             timeout,
-            max_inline_bytes: integer("max_inline_bytes")?
-                .map(usize::try_from)
-                .transpose()?
-                .unwrap_or(DEFAULT_INLINE_BYTES),
+            max_inline_bytes: max_inline_bytes as usize,
             compact_after: integer("compact_after")?,
         })
     }
@@ -137,7 +142,7 @@ fn spill(dir: &Path, bytes: &[u8]) -> Option<NamedTempFile> {
         .permissions(Permissions::from_mode(0o600))
         .tempfile_in(dir)
         .ok()?;
-    file.write_all(&bytes[..bytes.len().min(SPILL_LIMIT)])
+    file.write_all(&bytes[..bytes.len().min(OUTPUT_LIMIT)])
         .ok()?;
     Some(file)
 }
@@ -216,10 +221,10 @@ impl Capture {
             let bytes = self.bytes.make_contiguous();
             self.spill = spill(dir, bytes);
             self.head = bytes[..trim_head(bytes, self.cap / 4)].to_vec();
-        } else if offset < SPILL_LIMIT
+        } else if offset < OUTPUT_LIMIT
             && let Some(file) = &mut self.spill
         {
-            let n = data.len().min(SPILL_LIMIT - offset);
+            let n = data.len().min(OUTPUT_LIMIT - offset);
             if file.write_all(&data[..n]).is_err() {
                 self.spill = None;
             }
@@ -228,6 +233,16 @@ impl Capture {
         // so trim_tail knows whether it starts on a line boundary.
         let keep = self.cap - self.cap / 4 + 1;
         self.bytes.drain(..self.bytes.len() - keep);
+    }
+
+    // Borrow only the stable prefix. After overflow the rolling tail may change
+    // on every read, so leave it for the authoritative final snapshot.
+    fn prefix(&mut self) -> &[u8] {
+        if self.total > self.cap {
+            &self.head
+        } else {
+            self.bytes.make_contiguous()
+        }
     }
 
     pub fn check_handoff(&self) -> Result<()> {
@@ -247,7 +262,7 @@ impl Capture {
         );
         ensure!(
             self.total <= self.cap,
-            "handoff is {} bytes, exceeding max_inline_bytes={}; shorten or redirect output or raise the budget",
+            "handoff is {} bytes, exceeding max_inline_bytes={} (maximum {OUTPUT_LIMIT}); shorten or redirect output",
             self.total,
             self.cap
         );
@@ -259,8 +274,8 @@ impl Capture {
             return "Could not save command output".into();
         };
         let path = path.display();
-        if self.total > SPILL_LIMIT {
-            format!("partial log (first {SPILL_LIMIT} bytes): {path}")
+        if self.total > OUTPUT_LIMIT {
+            format!("partial log (first {OUTPUT_LIMIT} bytes): {path}")
         } else if self.incomplete || self.code.is_none() {
             format!("partial log: {path}")
         } else {
@@ -352,7 +367,12 @@ impl Drop for ProcessGroup {
 }
 
 impl Invocation {
-    pub async fn run(&self, settings: &Settings, args: BashArgs<'_>) -> Result<Capture> {
+    pub async fn run(
+        &self,
+        settings: &Settings,
+        args: BashArgs<'_>,
+        mut chunk: impl FnMut(&[u8]),
+    ) -> Result<Capture> {
         let limit = args.timeout;
         let cap = args.max_inline_bytes;
         let spills = settings.root.join("spills");
@@ -399,11 +419,24 @@ impl Invocation {
         let mut code = None;
         let mut cancelled = false;
         let mut diagnostic = String::new();
+        let mut incomplete = false;
         {
             let read = async {
                 let mut buf = [0; 8192];
+                let mut sent = 0;
+                let mut tick = interval_at((start + PREVIEW_INTERVAL).into(), PREVIEW_INTERVAL);
+                tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
                 loop {
-                    let n = out.read(&mut buf).await?;
+                    let n = tokio::select! {
+                        n = out.read(&mut buf) => n?,
+                        _ = tick.tick(), if args.compact_after.is_none() && sent < capture.prefix().len() => {
+                            let prefix = capture.prefix();
+                            let end = (sent + PREVIEW_CHUNK).min(prefix.len());
+                            chunk(&prefix[sent..end]);
+                            sent = end;
+                            continue;
+                        }
+                    };
                     if n == 0 {
                         return Ok::<_, anyhow::Error>(());
                     }
@@ -445,11 +478,12 @@ impl Invocation {
                     status?;
                     match timeout(PIPE_DRAIN_TIMEOUT, read).await {
                         Ok(done) => done?,
-                        Err(_) => capture.incomplete = true,
+                        Err(_) => incomplete = true,
                     }
                 }
             }
         }
+        capture.incomplete = incomplete;
         capture.seconds = start.elapsed().as_secs_f64();
         capture.code = code;
         capture.cancelled = cancelled;

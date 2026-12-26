@@ -54,11 +54,15 @@ impl ResponseItem {
     }
 
     pub fn arguments(&self) -> Value {
-        let raw = &self.item["arguments"];
-        match raw.as_str() {
-            Some(s) => serde_json::from_str(s).unwrap_or_default(),
-            None => raw.clone(),
-        }
+        arguments(&self.item)
+    }
+}
+
+pub fn arguments(item: &Value) -> Value {
+    let raw = &item["arguments"];
+    match raw.as_str() {
+        Some(s) => serde_json::from_str(s).unwrap_or_default(),
+        None => raw.clone(),
     }
 }
 

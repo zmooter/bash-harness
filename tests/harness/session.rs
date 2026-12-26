@@ -124,6 +124,7 @@ fn streams_serial_tools_media_and_durable_fifo() {
     for update in [
         "agent_message_chunk",
         "agent_thought_chunk",
+        "agent_message",
         "agent_thought",
     ] {
         assert!(

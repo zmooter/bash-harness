@@ -1,10 +1,10 @@
 use crate::{
     config::{Config, Settings},
     id,
-    ledger::{Handoff, Ledger, PromptPrefix, Record, ResponseItem, input_tokens},
+    ledger::{Handoff, Ledger, PromptPrefix, Record, ResponseItem, arguments, input_tokens},
     media,
-    shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, Output},
-    wire::Events,
+    shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, OUTPUT_LIMIT, Output},
+    wire::{Events, PREVIEW_INTERVAL},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures_util::TryStreamExt;
@@ -13,7 +13,7 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     fs, io,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
 use tokio_util::io::StreamReader;
@@ -163,7 +163,7 @@ fn bash_tool() -> Value {
                 "command":{"type":"string","description":"Bash command to execute."},
                 "timeout_sec":{"type":"number","exclusiveMinimum":0,"default":DEFAULT_TIMEOUT.as_secs(),
                     "description":"Time limit in seconds. A timeout terminates the process group and returns partial output."},
-                "max_inline_bytes":{"type":"integer","minimum":0,"default":DEFAULT_INLINE_BYTES,
+                "max_inline_bytes":{"type":"integer","minimum":0,"maximum":OUTPUT_LIMIT,"default":DEFAULT_INLINE_BYTES,
                     "description":"Maximum combined stdout and stderr bytes returned inline. On overflow, return the head, tail, and path to a log file. Zero suppresses inline output."},
                 "compact_after":{"type":"integer","minimum":0,
                     "description":"Keep history through this completed active step (0 keeps none). Replace the rest with a handoff consisting of the command's combined output and media. Requires exit 0 and complete output within max_inline_bytes. Success skips remaining calls in this batch."}
@@ -304,39 +304,142 @@ pub struct Response {
     pub reason: &'static str,
 }
 
-#[derive(Default)]
+struct PendingCall {
+    id: String,
+    name: String,
+    partial: Option<String>,
+    last_update: Option<Instant>,
+}
+
+impl PendingCall {
+    // Both function_call_arguments.done and output_item.done can finalize the
+    // same input. Publish it once and release the accumulated string.
+    fn ready(&mut self, events: &Events, item: &Value) {
+        if self.partial.take().is_some() {
+            events.pending_tool(&self.id, &self.name, &arguments(item));
+        }
+    }
+}
+
+// One attempt owns its provisional ACP updates through the response ledger write.
+// Dropping a cancelled future must clean them up just like a failed read.
+pub struct Preview {
+    events: Events,
+    messages: BTreeMap<(usize, bool), String>,
+    calls: BTreeMap<usize, PendingCall>,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        for (&(_, thought), mid) in &self.messages {
+            self.events.message(mid, thought, vec![]);
+        }
+        for call in self.calls.values() {
+            self.events.abandon_tool(&call.id);
+        }
+    }
+}
+
+impl Preview {
+    // Unmatched deltas (including those omitted from an incomplete response)
+    // are still provisional. Drop clears them, not the committed snapshots.
+    pub fn publish(mut self, items: &[ResponseItem]) {
+        for data in items {
+            if data.is_call() {
+                self.calls.retain(|_, call| data.item["call_id"] != call.id);
+            } else if self.events.agent(data) {
+                self.messages.retain(|_, mid| *mid != data.acp_id);
+            }
+        }
+    }
+
+    fn delta(&mut self, index: usize, thought: bool, event: &Value) {
+        if let Some(text) = event["delta"].as_str() {
+            let mid = self.messages.entry((index, thought)).or_insert_with(id);
+            self.events.delta(mid, thought, text);
+        }
+    }
+
+    fn tool(&mut self, index: usize, item: &Value, done: bool) {
+        let Some(call_id) = item["call_id"].as_str() else {
+            return;
+        };
+        let name = item["name"].as_str().unwrap_or("bash");
+        let call = self.calls.entry(index).or_insert_with(|| PendingCall {
+            id: call_id.to_owned(),
+            name: name.to_owned(),
+            partial: Some(item["arguments"].as_str().unwrap_or_default().to_owned()),
+            last_update: None,
+        });
+        if done {
+            call.ready(&self.events, item);
+        } else {
+            self.events
+                .pending_tool(&call.id, &call.name, &item["arguments"]);
+        }
+    }
+
+    fn arguments(&mut self, index: usize, event: &Value) {
+        let Some(call) = self.calls.get_mut(&index) else {
+            return;
+        };
+        if event.get("arguments").is_some() {
+            call.ready(&self.events, event);
+        } else if let (Some(raw), Some(delta)) = (&mut call.partial, event["delta"].as_str()) {
+            // rawInput replaces rather than appends. Never parse partial JSON.
+            raw.push_str(delta);
+            if call
+                .last_update
+                .is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+            {
+                self.events.pending_tool(&call.id, &call.name, raw);
+                call.last_update = Some(Instant::now());
+            }
+        }
+    }
+}
+
 struct Stream {
-    // Keyed by output_index, so live deltas and the final item share a message ID.
-    ids: BTreeMap<usize, String>,
+    preview: Preview,
     done: BTreeMap<usize, Value>,
 }
 
 impl Stream {
-    fn can_retry(&self, error: &io::Error) -> bool {
-        // ACP chunks append. Once a delta has been sent, a fresh stream could
-        // duplicate visible output. Only retry transport errors, not bad SSE.
-        self.ids.is_empty() && error.kind() != io::ErrorKind::InvalidData
+    fn new(events: &Events) -> Self {
+        Self {
+            preview: Preview {
+                events: events.clone(),
+                messages: BTreeMap::new(),
+                calls: BTreeMap::new(),
+            },
+            done: BTreeMap::new(),
+        }
     }
 
-    fn event(&mut self, data: &str, events: &Events) -> Result<Option<Response>> {
+    fn event(&mut self, data: &str) -> Result<Option<Response>> {
         let data = data.trim_end();
         ensure!(data != "[DONE]", "stream ended before response.completed");
         let mut event: Value = serde_json::from_str(data).context("invalid Responses event")?;
-        let index = event["output_index"].as_u64().unwrap_or_default() as usize;
         let kind = event["type"].as_str().unwrap_or_default();
-        let mut delta = |thought| {
-            if let Some(text) = event["delta"].as_str() {
-                let mid = self.ids.entry(index).or_insert_with(id);
-                events.delta(mid, thought, text);
-            }
-        };
+        let index = event["output_index"].as_u64().unwrap_or_default() as usize;
         match kind {
-            "response.output_text.delta" | "response.refusal.delta" => delta(false),
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                delta(true)
+            "response.output_text.delta" | "response.refusal.delta" => {
+                self.preview.delta(index, false, &event)
             }
-            "response.output_item.done" => {
-                self.done.insert(index, event["item"].take());
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                self.preview.delta(index, true, &event)
+            }
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                self.preview.arguments(index, &event)
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let done = kind == "response.output_item.done";
+                if event["item"]["type"] == "function_call" {
+                    self.preview.tool(index, &event["item"], done);
+                }
+                if done {
+                    self.done.insert(index, event["item"].take());
+                }
             }
             "error" | "response.failed" => bail!(
                 "Responses API: {}",
@@ -375,7 +478,11 @@ impl Stream {
                     refused |= item["content"]
                         .as_array()
                         .is_some_and(|parts| parts.iter().any(|p| p["type"] == "refusal"));
-                    self.ids.remove(&index).unwrap_or_else(id)
+                    self.preview
+                        .messages
+                        .get(&(index, item["type"] == "reasoning"))
+                        .cloned()
+                        .unwrap_or_else(id)
                 }
                 other => bail!("unsupported Responses output: {other:?}"),
             };
@@ -402,11 +509,21 @@ fn error_message(value: &Value) -> Option<&str> {
     value["error"]["message"].as_str()
 }
 
+const TIMED_OUT: &str = "Responses request timed out";
+
+fn stream_error(error: reqwest::Error) -> io::Error {
+    if error.is_timeout() {
+        io::Error::new(io::ErrorKind::TimedOut, TIMED_OUT)
+    } else {
+        io::Error::other(error)
+    }
+}
+
 pub async fn stream(
     settings: &Settings,
     request: reqwest::Request,
     events: &Events,
-) -> Result<Response> {
+) -> Result<(Response, Preview)> {
     // Cloning a buffered JSON request shares the serialized bytes, including
     // hydrated media. Never rebuild a step or rerun its tools on retry.
     let mut backoff = backoff(settings.max_retries);
@@ -415,7 +532,8 @@ pub async fn stream(
             .try_clone()
             .context("cannot clone Responses request")?;
         let (delay, reason) = match (backoff.next(), settings.http.execute(req).await) {
-            (Some(delay), Err(e)) if e.is_request() || e.is_timeout() => {
+            (delay, Err(e)) if e.is_timeout() => (delay.context(TIMED_OUT)?, TIMED_OUT.to_owned()),
+            (Some(delay), Err(e)) if e.is_request() => {
                 (delay, "Responses request failed".to_owned())
             }
             (_, Err(e)) => return Err(e).context("Responses request failed"),
@@ -426,19 +544,26 @@ pub async fn stream(
                 (delay, format!("Responses HTTP {}", response.status()))
             }
             (delay, Ok(response)) => {
-                let bytes = response.bytes_stream().map_err(io::Error::other);
+                let bytes = response.bytes_stream().map_err(stream_error);
                 let mut lines = StreamReader::new(bytes).lines();
                 let mut data = String::new();
-                let mut stream = Stream::default();
+                let mut stream = Stream::new(events);
                 loop {
                     if let Err(e) = read_event(&mut lines, &mut data).await {
-                        let Some(delay) = delay.filter(|_| stream.can_retry(&e)) else {
+                        // Retry transport failures, not malformed SSE.
+                        let Some(delay) = delay.filter(|_| e.kind() != io::ErrorKind::InvalidData)
+                        else {
                             return Err(e.into());
                         };
-                        break (delay, "Responses stream disconnected".to_owned());
+                        let reason = if e.kind() == io::ErrorKind::TimedOut {
+                            TIMED_OUT
+                        } else {
+                            "Responses stream disconnected"
+                        };
+                        break (delay, reason.to_owned());
                     }
-                    if let Some(done) = stream.event(&data, events)? {
-                        return Ok(done);
+                    if let Some(done) = stream.event(&data)? {
+                        return Ok((done, stream.preview));
                     }
                 }
             }
@@ -451,12 +576,13 @@ pub async fn stream(
     }
 }
 
+const MIN_DELAY_MS: u64 = 1_000;
 const MAX_DELAY_MS: u64 = 60_000;
 
 fn backoff(max_retries: usize) -> impl Iterator<Item = Duration> {
-    let mut base = 500u64;
+    let mut base = MIN_DELAY_MS;
     (0..max_retries).map(move |_| {
-        let ms = fastrand::u64(base.div_ceil(2)..=base);
+        let ms = fastrand::u64(MIN_DELAY_MS.max(base / 2)..=base);
         base = (base * 2).min(MAX_DELAY_MS);
         Duration::from_millis(ms)
     })
@@ -473,7 +599,8 @@ fn http_delay(response: &reqwest::Response, backoff: Duration) -> Option<Duratio
         .and_then(|value| retry_after(value, SystemTime::now()))
         .unwrap_or(backoff);
     // Don't retry earlier than requested or block the foreground turn indefinitely.
-    (delay <= Duration::from_millis(MAX_DELAY_MS)).then_some(delay)
+    (delay <= Duration::from_millis(MAX_DELAY_MS))
+        .then_some(delay.max(Duration::from_millis(MIN_DELAY_MS)))
 }
 
 fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
@@ -488,7 +615,13 @@ fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
 
 async fn http_error(response: reqwest::Response) -> anyhow::Error {
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = match response.text().await {
+        Ok(text) => text,
+        Err(e) if e.is_timeout() => {
+            return anyhow!("Responses HTTP {status}: timed out reading error body");
+        }
+        Err(_) => String::new(),
+    };
     let error = serde_json::from_str::<Value>(&text).unwrap_or_default();
     let message = match error_message(&error) {
         Some(message) => message,
@@ -526,17 +659,17 @@ async fn read_event(
 mod tests {
     use super::*;
 
-    fn events() -> Events {
-        Events {
+    fn test_stream() -> Stream {
+        Stream::new(&Events {
             sid: "test".into(),
             cursors: false,
             rewind: false,
-        }
+        })
     }
 
     fn feed(event: Value) -> Result<Response> {
-        Stream::default()
-            .event(&event.to_string(), &events())?
+        test_stream()
+            .event(&event.to_string())?
             .context("no final response")
     }
 
@@ -554,11 +687,11 @@ mod tests {
     #[test]
     fn backoff_doubles_before_jitter_and_stays_capped() {
         let mut delays = backoff(128);
-        let ramp = [500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
+        let ramp = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
         for i in 0..128 {
             let base = ramp.get(i).copied().unwrap_or(60_000);
             let ms = delays.next().unwrap().as_millis();
-            assert!((base / 2..=base).contains(&ms));
+            assert!(((base / 2).max(1_000)..=base).contains(&ms));
         }
         assert_eq!(delays.next(), None);
     }
@@ -578,18 +711,22 @@ mod tests {
 
     #[test]
     fn empty_output_falls_back_to_done_items_at_their_original_indices() {
-        let mut stream = Stream::default();
-        // Index 2 already sent deltas. Don't renumber it when index 1 is absent.
-        stream.ids.insert(2, "streamed".into());
-        let sink = events();
+        let mut stream = test_stream();
+        // Preserve the message ID even with gaps in the provider's indices.
+        stream
+            .preview
+            .messages
+            .insert((2, false), "streamed".into());
         for (index, kind) in [(2, "message"), (0, "reasoning")] {
             let done = json!({"type":"response.output_item.done","output_index":index,
                 "item":{"type":kind,"content":[]}});
-            stream.event(&done.to_string(), &sink).unwrap();
+            stream.event(&done.to_string()).unwrap();
         }
         let response = stream.finish(json!({"output":[]}), false).unwrap();
         assert_eq!(response.items[0].item["type"], "reasoning");
+        assert_eq!(response.items[1].item["type"], "message");
         assert_eq!(response.items[1].acp_id, "streamed");
+        stream.preview.messages.clear();
     }
 
     #[test]
@@ -637,7 +774,7 @@ mod tests {
             .contains("call_id")
         );
         assert!(error(json!({"type":"response.completed","response":false})).contains("invalid"));
-        assert!(Stream::default().event("[DONE]", &events()).is_err());
+        assert!(test_stream().event("[DONE]").is_err());
     }
 
     #[test]

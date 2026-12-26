@@ -32,13 +32,17 @@ export AGENT_MODELS='[
 | `OPENAI_API_KEY` | unset | Optional bearer token. |
 | `AGENT_STATE_DIR` | `$HOME/.local/state/bash-harness` | Sessions, scratch, shared media and spill logs. Use separate directories for unrelated endpoints. |
 | `AGENT_PROJECT_INSTRUCTIONS` | `1` | Set to `0` to disable project guidance, not global guidance. |
-| `AGENT_MAX_RETRIES` | `2` | Retries per Responses request. `0` disables retries. |
+| `AGENT_REQUEST_TIMEOUT_SEC` | `600` | Time limit for each Responses API attempt, in positive whole seconds. |
+| `AGENT_READ_TIMEOUT_SEC` | `90` | Maximum wait for response headers or the next body read, in whole seconds. `0` disables this timeout. |
+| `AGENT_MAX_RETRIES` | `10` | Retries per Responses request, in addition to the first attempt. `0` disables retries. |
 
-### Retries
+### Timeouts and retries
 
-Transport failures, early disconnects and HTTP 408, 409, 429 or 5xx are retryable **until the first text, refusal or reasoning chunk reaches the client**. Retries reuse the same request body and never rerun Bash. A provider may still bill for a disconnected attempt.
+The request deadline covers connection setup, upload, waiting for headers and reading the entire response. Incoming data, including SSE heartbeats, resets the read timeout but never extends the request deadline. Raise or disable the read timeout if your provider routinely goes quiet during reasoning. Each attempt gets fresh timers. Backoff and Bash commands do not count toward them.
 
-Backoff starts at 500 ms and doubles up to a 60-second cap. Each wait is randomized between half and all of the current delay. A provider's `Retry-After` (seconds or HTTP date) overrides the wait; a delay above the cap fails the turn. The client gets a `notice` before each retry. `session/cancel` interrupts the wait.
+Timeouts, disconnects and other transport failures are retryable even after the provider has streamed partial output. HTTP 408, 409, 429 and 5xx are also retryable. Retries discard the failed attempt’s output, reuse the same request body and never rerun Bash. A provider may still bill for a disconnected attempt.
+
+The first retry waits 1 second. The backoff ceiling doubles up to 60 seconds. Each wait is randomized between half the current ceiling and the ceiling, with a 1-second minimum. A provider's `Retry-After` (seconds or HTTP date) overrides backoff, subject to the same minimum. A request to wait longer than 60 seconds fails the turn rather than retrying early. The client gets a `notice` before each retry. `session/cancel` interrupts the wait.
 
 ## ACP exchange
 
@@ -51,7 +55,11 @@ Stdin and stdout carry newline-delimited JSON-RPC 2.0 using the ACP v2 preview i
 {"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"SESSION_ID","idempotencyKey":"submission-1","prompt":[{"type":"text","text":"Summarize this workspace."}]}}
 ```
 
-Keep stdin open. A prompt returns a `messageId` without waiting for generation. Retry with the same `idempotencyKey` to avoid duplicate submissions. Read `session/update` notifications through the idle `state_update`. Chunks append; final snapshots replace content for the same ID. Terminal output is base64 encoded.
+Keep stdin open. A prompt returns a `messageId` without waiting for generation. Retry with the same `idempotencyKey` to avoid duplicate submissions. Read `session/update` notifications through the idle `state_update`.
+
+Assistant text, refusals and reasoning stream as chunks. Append them by `messageId`; `agent_message` and `agent_thought` snapshots replace the accumulated content. A `pending` tool call can show a partial JSON **string** in `rawInput` before the complete arguments replace it. Only a saved response can start a command. On cancellation, failure or retry, the harness clears provisional messages with empty snapshots and marks abandoned tools `cancelled`.
+
+Append base64-decoded `terminal_output_chunk` bytes by `terminalId`. At command completion, `terminal_update.output.data` **replaces** the preview with the final base64-encoded result. Replay sends the snapshots without the provisional chunks.
 
 ### Session settings
 
@@ -95,7 +103,9 @@ Guidance appears only in the model's copy of step 1's user message, before the p
 
 **Timeout:** 120 seconds by default; positive fractions are allowed. Timeout and cancellation terminate the process group and preserve partial output. Background jobs can survive normal exit. Redirect their output, save their PIDs and clean them up. Use `wait` for work that must finish within a call.
 
-**Output:** The model and terminal receive combined stdout and stderr at completion. Above `max_inline_bytes` (default 32 KiB), they see the head, tail, byte counts and a private log path. A failed log write is reported without stopping the command. `0` hides the preview, not diagnostics or the path. Displayed text escapes NUL and replaces invalid UTF-8. Logs contain at most the first 32 MiB of raw bytes and are marked partial after timeout, cancellation, incomplete pipe reads or log truncation.
+**Output:** `max_inline_bytes` limits combined stdout and stderr in raw bytes (default 32 KiB, maximum 32 MiB). Higher values are rejected before Bash runs. The terminal can preview a prefix within this budget, in batches of up to 32 KiB about every 100 ms. Short commands may finish before the first batch. `0` hides the preview, not diagnostics or the log path. Compaction calls never stream provisional output.
+
+At completion the model and terminal get the same rendered result. Above the budget they see the head, tail, byte counts and a private log path. The final text escapes NUL and replaces invalid UTF-8. Logs contain at most the first 32 MiB of raw bytes and are marked partial after timeout, cancellation, incomplete pipe reads or log truncation. A failed log write is reported without stopping the command.
 
 ### Reading history
 

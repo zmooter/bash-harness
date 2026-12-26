@@ -245,20 +245,33 @@ fn invalid_bash_arguments_never_run_and_leave_the_batch_usable() {
     let root = tempdir().unwrap();
     let mut h = Harness::new(root.path());
     h.prompt("check arguments");
-    h.respond(&[
+    let limit = 32 * 1024 * 1024;
+    let first = h.respond(&[
         call_with("timeout", json!({"command":"touch bad", "timeout_sec":0})),
         call_with(
             "limit",
             json!({"command":"touch bad", "max_inline_bytes":-1}),
+        ),
+        call_with(
+            "over",
+            json!({"command":"touch bad", "max_inline_bytes":limit + 1}),
         ),
         call_with("cut", json!({"command":"touch bad", "compact_after":null})),
         call_with(
             "both",
             json!({"command":"touch bad", "compact_after":0, "timeout_sec":"1"}),
         ),
-        call("valid", "printf ok"),
+        call_with(
+            "valid",
+            json!({"command":"printf ok", "max_inline_bytes":limit}),
+        ),
     ]);
+    let schema = &first["tools"][0]["parameters"]["properties"]["max_inline_bytes"];
+    assert_eq!(schema["maximum"], limit);
     let request = h.end();
+    assert!(
+        tool_text(&request, "over").contains(&format!("max_inline_bytes must be at most {limit}"))
+    );
     assert!(!root.path().join("bad").exists());
     for id in ["timeout", "limit"] {
         assert!(tool_text(&request, id).starts_with("bash error:"));
@@ -273,4 +286,79 @@ fn invalid_bash_arguments_never_run_and_leave_the_batch_usable() {
         .find(|u| u["toolCallId"] == "both")
         .unwrap();
     assert_eq!(raw["rawInput"]["timeout_sec"], "1");
+}
+
+#[test]
+fn live_output_is_bounded_and_replaced_by_the_same_snapshot_as_replay() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("follow output");
+    // Hold the command open until the client has actually seen its preview.
+    h.respond(&[
+        call_with("watch", json!({
+            "command":"printf prefix; until test -f go; do sleep 0.01; done; printf '%01000000d' 1; printf END >&2; sleep 0.25",
+            "max_inline_bytes":64,"timeout_sec":5
+        })),
+        call_with("hidden", json!({"command":"echo hidden; sleep 0.2", "max_inline_bytes":0})),
+        compact("reject", "echo secret; sleep 0.2; exit 1", 0),
+    ]);
+    let first = h.until("sessionUpdate", "terminal_output_chunk");
+    assert_eq!(
+        B64.decode(first["data"].as_str().unwrap()).unwrap(),
+        b"prefix"
+    );
+    fs::write(root.path().join("go"), "").unwrap();
+    let body = h.end();
+    let live = h
+        .updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "terminal_output_chunk");
+    let mut prefix = vec![];
+    for chunk in live {
+        assert_eq!(chunk["terminalId"], first["terminalId"]);
+        prefix.extend(B64.decode(chunk["data"].as_str().unwrap()).unwrap());
+    }
+    assert!(prefix.len() <= 64);
+    assert!(prefix.starts_with(b"prefix"));
+    let text = tool_text(&body, "watch");
+    assert!(text.contains("showed 64 of 1000009 bytes"));
+    assert!(text.contains("END\n[exit=0"));
+    let snapshots = h.terminal_outputs();
+    assert_eq!(snapshots[0], text);
+    assert!(!snapshots[1].contains("hidden"));
+    assert!(!snapshots[2].contains("secret"));
+    h.replay();
+    assert_eq!(h.terminal_outputs(), snapshots);
+    assert!(
+        !h.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "terminal_output_chunk")
+    );
+}
+
+#[test]
+fn large_live_previews_arrive_in_batches_and_cancel_cleanly() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("cancel output");
+    h.respond(&[call_with(
+        "watch",
+        json!({
+            "command":"printf '%065536d' 1; sleep 30", "max_inline_bytes":65536
+        }),
+    )]);
+    let mut preview = vec![];
+    while preview.len() < 65536 {
+        let chunk = h.until("sessionUpdate", "terminal_output_chunk");
+        let bytes = B64.decode(chunk["data"].as_str().unwrap()).unwrap();
+        assert!((1..=32768).contains(&bytes.len()));
+        preview.extend(bytes);
+    }
+    h.cancel();
+    assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
+    let snapshots = h.terminal_outputs();
+    assert!(snapshots[0].as_bytes().starts_with(&preview));
+    assert!(snapshots[0].contains("Command cancelled"));
+    h.replay();
+    assert_eq!(h.terminal_outputs(), snapshots);
 }

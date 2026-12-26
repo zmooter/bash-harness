@@ -8,6 +8,7 @@ use std::{
     num::NonZeroUsize,
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
+    time::Duration,
 };
 
 #[derive(Deserialize)]
@@ -69,6 +70,12 @@ fn number(name: &str, default: usize) -> Result<usize> {
             .parse()
             .with_context(|| format!("{name} must be a nonnegative integer")),
     }
+}
+
+fn seconds(name: &str, default: usize) -> Result<Duration> {
+    let value =
+        u32::try_from(number(name, default)?).with_context(|| format!("{name} is too large"))?;
+    Ok(Duration::from_secs(value.into()))
 }
 
 fn load_models() -> Result<Vec<Model>> {
@@ -159,6 +166,16 @@ impl Settings {
             Some(v) if v == "0" => false,
             _ => anyhow::bail!("AGENT_PROJECT_INSTRUCTIONS must be 0 or 1"),
         };
+        let timeout = seconds("AGENT_REQUEST_TIMEOUT_SEC", 600)?;
+        ensure!(
+            !timeout.is_zero(),
+            "AGENT_REQUEST_TIMEOUT_SEC must be positive"
+        );
+        let mut http = reqwest::Client::builder().timeout(timeout);
+        let read_timeout = seconds("AGENT_READ_TIMEOUT_SEC", 90)?;
+        if !read_timeout.is_zero() {
+            http = http.read_timeout(read_timeout);
+        }
         Ok(Self {
             global_instructions,
             project_instructions,
@@ -167,8 +184,8 @@ impl Settings {
             default,
             endpoint: endpoint()?,
             api_key: env::var("OPENAI_API_KEY").ok().filter(|s| !s.is_empty()),
-            http: reqwest::Client::builder().build()?,
-            max_retries: number("AGENT_MAX_RETRIES", 2)?,
+            http: http.build()?,
+            max_retries: number("AGENT_MAX_RETRIES", 10)?,
         })
     }
 

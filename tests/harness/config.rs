@@ -5,6 +5,18 @@ fn invalid_configuration_fails_at_startup() {
     let root = tempdir().unwrap();
     for (name, value, expected) in [
         ("AGENT_MAX_RETRIES", "-1", "nonnegative"),
+        ("AGENT_READ_TIMEOUT_SEC", "-1", "AGENT_READ_TIMEOUT_SEC"),
+        (
+            "AGENT_READ_TIMEOUT_SEC",
+            "18446744073709551615",
+            "too large",
+        ),
+        ("AGENT_REQUEST_TIMEOUT_SEC", "0", "must be positive"),
+        (
+            "AGENT_REQUEST_TIMEOUT_SEC",
+            "invalid",
+            "AGENT_REQUEST_TIMEOUT_SEC",
+        ),
         (
             "AGENT_MODELS",
             r#"[{"id":"limited","context_window":10000,"efforts":["low"],"default_effort":"high"}]"#,

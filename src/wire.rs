@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 use std::{
     io::{self, Write},
     path::Path,
+    time::Duration,
 };
+
+pub const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
 
 pub fn send(msg: Value) {
     let mut stdout = io::stdout().lock();
@@ -81,7 +84,14 @@ impl Events {
         }
     }
 
-    pub fn agent(&self, data: &ResponseItem) {
+    pub fn message(&self, mid: &str, thought: bool, parts: Vec<Value>) {
+        self.update(json!({
+            "sessionUpdate": if thought { "agent_thought" } else { "agent_message" },
+            "messageId": mid, "content": parts
+        }));
+    }
+
+    pub fn agent(&self, data: &ResponseItem) -> bool {
         let item = &data.item;
         let thought = item["type"] == "reasoning";
         let field = if thought && item["summary"].as_array().is_some_and(|s| !s.is_empty()) {
@@ -98,12 +108,25 @@ impl Events {
                 Some(json!({"type":"text","text":text}))
             })
             .collect();
-        if !parts.is_empty() {
-            self.update(json!({
-                "sessionUpdate": if thought { "agent_thought" } else { "agent_message" },
-                "messageId": data.acp_id, "content": parts
-            }));
+        if parts.is_empty() {
+            return false;
         }
+        self.message(&data.acp_id, thought, parts);
+        true
+    }
+
+    pub fn pending_tool(&self, call_id: &str, name: &str, args: &impl serde::Serialize) {
+        self.update(json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":call_id,
+            "name":name, "kind":"execute", "title":name, "status":"pending", "rawInput":args
+        }));
+    }
+
+    pub fn abandon_tool(&self, call_id: &str) {
+        self.update(json!({
+            "sessionUpdate":"tool_call_update", "toolCallId":call_id,
+            "status":"cancelled", "rawInput":null
+        }));
     }
 
     pub fn tool(&self, data: &ResponseItem, cwd: &Path, args: &Value, live: bool) {
@@ -127,6 +150,12 @@ impl Events {
         }));
     }
 
+    pub fn terminal_chunk(&self, terminal: &str, bytes: &[u8]) {
+        self.update(json!({
+            "sessionUpdate":"terminal_output_chunk", "terminalId":terminal, "data":B64.encode(bytes)
+        }));
+    }
+
     pub fn finished(&self, result: &CommandResult) {
         let terminal = &result.terminal_id;
         let mut text = result.text();
@@ -136,22 +165,22 @@ impl Events {
                 text.push_str(label);
             }
         }
-        self.update(json!({
-            "sessionUpdate": "terminal_output_chunk", "terminalId": terminal,
-            "data": B64.encode(text.as_bytes())
-        }));
+        // Replace the live prefix (if any) with the same rendered result as replay.
         self.update(json!({
             "sessionUpdate": "terminal_update", "terminalId": terminal,
+            "output": {"data":B64.encode(text.as_bytes())},
             "capabilities": null, "exitStatus": {"exitCode":result.output.code}
         }));
         let status = match result.output.status {
             Status::Skipped => Status::Cancelled,
             status => status,
         };
-        self.update(json!({
+        let mut update = json!({
             "sessionUpdate": "tool_call_update", "toolCallId": result.call_id,
-            "status": status, "capabilities": null, "rawOutput": text
-        }));
+            "status": status, "capabilities": null
+        });
+        update["rawOutput"] = Value::String(text);
+        self.update(update);
     }
 
     pub fn resume(&self, settings: &Settings, log: &Ledger, replay: bool) -> Result<()> {

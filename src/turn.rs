@@ -104,7 +104,7 @@ impl Turn {
         let mut request = Ok(first_request);
         let cancel = self.control.cancel.clone();
         loop {
-            let response = tokio::select! {
+            let (response, preview) = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok("cancelled"),
                 result = async { responses::stream(&self.settings, request?, &self.events).await } => match result {
@@ -116,7 +116,7 @@ impl Turn {
                 },
             };
             let reason = response.reason;
-            let calls = self.record_response(response)?;
+            let calls = self.record_response(response, preview)?;
             if calls.is_empty() {
                 return Ok(reason);
             }
@@ -132,7 +132,11 @@ impl Turn {
     }
 
     // Save the entire provider response before running any of its calls.
-    fn record_response(&mut self, response: responses::Response) -> Result<Vec<ResponseItem>> {
+    fn record_response(
+        &mut self,
+        response: responses::Response,
+        preview: responses::Preview,
+    ) -> Result<Vec<ResponseItem>> {
         let mut log = self.log.borrow_mut();
         let step = log.step + 1;
         let turn = log.turn;
@@ -159,13 +163,8 @@ impl Turn {
             let Some(Record::Response { items, .. }) = log.records.last() else {
                 unreachable!()
             };
-            for data in items {
-                if data.is_call() {
-                    calls.push(data.clone());
-                } else {
-                    self.events.agent(data);
-                }
-            }
+            preview.publish(items);
+            calls.extend(items.iter().filter(|data| data.is_call()).cloned());
         }
         if let Some(tokens) = measured {
             self.events.usage(tokens, log.config.context_window);
@@ -280,7 +279,11 @@ impl Turn {
             terminal: call.acp_id.clone(),
             cancel,
         });
-        let result = invocation.run(&self.settings, args).await;
+        let result = invocation
+            .run(&self.settings, args, |bytes| {
+                self.events.terminal_chunk(&call.acp_id, bytes);
+            })
+            .await;
         *self.control.target.borrow_mut() = None;
         result
     }
