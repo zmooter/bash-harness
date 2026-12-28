@@ -175,12 +175,14 @@ impl Events {
             Status::Skipped => Status::Cancelled,
             status => status,
         };
-        let mut update = json!({
+        let raw_output = match result.output.code {
+            Some(code) => json!({"output": text, "exitCode": code}),
+            None => json!({"output": text}),
+        };
+        self.update(json!({
             "sessionUpdate": "tool_call_update", "toolCallId": result.call_id,
-            "status": status, "capabilities": null
-        });
-        update["rawOutput"] = Value::String(text);
-        self.update(update);
+            "status": status, "capabilities": null, "rawOutput": raw_output
+        }));
     }
 
     pub fn resume(&self, settings: &Settings, log: &Ledger, replay: bool) -> Result<()> {

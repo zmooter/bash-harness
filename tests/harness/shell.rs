@@ -362,3 +362,49 @@ fn large_live_previews_arrive_in_batches_and_cancel_cleanly() {
     h.replay();
     assert_eq!(h.terminal_outputs(), snapshots);
 }
+
+#[test]
+fn finished_tool_call_updates_report_structured_raw_output_and_exit_code() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("raw output");
+    h.respond(&[
+        call("ok", "echo ok"),
+        call("fail", "echo nope; exit 2"),
+        call_with("timeout", json!({"command":"sleep 5", "timeout_sec":0.1})),
+    ]);
+    let body = h.end();
+    let check = |h: &Harness| {
+        let finished = |id: &str| {
+            h.updates
+                .iter()
+                .rev()
+                .find(|u| {
+                    u["sessionUpdate"] == "tool_call_update"
+                        && u["toolCallId"] == id
+                        && u["rawOutput"].is_object()
+                })
+                .unwrap()
+        };
+        let ok = finished("ok");
+        assert_eq!(ok["status"], "completed");
+        assert_eq!(ok["rawOutput"]["output"], tool_text(&body, "ok"));
+        assert_eq!(ok["rawOutput"]["exitCode"], 0);
+
+        let fail = finished("fail");
+        assert_eq!(fail["status"], "failed");
+        assert_eq!(fail["rawOutput"]["output"], tool_text(&body, "fail"));
+        assert_eq!(fail["rawOutput"]["exitCode"], 2);
+
+        let timed_out = finished("timeout");
+        assert_eq!(timed_out["status"], "failed");
+        assert_eq!(
+            timed_out["rawOutput"]["output"],
+            tool_text(&body, "timeout")
+        );
+        assert!(timed_out["rawOutput"].get("exitCode").is_none());
+    };
+    check(&h);
+    h.replay();
+    check(&h);
+}
