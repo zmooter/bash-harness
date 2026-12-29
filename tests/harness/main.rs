@@ -298,6 +298,13 @@ impl Harness {
     }
 }
 
+fn omitted(label: &Value) -> String {
+    format!(
+        "{} (media omitted: unsupported by current model)",
+        label["text"].as_str().unwrap()
+    )
+}
+
 fn meter(item: &Value) -> &str {
     assert_eq!(item["type"], "message");
     assert_eq!(item["role"], "user");

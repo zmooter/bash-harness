@@ -257,7 +257,7 @@ fn effort_switch_boundary_survives_branching_and_switching_back() {
 }
 
 #[test]
-fn switching_filters_saved_prompt_and_tool_media_without_changing_replay() {
+fn switching_substitutes_placeholders_for_saved_prompt_and_tool_media_only() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     let model = |id| json!({"configId":"model","type":"id","value":id});
@@ -277,6 +277,7 @@ fn switching_filters_saved_prompt_and_tool_media_without_changing_replay() {
     h.replay();
     assert_eq!(h.updates[0]["content"], prompt);
     assert!(h.terminal_outputs()[0].contains("out.png | image/png"));
+    assert!(!h.terminal_outputs()[0].contains("media omitted"));
     // Filtering saved inputs does not relax validation of new submissions.
     assert!(h.raw("session/prompt", json!({"prompt":[image]}))["error"].is_object());
     let media = dir.path().join("media");
@@ -288,11 +289,20 @@ fn switching_filters_saved_prompt_and_tool_media_without_changing_replay() {
     assert_eq!(
         text["input"][0]["content"],
         json!([
-            {"type":"input_text","text":"before"}, {"type":"input_text","text":"after"}
+            {"type":"input_text","text":"before"},
+            {"type":"input_text","text":omitted(&original[0]["content"][1])},
+            {"type":"input_text","text":"after"}
         ])
     );
-    assert_eq!(text["input"][3]["output"], original[3]["output"][0]["text"]);
-    assert!(!text["input"].to_string().contains("image/png"));
+    let output = &original[3]["output"];
+    assert_eq!(
+        tool_text(&text, "image"),
+        format!(
+            "{}\n{}",
+            output[0]["text"].as_str().unwrap(),
+            omitted(&output[1])
+        )
+    );
     fs::rename(&hidden, &media).unwrap();
     h.rpc("session/set_config_option", model("vision"));
     h.prompt("see again");
@@ -344,7 +354,7 @@ fn unavailable_settings_pause_the_queue_until_restored() {
 }
 
 #[test]
-fn switching_resumes_a_paused_queue_and_filters_a_media_only_prompt() {
+fn switching_resumes_a_paused_queue_and_preserves_a_media_only_prompt() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
     h.prompt("first");
@@ -368,10 +378,10 @@ fn switching_resumes_a_paused_queue_and_filters_a_media_only_prompt() {
     let body = h.end();
     assert_eq!(body["model"], "text");
     assert_eq!(body["input"][2]["content"][0]["text"], "queued");
-    let filtered = h.end();
-    let input = filtered["input"].as_array().unwrap();
-    assert_eq!(input.len(), 7);
-    assert_eq!(meter(&input[6]), "[step=4 | last_ctx=8600/10000 (86%)]");
+    let text = h.end();
+    let input = text["input"].as_array().unwrap();
+    assert_eq!(input.len(), 8);
+    assert_eq!(meter(&input[7]), "[step=4 | last_ctx=8600/10000 (86%)]");
     assert!(
         h.updates
             .iter()
@@ -379,7 +389,14 @@ fn switching_resumes_a_paused_queue_and_filters_a_media_only_prompt() {
     );
     h.rpc("session/set_config_option", model("replacement"));
     h.prompt("restore");
-    assert_eq!(h.end()["input"][6]["content"][1]["type"], "input_image");
+    let restored = h.end();
+    let content = &restored["input"][6]["content"];
+    assert_eq!(content[1]["type"], "input_image");
+    assert_eq!(input[6]["role"], "user");
+    assert_eq!(
+        input[6]["content"],
+        json!([{"type":"input_text","text":omitted(&content[0])}])
+    );
 }
 
 #[test]

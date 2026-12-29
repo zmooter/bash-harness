@@ -173,6 +173,10 @@ fn compaction_counts_only_media_the_selected_model_receives() {
             {"type":"audio","mimeType":"audio/wav","data":B64.encode(b"RIFF0000WAVE")}
         ]}),
     );
+    h.respond(&[call(
+        "mixed",
+        r#"cp media/*.png "$AGENT_MEDIA/a.png"; cp media/*.wav "$AGENT_MEDIA/b.wav""#,
+    )]);
     let original = h.end();
     h.rpc(
         "session/set_config_option",
@@ -182,15 +186,27 @@ fn compaction_counts_only_media_the_selected_model_receives() {
     // One attachment (2,048 tokens) fits, two do not. A long handoff
     // would fit only if the supported audio were also dropped.
     let first = h.respond_with_usage(&[compact("long", "printf '%08000d' 0", 1)], Value::Null);
-    let audio = &original["input"][0]["content"].as_array().unwrap()[2..];
-    assert_eq!(first["input"][0]["content"], json!(audio));
+    let prompt = &original["input"][0]["content"];
+    assert_eq!(
+        first["input"][0]["content"],
+        json!([
+            {"type":"input_text","text":omitted(&prompt[0])}, prompt[2], prompt[3]
+        ])
+    );
+    let output = &original["input"][3]["output"];
+    assert_eq!(
+        first["input"][3]["output"],
+        json!([
+            output[0], {"type":"input_text","text":omitted(&output[1])}, output[3], output[4]
+        ])
+    );
     let retry = h.respond_with_usage(&[compact("short", "echo summary", 1)], Value::Null);
     assert!(tool_text(&retry, "long").contains("too large"));
     let result = h.end();
     assert_eq!(result["input"][0], first["input"][0]);
     assert_eq!(
         result["input"][2]["content"][0]["text"],
-        "Handoff from step 5:\nsummary\n"
+        "Handoff from step 6:\nsummary\n"
     );
 }
 
@@ -422,7 +438,10 @@ fn compaction_checks_headroom_and_reseeds_with_media() {
     let text = h.end();
     assert_eq!(
         text["input"][0]["content"],
-        json!([fresh["input"][0]["content"][0]])
+        json!([
+            fresh["input"][0]["content"][0],
+            {"type":"input_text","text":omitted(&fresh["input"][0]["content"][1])}
+        ])
     );
     h.rpc("session/set_config_option", model("vision"));
     h.prompt("another");

@@ -36,8 +36,8 @@ fn accepts(config: &Config, kind: &str) -> bool {
     config.modalities.iter().any(|m| m == kind)
 }
 
-// A saved attachment can outlive the model that accepted it. Filter its label
-// and reference together, before both token estimation and hydration.
+// Keep the path usable from Bash even when the selected model cannot
+// receive the attachment. Only supported references reach hydration.
 pub fn model_parts(config: &Config, parts: &[Part]) -> Result<Vec<Value>> {
     let mut content = Vec::new();
     for part in parts {
@@ -48,6 +48,9 @@ pub fn model_parts(config: &Config, parts: &[Part]) -> Result<Vec<Value>> {
                 if accepts(config, kind) {
                     content.push(json!({"type":"input_text", "text":label}));
                     content.push(input.clone());
+                } else {
+                    let text = format!("{label} (media omitted: unsupported by current model)");
+                    content.push(json!({"type":"input_text", "text":text}));
                 }
             }
         }

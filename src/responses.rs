@@ -109,10 +109,7 @@ impl Ledger {
                 if *step == 1 && !self.prefix().step_one_guidance.is_empty() {
                     content.insert(0, input_text(&self.prefix().step_one_guidance));
                 }
-                // A media-only prompt may have nothing left but its step footer.
-                if !content.is_empty() {
-                    items.push(Cow::Owned(message(content)));
-                }
+                items.push(Cow::Owned(message(content)));
             }
             Record::Response {
                 items: response, ..
@@ -128,10 +125,15 @@ impl Ledger {
             Record::Result { result, .. } => {
                 let mut item = json!({"type":"function_call_output", "call_id":result.call_id});
                 let mut content = media::model_parts(self.config(), &result.output.media)?;
-                item["output"] = if content.is_empty() {
-                    Value::String(result.text())
+                let mut text = result.text();
+                item["output"] = if content.iter().all(|part| part["type"] == "input_text") {
+                    for part in content {
+                        text.push('\n');
+                        text.push_str(part["text"].as_str().unwrap());
+                    }
+                    Value::String(text)
                 } else {
-                    content.insert(0, input_text(&result.text()));
+                    content.insert(0, input_text(&text));
                     Value::Array(content)
                 };
                 items.push(Cow::Owned(item));

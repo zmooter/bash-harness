@@ -70,7 +70,9 @@ Append base64-decoded `terminal_output_chunk` bytes by `terminalId`. At command 
 
 ### Session settings
 
-Change `model` or `effort` with `session/set_config_option` while idle, including between turns. Reasserting the current value is harmless even during a turn. A switch keeps the conversation, tool results, handoffs and original guidance. Unsupported attachments and their labels are omitted from model input, including queued prompts, tool results and handoffs. If a prompt has no remaining content, the model receives only its step meter. ACP replay keeps the original attachments. Switching back restores any that are still in active context.
+Change `model` or `effort` with `session/set_config_option` while idle, including between turns. Reasserting the current value is harmless even during a turn. A switch keeps the conversation, tool results, handoffs and original guidance.
+
+If the new model cannot accept a saved attachment, it receives a text placeholder instead, for example `[image/png, 12345 bytes: /path/to/file.png] (media omitted: unsupported by current model)`. The path lets the model work with the file through Bash. This applies to saved and queued prompts, tool results and handoffs. ACP replay keeps the original attachments. Switching back restores any that are still in active context.
 
 After either setting changes, the harness stops sending earlier reasoning to the provider, even if you switch back. ACP replay still shows the earlier thoughts. The next prompt uses the selected model's context window and starts with `last_ctx=0` until a new measurement arrives. Switching to a smaller window does not automatically shorten the conversation.
 
