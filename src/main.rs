@@ -140,7 +140,7 @@ impl Server {
         if resume {
             events.resume(settings, &log.borrow(), !p["replayFrom"].is_null())?;
         }
-        let mut result = json!({"configOptions":settings.options(&log.borrow().config)});
+        let mut result = json!({"configOptions":settings.options(log.borrow().config())});
         if !resume {
             result["sessionId"] = events.sid.clone().into();
         }

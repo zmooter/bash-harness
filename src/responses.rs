@@ -23,7 +23,7 @@ const INSTRUCTIONS: &str = r#"Environment:
 - "$AGENT_SCRATCH": Persistent session directory for temporary files and scripts.
 - "$AGENT_MEDIA": Copy supported media files here to inspect them.
 
-Each user prompt is a step; each model response with its tool results is another, followed by [step=… | last_ctx=…]. last_ctx is the input token count reported before the latest model response, so it does not yet include that response, its tool outputs, later prompts, or a just-completed compaction.
+Each user prompt is a step; each model response with its tool results is another, followed by [step=… | last_ctx=…]. last_ctx is the latest reported input token count (0 until measured after a model or effort change). It excludes the response that reported it, its tool outputs, later prompts and any subsequent compaction.
 
 Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing (unless you just compacted)."#;
 
@@ -76,52 +76,69 @@ pub fn step_footer(config: &Config, step: u64, tokens: Option<usize>) -> String 
     format!("[step={step} | last_ctx={tokens}/{size} ({percent}%)]")
 }
 
+pub fn instructions(config: &Config) -> String {
+    let inputs = std::iter::once("text")
+        .chain(config.modalities.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let os = os_name();
+    format!(
+        "You are running as {} in bash-harness on {os} with no sandbox.\n\n{INSTRUCTIONS}\n\nSupported inputs: {inputs}",
+        config.model
+    )
+}
+
 impl PromptPrefix {
-    pub fn new(sid: &str, step_one_guidance: String, config: &Config) -> Self {
-        let inputs = std::iter::once("text")
-            .chain(config.modalities.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let os = os_name();
+    pub fn new(sid: &str, step_one_guidance: String) -> Self {
         Self {
-            instructions: format!(
-                "You are running as {} in bash-harness on {os} with no sandbox.\n\n{INSTRUCTIONS}\n\nSupported inputs: {inputs}",
-                config.model
-            ),
             step_one_guidance,
             tools: vec![bash_tool()],
             prompt_cache_key: sid.to_owned(),
         }
     }
+}
 
+impl Ledger {
     // Requests and headroom estimates use exactly the same projection. Borrow
     // opaque provider items so estimates never clone encrypted reasoning.
-    fn model_input<'a>(&self, record: &'a Record, prior: &[Record]) -> Result<Vec<Cow<'a, Value>>> {
+    fn model_input<'a>(&self, index: usize, record: &'a Record) -> Result<Vec<Cow<'a, Value>>> {
         let mut items = Vec::new();
         match record {
             Record::Prompt { prompt, step, .. } => {
-                let mut content = media::model_parts(&prompt.parts);
-                if *step == 1 && !self.step_one_guidance.is_empty() {
-                    content.insert(0, input_text(&self.step_one_guidance));
+                let mut content = media::model_parts(self.config(), &prompt.parts)?;
+                if *step == 1 && !self.prefix().step_one_guidance.is_empty() {
+                    content.insert(0, input_text(&self.prefix().step_one_guidance));
                 }
-                items.push(Cow::Owned(message(content)));
+                // A media-only prompt may have nothing left but its step footer.
+                if !content.is_empty() {
+                    items.push(Cow::Owned(message(content)));
+                }
             }
             Record::Response {
                 items: response, ..
             } => {
-                items.extend(response.iter().map(|data| Cow::Borrowed(&data.item)));
+                let current = self.in_current_config(index);
+                items.extend(
+                    response
+                        .iter()
+                        .filter(|data| current || data.item["type"] != "reasoning")
+                        .map(|data| Cow::Borrowed(&data.item)),
+                );
             }
             Record::Result { result, .. } => {
                 let mut item = json!({"type":"function_call_output", "call_id":result.call_id});
-                item["output"] = if result.output.media.is_empty() {
+                let mut content = media::model_parts(self.config(), &result.output.media)?;
+                item["output"] = if content.is_empty() {
                     Value::String(result.text())
                 } else {
-                    Value::Array(with_media(result.text(), &result.output))
+                    content.insert(0, input_text(&result.text()));
+                    Value::Array(content)
                 };
                 items.push(Cow::Owned(item));
             }
             Record::Compact { handoff, .. } => {
-                items.push(Cow::Owned(seed(handoff, handoff.source(prior)?)))
+                let out = handoff.source(&self.records[..index])?;
+                items.push(Cow::Owned(seed(self.config(), handoff, out)?));
             }
             _ => unreachable!("only active records have model input"),
         }
@@ -142,14 +159,10 @@ fn footer_message(footer: &str) -> Value {
     message(vec![input_text(footer)])
 }
 
-fn with_media(text: String, out: &Output) -> Vec<Value> {
-    let mut content = media::model_parts(&out.media);
-    content.insert(0, input_text(&text));
-    content
-}
-
-fn seed(handoff: &Handoff, out: &Output) -> Value {
-    message(with_media(handoff.summary(out), out))
+fn seed(config: &Config, handoff: &Handoff, out: &Output) -> Result<Value> {
+    let mut content = media::model_parts(config, &out.media)?;
+    content.insert(0, input_text(&handoff.summary(out)));
+    Ok(message(content))
 }
 
 fn input_text(text: &str) -> Value {
@@ -176,13 +189,11 @@ pub fn request(
     pending: Option<&Record>,
 ) -> Result<reqwest::Request> {
     let prefix = log.prefix();
+    let config = log.config();
     let mut input = Vec::with_capacity(log.active.len());
-    let active = log
-        .active
-        .iter()
-        .map(|&i| (&log.records[i], &log.records[..i]));
-    for (record, prior) in active.chain(pending.map(|r| (r, log.records.as_slice()))) {
-        for item in prefix.model_input(record, prior)? {
+    let active = log.active.iter().map(|&i| (i, &log.records[i]));
+    for (index, record) in active.chain(pending.map(|r| (log.records.len(), r))) {
+        for item in log.model_input(index, record)? {
             input.push(match item {
                 Cow::Borrowed(provider_item) => provider_item.clone(),
                 Cow::Owned(item) => media::hydrate(settings, item)?,
@@ -190,14 +201,14 @@ pub fn request(
         }
     }
     let mut body = json!({
-        "model":log.config.model,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
-        "prompt_cache_key":prefix.prompt_cache_key,"reasoning":{"effort":log.config.effort,"summary":"auto"},
-        "instructions":prefix.instructions,"tools":prefix.tools,
+        "model":config.model,"stream":true,"store":false,"include":["reasoning.encrypted_content"],
+        "prompt_cache_key":prefix.prompt_cache_key,"reasoning":{"effort":config.effort,"summary":"auto"},
+        "instructions":log.instructions(),"tools":prefix.tools,
     });
     // Hydrated input can include many base64 attachments. Move it, don't
     // recursively serialize a second copy through json!.
     body["input"] = Value::Array(input);
-    if let Some(limit) = settings.model(&log.config)?.max_output_tokens {
+    if let Some(limit) = settings.model(config)?.max_output_tokens {
         body["max_output_tokens"] = limit.get().into();
     }
     let mut request = settings.http.post(&settings.endpoint).json(&body);
@@ -261,18 +272,19 @@ fn prefix_usage(log: &Ledger, after: u64) -> Result<usize> {
     for (pos, &i) in log.active.iter().take(keep + 1).enumerate().rev() {
         let record = &log.records[i];
         if pos < keep {
-            for item in prompt.model_input(record, &log.records[..i])? {
+            for item in log.model_input(i, record)? {
                 tail = tail.saturating_add(estimate(&item));
             }
         }
-        if let Record::Response { usage, .. } = record
+        if log.in_current_config(i)
+            && let Record::Response { usage, .. } = record
             && let Some(tokens) = input_tokens(usage)
         {
             return Ok(tokens.saturating_add(tail));
         }
     }
     let tool_bytes: usize = prompt.tools.iter().map(|tool| tool.to_string().len()).sum();
-    Ok(tail.saturating_add((prompt.instructions.len() + tool_bytes).div_ceil(4)))
+    Ok(tail.saturating_add((log.instructions().len() + tool_bytes).div_ceil(4)))
 }
 
 pub fn handoff(
@@ -286,13 +298,14 @@ pub fn handoff(
         compaction_id: id(),
         terminal_id: terminal_id.into(),
         heading: format!("Handoff from step {}:\n", log.step),
-        footer: step_footer(&log.config, log.step, log.last_input_tokens()),
+        footer: step_footer(log.config(), log.step, log.last_input_tokens()),
     };
     let used = prefix_usage(log, compact_after)?
-        .saturating_add(estimate(&seed(&handoff, out)))
+        .saturating_add(estimate(&seed(log.config(), &handoff, out)?))
         .saturating_add(estimate(&footer_message(&handoff.footer)));
+    let window = log.config().context_window;
     ensure!(
-        used <= log.config.context_window - log.config.context_window.div_ceil(10),
+        used <= window - window.div_ceil(10),
         "prefix and handoff too large; use an earlier cut or shorter summary"
     );
     Ok(handoff)

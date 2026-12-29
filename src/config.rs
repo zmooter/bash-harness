@@ -231,7 +231,7 @@ impl Settings {
         Ok(model)
     }
 
-    // A client may reassert a saved choice, even if it's locked or unavailable.
+    // A client may reassert a saved choice, even if it's unavailable.
     pub fn select(&self, current: &Config, id: &str, value: &str) -> Result<Option<Config>> {
         match id {
             "model" if current.model == value => Ok(None),
@@ -255,7 +255,6 @@ impl Settings {
     }
 
     // Clients also use these choices to discover models for *other* sessions.
-    // Enforce the lock on writes, never by shrinking the catalog on reads.
     pub fn options(&self, config: &Config) -> Value {
         fn choices<'a>(ids: impl Iterator<Item = &'a str>, current: &str) -> Vec<Value> {
             let mut options: Vec<_> = ids.map(|id| json!({"value":id,"name":id})).collect();
@@ -273,7 +272,7 @@ impl Settings {
             .into_iter()
             .flat_map(|m| &m.efforts)
             .map(String::as_str);
-        let description = "Choose before the first prompt. To change it later, start a new session or fork/rewind before that prompt.";
+        let description = "Change while idle. Earlier reasoning is not sent after a change.";
         json!([
             {"configId":"model", "name":"Model", "category":"model", "description":description,
              "type":"select", "currentValue":config.model, "options":choices(models, &config.model)},

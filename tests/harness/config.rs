@@ -90,19 +90,20 @@ fn invalid_configuration_fails_at_startup() {
 }
 
 #[test]
-fn model_and_effort_lock_on_first_prompt_and_follow_retained_history() {
+fn model_selection_uses_catalog_defaults_and_switches_only_between_turns() {
     let root = tempdir().unwrap();
     let models = json!([
-        {"id":"first","context_window":10000,"default_effort":"medium","max_output_tokens":8192},
+        {"id":"first","context_window":20000,"default_effort":"medium","max_output_tokens":8192,"modalities":["image"]},
         {"id":"second","context_window":10000,"efforts":["none","high"],"default_effort":"high"}
     ]);
     let mut h = Harness::launch(root.path(), json!({"models":models}));
+    let guidance = root.path().join("AGENTS.md");
+    fs::write(&guidance, "original guidance").unwrap();
     let new = h.rpc("session/new", json!({"cwd":root.path()}));
     let _: v2::NewSessionResponse = serde_json::from_value(new.clone()).unwrap();
     let effort = &new["configOptions"][1];
     assert_eq!(effort["currentValue"], "medium");
     assert_eq!(effort["options"][0]["value"], "low");
-    // A rejected prompt cannot lock the defaults.
     assert!(h.raw("session/prompt", json!({"prompt":[]}))["error"].is_object());
     let set = |id: &str, value: &str| json!({"type":"id","configId":id,"value":value});
     let method = "session/set_config_option";
@@ -125,7 +126,6 @@ fn model_and_effort_lock_on_first_prompt_and_follow_retained_history() {
     );
     h.updates.clear();
     h.prompt("start");
-    let cursor = h.cursor();
     // Clients cache the offered choices across sessions, including for delegates.
     assert!(
         !h.updates
@@ -140,40 +140,165 @@ fn model_and_effort_lock_on_first_prompt_and_follow_retained_history() {
         h.raw(method, set("effort", "high"))["error"]["code"],
         -32602
     );
-    let body = h.end();
+    assert_eq!(
+        h.raw(method, set("model", "first"))["error"]["message"],
+        "session busy"
+    );
+    let thought =
+        json!({"type":"reasoning","encrypted_content":"opaque","summary":[{"text":"plan"}]});
+    let body = h.respond(&[thought.clone(), call("test", "echo output")]);
     assert_eq!(body["reasoning"]["effort"], "none");
     assert!(body.get("max_output_tokens").is_none());
     let instructions = body["instructions"].as_str().unwrap();
     assert!(instructions.starts_with("You are running as second in bash-harness on "));
-    assert_eq!(
-        h.raw(method, set("model", "first"))["error"]["code"],
-        -32602
-    );
+    let batch = h.end();
+    assert_eq!(batch["input"][2], thought);
+    fs::write(guidance, "changed guidance").unwrap();
+    let selected = h.rpc(method, set("model", "first"));
+    let cleared = json!({"sessionUpdate":"usage_update","used":null,"size":20000});
+    assert_eq!(h.updates.last().unwrap(), &cleared);
     h.rpc("session/close", json!({}));
-    let resumed = h.rpc("session/resume", json!({"cwd":root.path()}));
-    assert_eq!(resumed["configOptions"], selected);
-    let branch = h.rpc("session/fork", json!({}));
-    assert_eq!(branch["configOptions"], selected);
-    h.prompt("follow-up");
-    let later = h.cursor();
-    assert_same_prefix(&body, &h.end());
-    h.rpc("session/rewind", json!({"cursorId":later}));
-    assert_eq!(
-        h.raw(method, set("model", "first"))["error"]["code"],
-        -32602
+    h.updates.clear();
+    let resumed = h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+    assert_eq!(resumed, selected);
+    assert!(
+        h.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "agent_thought" && u["content"][0]["text"] == "plan")
     );
-    h.rpc("session/fork", json!({"cursorId":cursor}));
-    h.rpc(method, set("model", "first"));
-    h.prompt("start");
+    assert!(h.updates.contains(&cleared));
+    h.prompt("follow-up");
     let fresh = h.end();
     assert_eq!(fresh["model"], "first");
     assert_eq!(fresh["reasoning"]["effort"], "medium");
     assert_eq!(fresh["max_output_tokens"], 8192);
+    let instructions = fresh["instructions"].as_str().unwrap();
+    assert!(instructions.starts_with("You are running as first in bash-harness on "));
+    assert!(instructions.ends_with("Supported inputs: text, image"));
+    let input = fresh["input"].as_array().unwrap();
     assert!(
-        fresh["instructions"]
+        input[0]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .starts_with("You are running as first in bash-harness on ")
+            .contains("original guidance")
+    );
+    assert_eq!(&input[..2], body["input"].as_array().unwrap());
+    assert_eq!(&input[2..5], &batch["input"].as_array().unwrap()[3..]);
+    assert_eq!(input[5]["role"], "assistant");
+    assert_eq!(
+        meter(input.last().unwrap()),
+        "[step=4 | last_ctx=0/20000 (0%)]"
+    );
+    assert!(
+        h.updates
+            .contains(&json!({"sessionUpdate":"usage_update","used":8600,"size":20000}))
+    );
+}
+
+#[test]
+fn effort_switch_boundary_survives_branching_and_switching_back() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    let method = "session/set_config_option";
+    let effort = |value| json!({"type":"id","configId":"effort","value":value});
+    let old = json!({"type":"reasoning","encrypted_content":"old","summary":[]});
+    let new = json!({"type":"reasoning","encrypted_content":"new","summary":[]});
+    h.prompt("first");
+    h.respond(&[old.clone(), call("first", "true")]);
+    let initial = h.end();
+    h.prompt("second");
+    let cursor = h.cursor();
+    assert_eq!(h.end()["input"][2], old);
+    h.rpc(method, effort("high"));
+    h.prompt("third");
+    let changed = h.respond_with_usage(&[new.clone(), call("third", "true")], Value::Null);
+    assert_same_prefix(&initial, &changed);
+    assert_eq!(changed["reasoning"]["effort"], "high");
+    assert!(!changed["input"].as_array().unwrap().contains(&old));
+    let next = h.end();
+    let input = next["input"].as_array().unwrap();
+    assert!(input.contains(&new));
+    assert_eq!(
+        meter(input.last().unwrap()),
+        "[step=7 | last_ctx=0/10000 (0%)]"
+    );
+    // No-op writes and a fork through the end preserve compatible reasoning.
+    h.rpc(method, effort("high"));
+    h.rpc("session/fork", json!({}));
+    h.replay();
+    h.prompt("fourth");
+    let fourth = h.end();
+    let input = fourth["input"].as_array().unwrap();
+    assert!(!input.contains(&old) && input.contains(&new));
+    assert_eq!(
+        meter(input.last().unwrap()),
+        "[step=9 | last_ctx=8600/10000 (86%)]"
+    );
+
+    // Both kinds of cut retain the current selection even before its record.
+    let sid = h.sid.clone();
+    let fork = h.rpc("session/fork", json!({"cursorId":cursor}));
+    assert_eq!(fork["configOptions"][1]["currentValue"], "high");
+    h.prompt("branch");
+    let branch = h.end();
+    assert!(!branch["input"].as_array().unwrap().contains(&old));
+    assert_eq!(
+        meter(branch["input"].as_array().unwrap().last().unwrap()),
+        "[step=4 | last_ctx=0/10000 (0%)]"
+    );
+    h.sid = sid;
+    h.rpc("session/resume", json!({}));
+    h.rpc("session/rewind", json!({"cursorId":cursor}));
+    h.prompt("branch");
+    assert_eq!(h.end(), branch);
+    h.rpc(method, effort("low"));
+    h.prompt("back");
+    assert!(!h.end()["input"].as_array().unwrap().contains(&old));
+}
+
+#[test]
+fn switching_filters_saved_prompt_and_tool_media_without_changing_replay() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    let model = |id| json!({"configId":"model","type":"id","value":id});
+    let image = json!({"type":"image","mimeType":"image/png","data":PNG});
+    let prompt = json!([{"type":"text","text":"before"}, image, {"type":"text","text":"after"}]);
+    h.rpc("session/prompt", json!({"prompt":prompt}));
+    h.respond(&[call(
+        "image",
+        r#"cp media/*.png "$AGENT_MEDIA/out.png"; echo result"#,
+    )]);
+    let original = h.end();
+    let original = original["input"].as_array().unwrap();
+    assert_eq!(original[0]["content"][2]["type"], "input_image");
+    assert_eq!(original[3]["output"][2]["type"], "input_image");
+
+    h.rpc("session/set_config_option", model("text"));
+    h.replay();
+    assert_eq!(h.updates[0]["content"], prompt);
+    assert!(h.terminal_outputs()[0].contains("out.png | image/png"));
+    // Filtering saved inputs does not relax validation of new submissions.
+    assert!(h.raw("session/prompt", json!({"prompt":[image]}))["error"].is_object());
+    let media = dir.path().join("media");
+    let hidden = dir.path().join("unmounted");
+    fs::rename(&media, &hidden).unwrap();
+    h.prompt("text only");
+    let text = h.end();
+    assert_eq!(text["model"], "text");
+    assert_eq!(
+        text["input"][0]["content"],
+        json!([
+            {"type":"input_text","text":"before"}, {"type":"input_text","text":"after"}
+        ])
+    );
+    assert_eq!(text["input"][3]["output"], original[3]["output"][0]["text"]);
+    assert!(!text["input"].to_string().contains("image/png"));
+    fs::rename(&hidden, &media).unwrap();
+    h.rpc("session/set_config_option", model("vision"));
+    h.prompt("see again");
+    assert_eq!(
+        &h.end()["input"].as_array().unwrap()[..original.len()],
+        original
     );
 }
 
@@ -216,6 +341,45 @@ fn unavailable_settings_pause_the_queue_until_restored() {
     assert_eq!(request["reasoning"]["effort"], "low");
     assert_eq!(request["input"][2]["content"][0]["text"], "queued");
     assert_eq!(h.prompt("queued"), queued);
+}
+
+#[test]
+fn switching_resumes_a_paused_queue_and_filters_a_media_only_prompt() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("first");
+    let _held = read_post(&h.provider);
+    let queued = h.prompt("queued");
+    h.prompt_image();
+    let sid = h.sid.clone();
+    drop(h);
+
+    let models = json!([
+        {"id":"text","context_window":10000},
+        {"id":"replacement","context_window":10000,"modalities":["image"]}
+    ]);
+    let mut h = Harness::launch(dir.path(), json!({"models":models}));
+    h.sid = sid;
+    h.rpc("session/resume", json!({}));
+    assert_eq!(h.updates.last().unwrap()["state"], "idle");
+    let model = |id| json!({"configId":"model","type":"id","value":id});
+    h.rpc("session/set_config_option", model("text"));
+    assert!(h.updates.iter().any(|u| u["messageId"] == queued));
+    let body = h.end();
+    assert_eq!(body["model"], "text");
+    assert_eq!(body["input"][2]["content"][0]["text"], "queued");
+    let filtered = h.end();
+    let input = filtered["input"].as_array().unwrap();
+    assert_eq!(input.len(), 7);
+    assert_eq!(meter(&input[6]), "[step=4 | last_ctx=8600/10000 (86%)]");
+    assert!(
+        h.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "user_message" && u["content"][0]["data"] == PNG)
+    );
+    h.rpc("session/set_config_option", model("replacement"));
+    h.prompt("restore");
+    assert_eq!(h.end()["input"][6]["content"][1]["type"], "input_image");
 }
 
 #[test]

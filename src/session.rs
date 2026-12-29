@@ -28,18 +28,18 @@ impl Session {
             return Ok(json!({"messageId":mid}));
         }
         let mut log = self.log.borrow_mut();
-        let model = self.settings.model(&log.config)?;
+        let model = self.settings.model(log.config())?;
         if log.turn == 0 {
             // An empty session can outlive a change to the model catalog.
-            let selection = model.selection(&log.config.effort);
-            if selection != log.config {
-                log.configure(&self.settings, selection)?;
-                self.events.notices(&mut log);
+            let selection = model.selection(&log.config().effort);
+            if &selection != log.config() {
+                log.configure(selection)?;
+                self.events.context(&log);
             }
         }
         let parts = media::prompt(
             &self.settings,
-            &log.config,
+            log.config(),
             p["prompt"].as_array().context("expected prompt blocks")?,
         )?;
         let prompt = Submission {
@@ -60,8 +60,7 @@ impl Session {
         Ok(result)
     }
 
-    // Failure leaves the head in place. The client can repair the session and
-    // retry by resuming with the original settings, without losing the FIFO.
+    // Failure leaves the head in place for resume or a configuration change.
     pub fn dequeue(&mut self) {
         if self.worker.is_some() {
             return;
@@ -76,13 +75,13 @@ impl Session {
 
     fn start(&mut self, prompt: Submission) -> Result<()> {
         let mut log = self.log.borrow_mut();
-        let model = self.settings.model(&log.config)?;
+        let config = log.config();
+        let model = self.settings.model(config)?;
         // Check availability before consuming the FIFO. A larger catalog entry
-        // must not silently expand the window or input types in a frozen prefix.
+        // must not silently expand the window or input types in the saved selection.
         ensure!(
-            model.context_window >= log.config.context_window
-                && log
-                    .config
+            model.context_window >= config.context_window
+                && config
                     .modalities
                     .iter()
                     .all(|kind| model.modalities.contains(kind)),
@@ -109,20 +108,23 @@ impl Session {
         Ok(())
     }
 
-    pub fn configure(&self, p: &Value) -> Result<Value> {
+    pub fn configure(&mut self, p: &Value) -> Result<Value> {
         let req: v2::SetSessionConfigOptionRequest = serde::Deserialize::deserialize(p)?;
         let v2::SessionConfigOptionValue::Id { value } = req.value else {
             bail!("expected id value")
         };
-        let mut log = self.log.borrow_mut();
-        if let Some(config) = self
-            .settings
-            .select(&log.config, &req.config_id.0, &value.0)?
-        {
-            log.configure(&self.settings, config)?;
-            self.events.notices(&mut log);
+        let selection =
+            self.settings
+                .select(self.log.borrow().config(), &req.config_id.0, &value.0)?;
+        if let Some(config) = selection {
+            let mut log = self.log.borrow_mut();
+            log.configure(config)?;
+            self.events.context(&log);
+            drop(log);
+            // An explicit selection can repair a queue paused by a catalog change.
+            self.dequeue();
         }
-        Ok(json!({"configOptions":self.settings.options(&log.config)}))
+        Ok(json!({"configOptions":self.settings.options(self.log.borrow().config())}))
     }
 
     pub fn rewind(&self, cursor: &str) -> Result<()> {
@@ -136,6 +138,7 @@ impl Session {
         self.events.notices(&mut log);
         self.events
             .update(json!({"sessionUpdate":"session_rewound","cursorId":cursor}));
+        self.events.context(&log);
         Ok(())
     }
 }

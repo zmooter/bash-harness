@@ -148,7 +148,7 @@ impl Turn {
         } else {
             let footer = (!response.items.iter().any(ResponseItem::is_call)).then(|| {
                 responses::step_footer(
-                    &log.config,
+                    log.config(),
                     step,
                     measured.or_else(|| log.last_input_tokens()),
                 )
@@ -167,7 +167,7 @@ impl Turn {
             calls.extend(items.iter().filter(|data| data.is_call()).cloned());
         }
         if let Some(tokens) = measured {
-            self.events.usage(tokens, log.config.context_window);
+            self.events.usage(Some(tokens), log.config().context_window);
         }
         Ok(calls)
     }
@@ -214,8 +214,8 @@ impl Turn {
             if after.is_some() {
                 capture.check_handoff()?;
             }
-            // The first prompt locked the media configuration for this turn.
-            let out = capture.render(&self.settings, &log.config);
+            // The selection is fixed throughout the turn.
+            let out = capture.render(&self.settings, log.config());
             let handoff = after
                 .map(|step| responses::handoff(&log, step, &call.acp_id, &out))
                 .transpose()?;
@@ -299,7 +299,7 @@ impl Turn {
             output,
         };
         let footer =
-            last.then(|| responses::step_footer(&log.config, step, log.last_input_tokens()));
+            last.then(|| responses::step_footer(log.config(), step, log.last_input_tokens()));
         log.append(Record::Result {
             turn,
             step,

@@ -121,6 +121,80 @@ fn compaction_uses_the_measurement_for_the_cut_not_the_latest_response() {
 }
 
 #[test]
+fn compaction_after_a_switch_estimates_only_the_retained_model_input() {
+    let dir = tempdir().unwrap();
+    let models = json!([
+        {"id":"large","context_window":20000},
+        {"id":"small","context_window":4000}
+    ]);
+    let mut h = Harness::launch(dir.path(), json!({"models":models}));
+    h.rpc("session/new", json!({"cwd":dir.path()}));
+    h.prompt("keep");
+    h.respond(&[
+        json!({"type":"reasoning","summary":[{"text":"x".repeat(16_000)}]}),
+        call("keep", "true"),
+    ]);
+    h.end();
+    h.rpc(
+        "session/set_config_option",
+        json!({"configId":"model","type":"id","value":"small"}),
+    );
+    h.prompt("cut");
+    // The new window must apply, even before it has a measurement.
+    h.respond_with_usage(&[compact("large", "printf '%016000d' 0", 0)], Value::Null);
+    // Neither the 8,600-token measurement before step 3 nor step 2's
+    // reasoning summary belongs in the new model's retained prefix.
+    let retry = h.respond_with_usage(&[compact("small", "echo summary", 2)], Value::Null);
+    assert!(tool_text(&retry, "large").contains("too large"));
+    let result = h.end();
+    assert_eq!(
+        result["input"][5]["content"][0]["text"],
+        "Handoff from step 6:\nsummary\n"
+    );
+    assert_eq!(
+        meter(&result["input"][6]),
+        "[step=6 | last_ctx=0/4000 (0%)]"
+    );
+}
+
+#[test]
+fn compaction_counts_only_media_the_selected_model_receives() {
+    let dir = tempdir().unwrap();
+    let models = json!([
+        {"id":"multi","context_window":10000,"modalities":["image","audio"]},
+        {"id":"audio","context_window":4000,"modalities":["audio"]}
+    ]);
+    let mut h = Harness::launch(dir.path(), json!({"models":models}));
+    h.rpc("session/new", json!({"cwd":dir.path()}));
+    h.rpc(
+        "session/prompt",
+        json!({"prompt":[
+            {"type":"image","mimeType":"image/png","data":PNG},
+            {"type":"audio","mimeType":"audio/wav","data":B64.encode(b"RIFF0000WAVE")}
+        ]}),
+    );
+    let original = h.end();
+    h.rpc(
+        "session/set_config_option",
+        json!({"configId":"model","type":"id","value":"audio"}),
+    );
+    h.prompt("cut");
+    // One attachment (2,048 tokens) fits, two do not. A long handoff
+    // would fit only if the supported audio were also dropped.
+    let first = h.respond_with_usage(&[compact("long", "printf '%08000d' 0", 1)], Value::Null);
+    let audio = &original["input"][0]["content"].as_array().unwrap()[2..];
+    assert_eq!(first["input"][0]["content"], json!(audio));
+    let retry = h.respond_with_usage(&[compact("short", "echo summary", 1)], Value::Null);
+    assert!(tool_text(&retry, "long").contains("too large"));
+    let result = h.end();
+    assert_eq!(result["input"][0], first["input"][0]);
+    assert_eq!(
+        result["input"][2]["content"][0]["text"],
+        "Handoff from step 5:\nsummary\n"
+    );
+}
+
+#[test]
 fn compaction_counts_unmeasured_tool_output_after_the_last_known_input() {
     let dir = tempdir().unwrap();
     let mut h = Harness::new(dir.path());
@@ -341,12 +415,16 @@ fn compaction_checks_headroom_and_reseeds_with_media() {
     );
     h.rpc("session/close", json!({}));
     h.rpc("session/resume", json!({"cwd":dir.path()}));
-    // Removing every user item from active context does not unlock the model.
-    let change = json!({"configId":"effort","type":"id","value":"high"});
+    // Handoffs use the same projection as prompts and tool results.
+    let model = |id| json!({"configId":"model","type":"id","value":id});
+    h.rpc("session/set_config_option", model("text"));
+    h.prompt("text only");
+    let text = h.end();
     assert_eq!(
-        h.raw("session/set_config_option", change)["error"]["code"],
-        -32602
+        text["input"][0]["content"],
+        json!([fresh["input"][0]["content"][0]])
     );
+    h.rpc("session/set_config_option", model("vision"));
     h.prompt("another");
     let resumed = h.end();
     assert_eq!(resumed["input"][0], fresh["input"][0]);

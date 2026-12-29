@@ -30,7 +30,6 @@ pub struct Submission {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PromptPrefix {
-    pub instructions: String,
     pub step_one_guidance: String,
     pub tools: Vec<Value>,
     pub prompt_cache_key: String,
@@ -119,8 +118,13 @@ pub enum Record {
     Meta {
         cwd: PathBuf,
         config: Config,
+        instructions: String,
         #[serde(flatten)]
         prefix: PromptPrefix,
+    },
+    Config {
+        config: Config,
+        instructions: String,
     },
     Title {
         title: String,
@@ -204,7 +208,9 @@ pub struct Ledger {
     // The file holds exactly `records`, in `end` bytes.
     end: u64,
     pub cwd: PathBuf,
-    pub config: Config,
+    // Index of the latest Meta or Config record. Only responses after it
+    // have compatible reasoning and measurements, even after switching back.
+    config_index: usize,
     pub turn: u64,
     pub step: u64,
     pub queue: VecDeque<Submission>,
@@ -275,17 +281,24 @@ impl Ledger {
     // A queued submission is already represented by its prompt once consumed.
     // Copying the queue record alone could resurrect a discarded prompt on resume.
     fn branch_prefix(&self, end: usize) -> Vec<Record> {
-        self.records[..end]
+        let mut records: Vec<_> = self.records[..end]
             .iter()
             .filter(|r| !matches!(r, Record::Queued { .. }))
             .cloned()
-            .collect()
+            .collect();
+        // Keep the current selection. A cut before the switch puts the
+        // boundary after all retained responses, before any new ones.
+        if self.config_index >= end {
+            records.push(self.records[self.config_index].clone());
+        }
+        records
     }
 
     pub fn create(settings: &Settings, cwd: PathBuf) -> Result<Self> {
         let sid = id();
         let meta = Record::Meta {
-            prefix: PromptPrefix::new(&sid, guidance::snapshot(settings, &cwd)?, &settings.default),
+            prefix: PromptPrefix::new(&sid, guidance::snapshot(settings, &cwd)?),
+            instructions: responses::instructions(&settings.default),
             cwd,
             config: settings.default.clone(),
         };
@@ -338,7 +351,7 @@ impl Ledger {
     }
 
     fn fold(settings: &Settings, id: String, file: File, records: Vec<Record>) -> Result<Self> {
-        let Some(Record::Meta { cwd, config, .. }) = records.first() else {
+        let Some(Record::Meta { cwd, .. }) = records.first() else {
             anyhow::bail!("missing session metadata")
         };
         let scratch = settings.root.join("scratch").join(&id);
@@ -353,7 +366,7 @@ impl Ledger {
             file,
             scratch,
             cwd: cwd.clone(),
-            config: config.clone(),
+            config_index: 0,
             turn: 0,
             step: 0,
             queue: VecDeque::new(),
@@ -368,12 +381,40 @@ impl Ledger {
         Ok(log)
     }
 
+    fn selection(&self) -> (&Config, &str) {
+        match &self.records[self.config_index] {
+            Record::Meta {
+                config,
+                instructions,
+                ..
+            }
+            | Record::Config {
+                config,
+                instructions,
+            } => (config, instructions),
+            _ => unreachable!("configuration index must point at a selection"),
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        self.selection().0
+    }
+
+    pub fn instructions(&self) -> &str {
+        self.selection().1
+    }
+
+    pub fn in_current_config(&self, index: usize) -> bool {
+        index > self.config_index
+    }
+
     // Compaction shortens active input, not the history of measurements. Rewind
     // removes both. A turn can also end with usage but no response items.
     pub fn last_input_tokens(&self) -> Option<usize> {
         self.history
             .iter()
             .rev()
+            .take_while(|&&i| self.in_current_config(i))
             .find_map(|&i| match &self.records[i] {
                 Record::Response { usage, .. } | Record::TurnEnd { usage, .. } => {
                     input_tokens(usage)
@@ -407,6 +448,7 @@ impl Ledger {
     fn apply(&mut self, rec: Record) {
         let i = self.records.len();
         match &rec {
+            Record::Config { .. } => self.config_index = i,
             Record::Meta { .. }
             | Record::Title { .. }
             | Record::Response { .. }
@@ -495,7 +537,7 @@ impl Ledger {
 
     pub fn user_record(&self, p: Submission) -> Record {
         let step = self.step + 1;
-        let mut footer = responses::step_footer(&self.config, step, self.last_input_tokens());
+        let mut footer = responses::step_footer(self.config(), step, self.last_input_tokens());
         // Recovery keeps the interrupted step number but removes it from active input.
         if self
             .active
@@ -561,22 +603,19 @@ impl Ledger {
         Ok(reader)
     }
 
-    // Before the first prompt there is no provider history to invalidate. Replace
-    // the metadata and frozen instructions together, not as replayable switches.
-    pub fn configure(&mut self, settings: &Settings, config: Config) -> Result<()> {
-        ensure!(
-            self.turn == 0,
-            "This session is locked to model {:?} and effort {:?}. Start a new session or fork/rewind before the first prompt to change them.",
-            self.config.model,
-            self.config.effort
-        );
-        let mut records = self.records.clone();
-        records[0] = Record::Meta {
-            cwd: self.cwd.clone(),
-            prefix: PromptPrefix::new(&self.id, self.prefix().step_one_guidance.clone(), &config),
+    pub fn configure(&mut self, config: Config) -> Result<()> {
+        ensure!(self.open_turn().is_none(), "session busy");
+        let (current, instructions) = self.selection();
+        let instructions =
+            if config.model == current.model && config.modalities == current.modalities {
+                instructions.to_owned()
+            } else {
+                responses::instructions(&config)
+            };
+        self.append(Record::Config {
             config,
-        };
-        self.replace(settings, records)
+            instructions,
+        })
     }
 
     pub fn rewind(&mut self, settings: &Settings, cursor: &str) -> Result<()> {
@@ -591,15 +630,11 @@ impl Ledger {
                 .cloned(),
         );
 
-        self.replace(settings, records)
-    }
-
-    fn replace(&mut self, settings: &Settings, records: Vec<Record>) -> Result<()> {
         *self = Self::publish(settings, self.id.clone(), records, Some(self))?;
         Ok(())
     }
 
-    // Create, fork, configure and rewind all publish a fully folded ledger.
+    // Create, fork and rewind all publish a fully folded ledger.
     // Keep both locks across replacement. After rename, never report failure
     // to the caller: the new file is authoritative even if directory sync fails.
     fn publish(

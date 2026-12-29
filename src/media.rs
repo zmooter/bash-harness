@@ -32,18 +32,27 @@ impl Part {
     }
 }
 
-pub fn model_parts(parts: &[Part]) -> Vec<Value> {
+fn accepts(config: &Config, kind: &str) -> bool {
+    config.modalities.iter().any(|m| m == kind)
+}
+
+// A saved attachment can outlive the model that accepted it. Filter its label
+// and reference together, before both token estimation and hydration.
+pub fn model_parts(config: &Config, parts: &[Part]) -> Result<Vec<Value>> {
     let mut content = Vec::new();
     for part in parts {
         match part {
             Part::Text(text) => content.push(json!({"type":"input_text", "text":text})),
             Part::Media { label, input } => {
-                content.push(json!({"type":"input_text", "text":label}));
-                content.push(input.clone());
+                let (kind, _) = reference(input).context("invalid attachment")?;
+                if accepts(config, kind) {
+                    content.push(json!({"type":"input_text", "text":label}));
+                    content.push(input.clone());
+                }
             }
         }
     }
-    content
+    Ok(content)
 }
 
 const FORMATS: &[(&str, &str)] = &[
@@ -100,8 +109,8 @@ fn store(
 ) -> Result<Part> {
     let kind = mime.split_once('/').unwrap().0;
     ensure!(
-        config.modalities.iter().any(|m| m == kind),
-        "{} does not accept {kind}; convert the file or start a session with another model",
+        accepts(config, kind),
+        "{} does not accept {kind}; convert the file or switch models",
         config.model
     );
     ensure!(

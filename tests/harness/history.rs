@@ -23,7 +23,7 @@ fn bash_history_is_one_read_only_line_per_prior_step() {
         cat <&"${AGENT_SESSION##*/}"
     "#;
     h.respond(&[
-        json!({"type":"reasoning","encrypted_content":"secret","summary":[{"text":"visible"}]}),
+        json!({"type":"reasoning","encrypted_content":"secret","summary":[{"text":"visible"}],"content":[{"text":"private"}]}),
         json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"checking"}]}),
         call("check", checked),
         call("again", r#"cat <&"${AGENT_SESSION##*/}""#),
@@ -57,7 +57,8 @@ fn bash_history_is_one_read_only_line_per_prior_step() {
     assert_eq!(history[0], user[0]);
     assert!(!json!(history).to_string().contains("secret"));
     assert_eq!(history[1]["text"], "checking");
-    assert_eq!(history[1]["reasoning"], "visible");
+    assert!(history[1].get("reasoning").is_none());
+    assert!(!json!(history).to_string().contains("visible"));
     let calls = &history[1]["calls"];
     assert_eq!(calls[0]["command"], checked);
     assert_eq!(calls[2]["exit"], 3);

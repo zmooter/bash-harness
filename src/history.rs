@@ -77,7 +77,6 @@ fn render(step: u64, turn: u64, records: &[Record], root: &Path) -> Result<Value
     let mut line = json!({"step":step, "turn":turn, "role":"assistant"});
     let mut calls = Vec::new();
     let mut text = Vec::new();
-    let mut reasoning = Vec::new();
     let mut results = 0;
     let mut complete = false;
     let handoff = records.iter().find_map(|r| match r {
@@ -106,11 +105,9 @@ fn render(step: u64, turn: u64, records: &[Record], root: &Path) -> Result<Value
                         calls.push(
                             json!({"command":data.arguments()["command"],"status":"unknown"}),
                         );
-                    } else if item["type"] == "reasoning" {
-                        if let Some(summary) = item["summary"].as_array() {
-                            reasoning.extend(summary.iter().filter_map(|p| p["text"].as_str()));
-                        }
-                    } else if let Some(parts) = item["content"].as_array() {
+                    } else if item["type"] == "message"
+                        && let Some(parts) = item["content"].as_array()
+                    {
                         text.extend(
                             parts.iter().filter_map(|p| {
                                 p["text"].as_str().or_else(|| p["refusal"].as_str())
@@ -156,9 +153,6 @@ fn render(step: u64, turn: u64, records: &[Record], root: &Path) -> Result<Value
     }
     if !text.is_empty() {
         line["text"] = Value::String(text.join("\n"));
-    }
-    if !reasoning.is_empty() {
-        line["reasoning"] = Value::String(reasoning.join("\n"));
     }
     if !calls.is_empty() {
         line["calls"] = Value::Array(calls);

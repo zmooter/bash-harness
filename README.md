@@ -70,9 +70,11 @@ Append base64-decoded `terminal_output_chunk` bytes by `terminalId`. At command 
 
 ### Session settings
 
-**Choose `model` and `effort` before the first prompt.** The catalog stays visible for clients discovering models for new sessions. Once a prompt is accepted, the harness rejects changes in that conversation to avoid replaying opaque reasoning with a different configuration. Reasserting the saved values is harmless. Cancellation, compaction, resume and forks with retained history do not unlock them. To choose again, start a new session or fork/rewind before the first prompt.
+Change `model` or `effort` with `session/set_config_option` while idle, including between turns. Reasserting the current value is harmless even during a turn. A switch keeps the conversation, tool results, handoffs and original guidance. Unsupported attachments and their labels are omitted from model input, including queued prompts, tool results and handoffs. If a prompt has no remaining content, the model receives only its step meter. ACP replay keeps the original attachments. Switching back restores any that are still in active context.
 
-The first prompt also fixes the context window and input types. Expanding them on restart affects new conversations only. `max_output_tokens` remains adjustable. If the saved configuration is no longer supported, replay still works but generation fails rather than silently switching models. If the first request cannot be prepared, the queue pauses with a `notice`. Restore the configuration or missing attachment and resume. To continue without a stuck queue, fork the session.
+After either setting changes, the harness stops sending earlier reasoning to the provider, even if you switch back. ACP replay still shows the earlier thoughts. The next prompt uses the selected model's context window and starts with `last_ctx=0` until a new measurement arrives. Switching to a smaller window does not automatically shorten the conversation.
+
+The harness snapshots the window and input types at the first prompt and on each change. Restarting with a larger catalog entry does not silently expand a saved selection. `max_output_tokens` remains adjustable. If the saved selection is unavailable, replay still works but generation fails rather than silently switching models. If a queued request cannot be prepared, the queue pauses with a `notice`. Changing the model or effort retries the queue. You can also restore the configuration or missing attachment and resume, or fork to continue without the queue.
 
 ### Session operations
 
@@ -83,8 +85,8 @@ Only one session is active. While a turn runs, further prompts queue on disk in 
 | `session/cancel` | Notification. Stop the foreground turn and start the next queued prompt. |
 | `tool_call/cancel`, `terminal/cancel` | Requests. Stop just the matching command and let the model continue. |
 | `session/close` | Cancel the turn and leave queued prompts for resume. |
-| `session/resume` | Send `sessionId` and the saved `cwd`. Include `"replayFrom":{"type":"start"}` for full history through `replay_complete`; omit for no replay. Current title and measured usage (if known), then `state_update`, precede the response. |
-| `session/fork` | Send `sessionId` and `cwd` (which may differ). Copy through the end or up to a `cursorId`, with fresh scratch and no queue. |
+| `session/resume` | Send `sessionId` and the saved `cwd`. Include `"replayFrom":{"type":"start"}` for full history through `replay_complete`; omit for no replay. Current title (if set) and context usage, then `state_update`, precede the response. |
+| `session/fork` | Send `sessionId` and `cwd` (which may differ). Copy through the end or up to a `cursorId`, keeping the current settings, with fresh scratch and no queue. |
 | `session/rewind` | Permanently cut the transcript at `cursorId`. Requires an empty queue. Keep the session ID, title, settings, cwd and scratch. **Workspace files are not rolled back.** |
 | `session/list`, `session/set_title`, `session/delete` | Manage saved sessions. Delete removes the ledger and scratch, not shared media or spill logs. |
 
@@ -132,13 +134,13 @@ jq -r '.calls[]? | .command' "$AGENT_SESSION"
 
 On assistant steps, `input_tokens` measures the entire input **before** that response, excluding the response and its tool results. If the provider omits the count, the field is absent rather than carried forward from an earlier step.
 
-`text`, visible `reasoning` summaries, `media` paths and `calls` are optional. Calls include inline `output`, separate harness `diagnostics` when present, and a `spill_path` when available. A successful compaction puts its summary in `handoff` alongside `compact_after`, not in a second user message. The last step of a finished turn carries `stop_reason`. No queued prompts, encrypted reasoning, meters or current-batch results appear here.
+`text`, `media` paths and `calls` are optional. Calls include inline `output`, separate harness `diagnostics` when present, and a `spill_path` when available. A successful compaction puts its summary in `handoff` alongside `compact_after`, not in a second user message. The last step of a finished turn carries `stop_reason`. No queued prompts, reasoning (including summaries), meters or current-batch results appear here.
 
 An `interrupted: true` step was dropped from replay and model input during crash recovery. A call with `status: "unknown"` has no recorded result and **may have run**. Check the workspace before repeating it. This differs from `skipped` (not run) and `cancelled` (interrupted by cancellation).
 
 ### Media
 
-Put files directly in `$AGENT_MEDIA`, not in subdirectories. Each attachment is limited to 20 MiB of decoded bytes. Invalid Bash attachments produce inline errors alongside valid files. Invalid prompt attachments reject the prompt. Render document pages to images or extract text first.
+Put files directly in `$AGENT_MEDIA`, not in subdirectories. Each attachment is limited to 20 MiB of decoded bytes. Invalid Bash attachments produce inline errors alongside valid files. New attachments must still match the selected model’s input types. Invalid prompt attachments reject the prompt. Render document pages to images or extract text first.
 
 | Modality | Formats | Validation |
 | --- | --- | --- |
@@ -148,7 +150,7 @@ Put files directly in `$AGENT_MEDIA`, not in subdirectories. Each attachment is 
 
 ### Context and compaction
 
-A user prompt is one step. A model response with all its tool results is another. After each step the model receives a separate `user` message, for example `[step=1 | last_ctx=0/200000 (0%)]`. The final response's meter appears on the next request. `last_ctx` is the latest reported `usage.input_tokens`, not an estimate: it excludes that response and subsequent tool results. ACP `usage_update` also reports only measured counts.
+A user prompt is one step. A model response with all its tool results is another. After each step the model receives a separate `user` message, for example `[step=1 | last_ctx=0/200000 (0%)]`. The final response's meter appears on the next request. `last_ctx` is the latest `usage.input_tokens` reported since the last settings change, not an estimate: it excludes that response and subsequent tool results. Past meters keep their original values. ACP `usage_update` reports the current window as `size` and clears `used` with `null` when no applicable measurement exists.
 
 The model is instructed to compact at natural boundaries and before continuing at 80% or higher. The harness does not enforce that threshold or summarize automatically. A handoff still shows the **pre-compaction** measurement; the next reported count reflects the cut.
 

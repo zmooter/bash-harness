@@ -262,13 +262,20 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
             .contains("queued prompts")
     );
     let last = h.prompt("last");
-    assert!(
-        h.raw(
+    // The ACP user message still needs the original file, even for a model
+    // that will omit the image. Switching succeeds but the queue stays paused.
+    for model in ["text", "vision"] {
+        h.rpc(
             "session/set_config_option",
-            json!({"configId":"model","type":"id","value":"text"})
-        )["error"]
-            .is_object()
-    );
+            json!({"configId":"model","type":"id","value":model}),
+        );
+        assert!(
+            h.updates.last().unwrap()["title"]
+                .as_str()
+                .unwrap()
+                .contains("queue paused")
+        );
+    }
     h.rpc("session/close", json!({}));
     fs::rename(&missing, &media).unwrap();
     h.updates.clear();
@@ -439,8 +446,12 @@ fn fork_and_rewind_share_the_same_prefix_without_resurrecting_queued_prompts() {
     );
     h.rpc("session/rewind", json!({"cursorId":cursor}));
     assert_eq!(
-        h.updates.last().unwrap()["sessionUpdate"],
+        h.updates[h.updates.len() - 2]["sessionUpdate"],
         "session_rewound"
+    );
+    assert_eq!(
+        h.updates.last().unwrap(),
+        &json!({"sessionUpdate":"usage_update","used":8600,"size":10000})
     );
     let transcript = fs::read_to_string(&path).unwrap();
     assert!(!transcript.contains(removed.as_str().unwrap()));

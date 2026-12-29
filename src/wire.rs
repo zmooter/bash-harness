@@ -55,7 +55,12 @@ impl Events {
         self.update(json!({"sessionUpdate":"session_info_update", "title":title}));
     }
 
-    pub fn usage(&self, used: usize, size: usize) {
+    // ACP distinguishes null (clear a stale count) from an omitted field.
+    pub fn context(&self, log: &Ledger) {
+        self.usage(log.last_input_tokens(), log.config().context_window);
+    }
+
+    pub fn usage(&self, used: Option<usize>, size: usize) {
         self.update(json!({"sessionUpdate":"usage_update","used":used,"size":size}));
     }
 
@@ -192,9 +197,7 @@ impl Events {
         if let Some(title) = log.title() {
             self.title(title);
         }
-        if let Some(used) = log.last_input_tokens() {
-            self.usage(used, log.config.context_window);
-        }
+        self.context(log);
         Ok(())
     }
 
