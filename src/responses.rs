@@ -362,20 +362,19 @@ impl Preview {
     // Unmatched deltas (including those omitted from an incomplete response)
     // are still provisional. Drop clears them, not the committed snapshots.
     pub fn publish(mut self, items: &[ResponseItem]) {
-        for data in items {
+        for group in ResponseItem::groups(items) {
+            let data = &group[0];
             if data.is_call() {
                 self.calls.retain(|_, call| data.item["call_id"] != call.id);
-            } else if self.events.agent(data) {
+            } else if self.events.agent(group) {
                 self.messages.retain(|_, mid| *mid != data.acp_id);
             }
         }
     }
 
-    fn delta(&mut self, index: usize, thought: bool, event: &Value) {
-        if let Some(text) = event["delta"].as_str() {
-            let mid = self.messages.entry((index, thought)).or_insert_with(id);
-            self.events.delta(mid, thought, text);
-        }
+    fn delta(&mut self, index: usize, thought: bool, text: &str) {
+        let mid = self.messages.entry((index, thought)).or_insert_with(id);
+        self.events.delta(mid, thought, text);
     }
 
     fn tool(&mut self, index: usize, item: &Value, done: bool) {
@@ -417,7 +416,14 @@ impl Preview {
     }
 }
 
+// A reasoning item can have many deltas or just an encrypted payload.
+struct ThoughtItem {
+    start: usize,
+    last_part: Option<u64>,
+}
+
 struct Stream {
+    thoughts: BTreeMap<usize, ThoughtItem>,
     preview: Preview,
     done: BTreeMap<usize, Value>,
 }
@@ -425,12 +431,42 @@ struct Stream {
 impl Stream {
     fn new(events: &Events) -> Self {
         Self {
+            thoughts: BTreeMap::new(),
             preview: Preview {
                 events: events.clone(),
                 messages: BTreeMap::new(),
                 calls: BTreeMap::new(),
             },
             done: BTreeMap::new(),
+        }
+    }
+
+    fn thought(&mut self, index: usize) -> &mut ThoughtItem {
+        let start = index
+            .checked_sub(1)
+            .and_then(|prev| self.thoughts.get(&prev))
+            .map_or(index, |prev| prev.start);
+        self.thoughts.entry(index).or_insert(ThoughtItem {
+            start,
+            last_part: None,
+        })
+    }
+
+    fn thought_delta(&mut self, index: usize, event: &Value) {
+        let thought = self.thought(index);
+        let Some(text) = event["delta"].as_str().filter(|t| !t.is_empty()) else {
+            return;
+        };
+        let part = event["summary_index"]
+            .as_u64()
+            .or_else(|| event["content_index"].as_u64())
+            .unwrap_or_default();
+        let start = thought.start;
+        let new_part = thought.last_part.replace(part) != Some(part);
+        if new_part && self.preview.messages.contains_key(&(start, true)) {
+            self.preview.delta(start, true, &format!("\n\n{text}"));
+        } else {
+            self.preview.delta(start, true, text);
         }
     }
 
@@ -442,17 +478,21 @@ impl Stream {
         let index = event["output_index"].as_u64().unwrap_or_default() as usize;
         match kind {
             "response.output_text.delta" | "response.refusal.delta" => {
-                self.preview.delta(index, false, &event)
+                if let Some(text) = event["delta"].as_str() {
+                    self.preview.delta(index, false, text);
+                }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                self.preview.delta(index, true, &event)
+                self.thought_delta(index, &event)
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 self.preview.arguments(index, &event)
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let done = kind == "response.output_item.done";
-                if event["item"]["type"] == "function_call" {
+                if event["item"]["type"] == "reasoning" {
+                    self.thought(index);
+                } else if event["item"]["type"] == "function_call" {
                     self.preview.tool(index, &event["item"], done);
                 }
                 if done {
@@ -479,32 +519,43 @@ impl Stream {
     fn finish(&mut self, mut response: Value, incomplete: bool) -> Result<Response> {
         ensure!(response.is_object(), "invalid final Responses payload");
         // Some providers stream items but omit them from the final output.
-        let output: Vec<(usize, Value)> = match response["output"].take() {
+        let mut output: Vec<(usize, Value)> = match response["output"].take() {
             Value::Array(output) if !output.is_empty() => output.into_iter().enumerate().collect(),
             _ => std::mem::take(&mut self.done).into_iter().collect(),
         };
         ensure!(incomplete || !output.is_empty(), "empty model response");
         let mut refused = false;
         let mut items = Vec::with_capacity(output.len());
-        for (index, item) in output {
+        // The final output determines the groups. The first streamed item may
+        // follow one or more items that had no deltas.
+        for group in output.chunk_by_mut(|(_, a), (_, b)| ResponseItem::same_thought(a, b)) {
+            let item = &group[0].1;
             let acp_id = match item["type"].as_str() {
                 Some("function_call") => {
                     ensure!(item["call_id"].is_string(), "missing call_id");
                     id()
                 }
                 Some("message" | "reasoning") => {
-                    refused |= item["content"]
-                        .as_array()
-                        .is_some_and(|parts| parts.iter().any(|p| p["type"] == "refusal"));
-                    self.preview
-                        .messages
-                        .get(&(index, item["type"] == "reasoning"))
+                    refused |= group.iter().any(|(_, item)| {
+                        item["content"]
+                            .as_array()
+                            .is_some_and(|parts| parts.iter().any(|p| p["type"] == "refusal"))
+                    });
+                    let thought = item["type"] == "reasoning";
+                    group
+                        .iter()
+                        .find_map(|(index, _)| self.preview.messages.get(&(*index, thought)))
                         .cloned()
                         .unwrap_or_else(id)
                 }
                 other => bail!("unsupported Responses output: {other:?}"),
             };
-            items.push(ResponseItem { acp_id, item });
+            for (_, item) in group {
+                items.push(ResponseItem {
+                    acp_id: acp_id.clone(),
+                    item: item.take(),
+                });
+            }
         }
         let reason = if refused
             || (incomplete && response["incomplete_details"]["reason"] == "content_filter")

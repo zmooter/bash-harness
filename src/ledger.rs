@@ -48,6 +48,14 @@ pub struct ResponseItem {
 }
 
 impl ResponseItem {
+    pub fn same_thought(left: &Value, right: &Value) -> bool {
+        left["type"] == "reasoning" && right["type"] == "reasoning"
+    }
+
+    pub fn groups(items: &[Self]) -> impl Iterator<Item = &[Self]> {
+        items.chunk_by(|a, b| Self::same_thought(&a.item, &b.item))
+    }
+
     pub fn is_call(&self) -> bool {
         self.item["type"] == "function_call"
     }

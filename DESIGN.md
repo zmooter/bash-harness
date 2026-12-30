@@ -18,6 +18,8 @@ A prompt starts a turn or joins a durable FIFO. Look up its idempotency key in b
 
 Each HTTP attempt owns its provisional ACP updates through the ledger write. Match deltas to snapshots by output index and message kind. Throttle partial tool input because `rawInput` replaces rather than appends. Only parse complete arguments. Dropping a failed or cancelled attempt clears provisional messages and cancels pending calls before retry or idle. Publishing a saved response keeps only matching updates; no provisional output enters replay.
 
+Consecutive reasoning items in one response share one ACP thought ID. Stream a paragraph break between visible summaries, skipping opaque items. Use the final output order to group snapshots for both publication and replay; never merge the provider items themselves.
+
 Persist the stop reason before announcing idle. Usage belongs to the response, or to `turn_end` if an incomplete response had no items. A failed write during generation closes the session for recovery. Never seal an incomplete batch with a normal turn end.
 
 ## One ledger, three views

@@ -31,7 +31,7 @@ fn disconnect_retracts_partial_output_and_cancels_pending_calls_before_retry() {
     h.prompt("start");
     let (connection, body) = read_post(&h.provider);
     drop(connection);
-    let abandoned = json!({"type":"response.output_item.done", "output_index":1,
+    let abandoned = json!({"type":"response.output_item.done", "output_index":2,
         "item":call("abandoned", "touch unexpected")});
     let mut events = String::new();
     for kind in [
@@ -43,7 +43,9 @@ fn disconnect_retracts_partial_output_and_cancels_pending_calls_before_retry() {
         let delta = json!({"type":format!("response.{kind}.delta"),"delta":"part"});
         events.push_str(&format!("data: {delta}\n\n"));
     }
-    events.push_str(&format!("data: {abandoned}\n\n"));
+    let next =
+        json!({"type":"response.reasoning_summary_text.delta","output_index":1,"delta":"more"});
+    events.push_str(&format!("data: {next}\n\ndata: {abandoned}\n\n"));
     assert_eq!(h.send_events(&events), body);
     let item = json!({"type":"response.output_item.done", "output_index":0,
         "item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}});
@@ -59,7 +61,8 @@ fn disconnect_retracts_partial_output_and_cancels_pending_calls_before_retry() {
         .iter()
         .filter(|u| u["sessionUpdate"].as_str().unwrap().ends_with("_chunk"))
         .collect();
-    assert_eq!(chunks.len(), 4);
+    assert_eq!(chunks.len(), 5);
+    assert_eq!(chunks[1]["messageId"], chunks[4]["messageId"]);
     let mut clears = 0;
     for update in &h.updates {
         if update["content"] == json!([]) {
@@ -255,6 +258,81 @@ fn cancellation_interrupts_retry_after_and_advances_queue() {
     h.cancel();
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
     assert_eq!(h.end()["input"][2]["content"][0]["text"], "queued");
+}
+
+#[test]
+fn adjacent_reasoning_streams_and_replays_as_one_thought_without_changing_model_input() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("think");
+    let mut socket = open_stream(&h);
+    let summary = |text: &str| json!({"type":"reasoning","summary":[{"text":text}]});
+    let opaque = json!({"type":"reasoning","summary":[],"encrypted_content":"secret"});
+    let output = [
+        opaque.clone(),
+        summary("first"),
+        opaque.clone(),
+        summary("second"),
+        call("run", "true"),
+        summary("third"),
+        json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"note"}]}),
+        summary("fourth"),
+        json!({"type":"reasoning","summary":[],"content":[{"text":"fifth"}]}),
+    ];
+    // No event for item 0. Item 2 has no text but doesn't interrupt the thought.
+    let delta = |index: usize, text: &str| json!({"type":"response.reasoning_summary_text.delta","output_index":index,"delta":text});
+    for event in [
+        delta(1, "fir"),
+        delta(1, "st"),
+        json!({"type":"response.output_item.done","output_index":2,"item":opaque}),
+        delta(3, "sec"),
+        delta(3, "ond"),
+        delta(5, "third"),
+        delta(7, "fourth"),
+    ] {
+        write!(socket, "data: {event}\n\n").unwrap();
+    }
+    let chunks: Vec<_> = (0..6)
+        .map(|_| h.until("sessionUpdate", "agent_thought_chunk"))
+        .collect();
+    assert!(
+        chunks[..4]
+            .iter()
+            .all(|u| u["messageId"] == chunks[0]["messageId"])
+    );
+    let preview: String = chunks[..4]
+        .iter()
+        .map(|u| u["content"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(preview, "first\n\nsecond");
+    assert_ne!(chunks[0]["messageId"], chunks[4]["messageId"]);
+    assert_ne!(chunks[4]["messageId"], chunks[5]["messageId"]);
+
+    let complete = json!({"type":"response.completed","response":{"output":output}});
+    write!(socket, "data: {complete}\n\n").unwrap();
+    let next = h.end();
+    assert_eq!(
+        &next["input"].as_array().unwrap()[2..2 + output.len()],
+        &output
+    );
+    let thoughts = |h: &Harness| {
+        h.updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "agent_thought")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let live = thoughts(&h);
+    assert_eq!(live.len(), 3);
+    for (snapshot, (chunk, text)) in
+        live.iter()
+            .zip([(0, "first\n\nsecond"), (4, "third"), (5, "fourth\n\nfifth")])
+    {
+        assert_eq!(snapshot["messageId"], chunks[chunk]["messageId"]);
+        assert_eq!(snapshot["content"], json!([{"type":"text","text":text}]));
+    }
+    h.replay();
+    assert_eq!(thoughts(&h), live);
 }
 
 #[test]

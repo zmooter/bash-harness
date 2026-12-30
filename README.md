@@ -64,7 +64,9 @@ Stdin and stdout carry newline-delimited JSON-RPC 2.0 using the ACP v2 preview i
 
 Keep stdin open. A prompt returns a `messageId` without waiting for generation. Retry with the same `idempotencyKey` to avoid duplicate submissions. Read `session/update` notifications through the idle `state_update`.
 
-Assistant text, refusals and reasoning stream as chunks. Append them by `messageId`; `agent_message` and `agent_thought` snapshots replace the accumulated content. A `pending` tool call can show a partial JSON **string** in `rawInput` before the complete arguments replace it. Only a saved response can start a command. On cancellation, failure or retry, the harness clears provisional messages with empty snapshots and marks abandoned tools `cancelled`.
+Assistant text, refusals and reasoning stream as chunks. Append them by `messageId`; `agent_message` and `agent_thought` snapshots replace the accumulated content. Within each response, consecutive reasoning items appear as one thought with blank lines between summaries. An assistant message or tool call ends the group.
+
+A `pending` tool call can show a partial JSON **string** in `rawInput` before the complete arguments replace it. Only a saved response can start a command. On cancellation, failure or retry, the harness clears provisional messages with empty snapshots and marks abandoned tools `cancelled`.
 
 Append base64-decoded `terminal_output_chunk` bytes by `terminalId`. At command completion, `terminal_update.output.data` **replaces** the preview with the final base64-encoded result. Replay sends the snapshots without the provisional chunks.
 

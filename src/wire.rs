@@ -96,27 +96,39 @@ impl Events {
         }));
     }
 
-    pub fn agent(&self, data: &ResponseItem) -> bool {
-        let item = &data.item;
-        let thought = item["type"] == "reasoning";
-        let field = if thought && item["summary"].as_array().is_some_and(|s| !s.is_empty()) {
-            "summary"
+    pub fn agent(&self, group: &[ResponseItem]) -> bool {
+        let thought = group[0].item["type"] == "reasoning";
+        let texts = group.iter().flat_map(|data| {
+            let item = &data.item;
+            let field = if thought && item["summary"].as_array().is_some_and(|s| !s.is_empty()) {
+                "summary"
+            } else {
+                "content"
+            };
+            item[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["text"].as_str().or(p["refusal"].as_str()))
+        });
+        let parts: Vec<_> = if thought {
+            let text = texts
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if text.is_empty() {
+                return false;
+            }
+            vec![json!({"type":"text","text":text})]
         } else {
-            "content"
+            texts
+                .map(|text| json!({"type":"text","text":text}))
+                .collect()
         };
-        let parts: Vec<_> = item[field]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| {
-                let text = p["text"].as_str().or(p["refusal"].as_str())?;
-                Some(json!({"type":"text","text":text}))
-            })
-            .collect();
         if parts.is_empty() {
             return false;
         }
-        self.message(&data.acp_id, thought, parts);
+        self.message(&group[0].acp_id, thought, parts);
         true
     }
 
@@ -217,11 +229,12 @@ impl Events {
                     );
                 }
                 Record::Response { items, .. } => {
-                    for data in items {
+                    for group in ResponseItem::groups(items) {
+                        let data = &group[0];
                         if data.is_call() {
                             self.tool(data, &log.cwd, &data.arguments(), false);
                         } else {
-                            self.agent(data);
+                            self.agent(group);
                         }
                     }
                 }
