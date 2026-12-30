@@ -127,8 +127,7 @@ fn compaction_after_a_switch_estimates_only_the_retained_model_input() {
         {"id":"large","context_window":20000},
         {"id":"small","context_window":4000}
     ]);
-    let mut h = Harness::launch(dir.path(), json!({"models":models}));
-    h.rpc("session/new", json!({"cwd":dir.path()}));
+    let mut h = Harness::with_config(dir.path(), json!({"models":models}));
     h.prompt("keep");
     h.respond(&[
         json!({"type":"reasoning","summary":[{"text":"x".repeat(16_000)}]}),
@@ -164,8 +163,7 @@ fn compaction_counts_only_media_the_selected_model_receives() {
         {"id":"multi","context_window":10000,"modalities":["image","audio"]},
         {"id":"audio","context_window":4000,"modalities":["audio"]}
     ]);
-    let mut h = Harness::launch(dir.path(), json!({"models":models}));
-    h.rpc("session/new", json!({"cwd":dir.path()}));
+    let mut h = Harness::with_config(dir.path(), json!({"models":models}));
     h.rpc(
         "session/prompt",
         json!({"prompt":[

@@ -15,7 +15,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
@@ -150,7 +150,11 @@ impl Harness {
     }
 
     fn new(root: &Path) -> Self {
-        let mut h = Self::launch(root, json!({}));
+        Self::with_config(root, json!({}))
+    }
+
+    fn with_config(root: &Path, options: Value) -> Self {
+        let mut h = Self::launch(root, options);
         h.rpc("session/new", json!({"cwd":root}));
         h
     }
@@ -163,7 +167,7 @@ impl Harness {
         let msg: Value = serde_json::from_str(&line).unwrap();
         if msg["method"] == "session/update" {
             let _: v2::UpdateSessionNotification =
-                serde_json::from_value(msg["params"].clone()).unwrap();
+                serde::Deserialize::deserialize(&msg["params"]).unwrap();
             self.updates.push(msg["params"]["update"].clone());
         }
         msg
@@ -200,6 +204,10 @@ impl Harness {
             self.sid = result["sessionId"].clone();
         }
         result
+    }
+
+    fn ledger_path(&self, root: &Path) -> PathBuf {
+        root.join(format!("sessions/{}.jsonl", self.sid.as_str().unwrap()))
     }
 
     fn replay(&mut self) {

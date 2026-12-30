@@ -57,11 +57,10 @@ impl Events {
 
     // ACP distinguishes null (clear a stale count) from an omitted field.
     pub fn context(&self, log: &Ledger) {
-        self.usage(log.last_input_tokens(), log.config().context_window);
-    }
-
-    pub fn usage(&self, used: Option<usize>, size: usize) {
-        self.update(json!({"sessionUpdate":"usage_update","used":used,"size":size}));
+        self.update(json!({
+            "sessionUpdate":"usage_update",
+            "used":log.last_input_tokens(), "size":log.config().context_window
+        }));
     }
 
     pub fn delta(&self, mid: &str, thought: bool, text: &str) {
@@ -183,29 +182,34 @@ impl Events {
             }
         }
         // Replace the live prefix (if any) with the same rendered result as replay.
-        self.update(json!({
+        let mut snapshot = json!({
             "sessionUpdate": "terminal_update", "terminalId": terminal,
-            "output": {"data":B64.encode(text.as_bytes())},
-            "capabilities": null, "exitStatus": {"exitCode":result.output.code}
-        }));
+            "output": {}, "capabilities": null, "exitStatus": {"exitCode":result.output.code}
+        });
+        snapshot["output"]["data"] = B64.encode(&text).into();
+        self.update(snapshot);
         let status = match result.output.status {
             Status::Skipped => Status::Cancelled,
             status => status,
         };
-        let raw_output = match result.output.code {
-            Some(code) => json!({"output": text, "exitCode": code}),
-            None => json!({"output": text}),
-        };
-        self.update(json!({
+        let mut update = json!({
             "sessionUpdate": "tool_call_update", "toolCallId": result.call_id,
-            "status": status, "capabilities": null, "rawOutput": raw_output
-        }));
+            "status": status, "capabilities": null, "rawOutput": {}
+        });
+        // Move the potentially large output rather than copying it into nested json! calls.
+        update["rawOutput"]["output"] = text.into();
+        if let Some(code) = result.output.code {
+            update["rawOutput"]["exitCode"] = code.into();
+        }
+        self.update(update);
     }
 
-    pub fn resume(&self, settings: &Settings, log: &Ledger, replay: bool) -> Result<()> {
+    pub fn resume(&self, settings: &Settings, log: &mut Ledger, replay: bool) -> Result<()> {
         if replay {
             self.replay(settings, log)?;
         }
+        // Recovery notices are live updates, so they must follow replay_complete.
+        self.notices(log);
         if let Some(title) = log.title() {
             self.title(title);
         }
@@ -232,7 +236,7 @@ impl Events {
                     for group in ResponseItem::groups(items) {
                         let data = &group[0];
                         if data.is_call() {
-                            self.tool(data, &log.cwd, &data.arguments(), false);
+                            self.tool(data, &log.meta().cwd, &data.arguments(), false);
                         } else {
                             self.agent(group);
                         }

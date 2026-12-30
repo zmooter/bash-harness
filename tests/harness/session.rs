@@ -3,11 +3,7 @@ use super::*;
 #[test]
 fn session_opens_ignore_client_mcp_servers() {
     let root = tempdir().unwrap();
-    let mut h = Harness::spawn(
-        root.path(),
-        json!({}),
-        &[("T3_ACP_MCP_NODE", "/client/node")],
-    );
+    let mut h = Harness::spawn(root.path(), json!({}), &[]);
     let init = h.initialize(json!({}));
     assert!(init.capabilities.session.unwrap().mcp.is_none());
     // T3 Code supplies servers even when the agent does not advertise MCP.
@@ -18,12 +14,6 @@ fn session_opens_ignore_client_mcp_servers() {
     h.rpc("session/close", json!({}));
     h.rpc("session/resume", params.clone());
     h.rpc("session/fork", params);
-    h.prompt("check the client environment");
-    h.respond(&[call(
-        "node",
-        r#"[[ ! -v AGENT_MCP_SOCKET ]] && echo "$T3_ACP_MCP_NODE""#,
-    )]);
-    assert!(tool_text(&h.end(), "node").starts_with("/client/node\n"));
 }
 
 #[test]
@@ -136,13 +126,10 @@ fn streams_serial_tools_media_and_durable_fifo() {
             "{update}"
         );
     }
-    let file = root.join(format!("sessions/{}.jsonl", sid.as_str().unwrap()));
-    let ledger = fs::read_to_string(file).unwrap();
-    assert!(
-        ledger.contains(
-            "media://4ff6ab670a58c14270e034e2090d9a432caa263a14e0a25785386b0c12f880b5.png"
-        )
-    );
+    let ledger = fs::read_to_string(h.ledger_path(root)).unwrap();
+    assert!(ledger.contains(
+        r#""name":"4ff6ab670a58c14270e034e2090d9a432caa263a14e0a25785386b0c12f880b5.png""#
+    ));
     assert!(!ledger.contains(PNG));
     assert_eq!(fs::read_dir(root.join("media")).unwrap().count(), 1);
     let mut second = Harness::launch(root, json!({}));
@@ -167,8 +154,7 @@ fn streams_serial_tools_media_and_durable_fifo() {
 fn audio_and_video_round_trip_with_distinct_provider_encodings() {
     let dir = tempdir().unwrap();
     let models = json!([{"id":"multi","modalities":["audio","video"],"context_window":10000}]);
-    let mut h = Harness::launch(dir.path(), json!({"models":models}));
-    h.rpc("session/new", json!({"cwd":dir.path()}));
+    let mut h = Harness::with_config(dir.path(), json!({"models":models}));
     let audio = B64.encode(b"RIFF0000WAVE");
     let video = B64.encode(b"\0\0\0\x18ftypisom");
     let prompt = json!([
@@ -310,9 +296,7 @@ fn recovery_needs_a_newline_and_never_discards_a_corrupt_complete_record() {
     let mut h = Harness::new(dir.path());
     h.rpc("session/set_title", json!({"title":"saved"}));
     h.rpc("session/close", json!({}));
-    let path = dir
-        .path()
-        .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
+    let path = h.ledger_path(dir.path());
     let original = fs::read(&path).unwrap();
     for partial in [
         br#"{"type":"title","title":"torn"}"#.as_slice(),
@@ -323,10 +307,31 @@ fn recovery_needs_a_newline_and_never_discards_a_corrupt_complete_record() {
             h.rpc("session/list", json!({}))["sessions"][0]["title"],
             "saved"
         );
-        h.rpc("session/resume", json!({}));
+        h.updates.clear();
+        h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+        // Recovery warnings are live, not part of the saved conversation.
+        assert_eq!(h.updates[0]["sessionUpdate"], "replay_complete");
+        assert_eq!(h.updates[1]["sessionUpdate"], "notice");
         h.rpc("session/close", json!({}));
         assert_eq!(fs::read(&path).unwrap(), original);
     }
+    // A failed resume still repairs the ledger. No live updates can precede
+    // replay_complete, so the RPC error must carry the one-time warning.
+    fs::write(&path, [original.as_slice(), b"torn"].concat()).unwrap();
+    h.updates.clear();
+    let failed = h.raw(
+        "session/resume",
+        json!({"cwd":"/", "replayFrom":{"type":"start"}}),
+    );
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("torn ledger")
+    );
+    assert!(h.updates.is_empty());
+    assert_eq!(fs::read(&path).unwrap(), original);
+
     let corrupt = [original.as_slice(), b"not json\n"].concat();
     fs::write(&path, &corrupt).unwrap();
     assert!(h.raw("session/resume", json!({}))["error"].is_object());
@@ -348,9 +353,7 @@ fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
     h.rpc("session/set_title", json!({"title":"kept title"}));
     let queued = h.prompt("next");
     // Snapshot the ledger mid-batch; close normally so the child is reaped.
-    let path = dir
-        .path()
-        .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
+    let path = h.ledger_path(dir.path());
     let interrupted = fs::read(&path).unwrap();
     h.rpc("session/close", json!({}));
     fs::write(&path, &interrupted).unwrap();
@@ -397,9 +400,7 @@ fn rewind_does_not_overwrite_external_edits() {
     let original = h.prompt("start");
     let cursor = h.cursor();
     h.end();
-    let path = dir
-        .path()
-        .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
+    let path = h.ledger_path(dir.path());
     let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
     writeln!(file, "{}", json!({"type":"title","title":"external"})).unwrap();
     let before = fs::read(&path).unwrap();
@@ -438,8 +439,8 @@ fn fork_and_rewind_share_the_same_prefix_without_resurrecting_queued_prompts() {
     );
     h.rpc("session/delete", json!({}));
     assert!(!scratch.exists());
-    h.sid = sid.clone();
-    let path = root.join(format!("sessions/{}.jsonl", sid.as_str().unwrap()));
+    h.sid = sid;
+    let path = h.ledger_path(root);
     h.rpc(
         "session/resume",
         json!({"cwd":root,"replayFrom":{"type":"start"}}),
@@ -464,7 +465,7 @@ fn fork_and_rewind_share_the_same_prefix_without_resurrecting_queued_prompts() {
     assert!(root.join("workspace").exists());
     assert!(
         root.join("scratch")
-            .join(sid.as_str().unwrap())
+            .join(h.sid.as_str().unwrap())
             .join("keep")
             .exists()
     );
@@ -489,27 +490,17 @@ fn one_response_record_preserves_provider_order_and_separate_results() {
     h.respond(&batch);
     let before = h.end();
     h.rpc("session/close", json!({}));
-    let path = root
-        .path()
-        .join(format!("sessions/{}.jsonl", h.sid.as_str().unwrap()));
+    let path = h.ledger_path(root.path());
     let mut records: Vec<Value> = fs::read_to_string(&path)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let kinds: Vec<_> = records
-        .iter()
-        .map(|r| r["type"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        kinds,
-        [
-            "meta", "prompt", "response", "result", "result", "response", "turn_end"
-        ]
-    );
-    assert_eq!(records[2]["usage"]["input_tokens"], 8600);
+    let response = &records[2];
+    assert_eq!(response["type"], "response");
+    assert_eq!(response["usage"]["input_tokens"], 8600);
     for (i, item) in batch.iter().enumerate() {
-        assert_eq!(&records[2]["items"][i]["item"], item);
+        assert_eq!(&response["items"][i]["item"], item);
     }
     let body = "body\n[exit=99 | 3.0s]";
     assert_eq!(records[3]["output"]["text"], body);

@@ -20,13 +20,13 @@ const MEDIA_BYTES: usize = 20 * 1024 * 1024;
 pub enum Part {
     Text(String),
     // Keep the frozen model-only label with its attachment, not in the user text.
-    Media { label: String, input: Value },
+    Media { label: String, name: String },
 }
 
 impl Part {
     pub fn name(&self) -> Option<&str> {
         match self {
-            Self::Media { input, .. } => Some(reference(input)?.1),
+            Self::Media { name, .. } => Some(name),
             Self::Text(_) => None,
         }
     }
@@ -36,40 +36,21 @@ fn accepts(config: &Config, kind: &str) -> bool {
     config.modalities.iter().any(|m| m == kind)
 }
 
-// Keep the path usable from Bash even when the selected model cannot
-// receive the attachment. Only supported references reach hydration.
-pub fn model_parts(config: &Config, parts: &[Part]) -> Result<Vec<Value>> {
-    let mut content = Vec::new();
-    for part in parts {
-        match part {
-            Part::Text(text) => content.push(json!({"type":"input_text", "text":text})),
-            Part::Media { label, input } => {
-                let (kind, _) = reference(input).context("invalid attachment")?;
-                if accepts(config, kind) {
-                    content.push(json!({"type":"input_text", "text":label}));
-                    content.push(input.clone());
-                } else {
-                    let text = format!("{label} (media omitted: unsupported by current model)");
-                    content.push(json!({"type":"input_text", "text":text}));
-                }
-            }
-        }
-    }
-    Ok(content)
-}
+// Stored extension, input type and MIME type.
+type Format = (&'static str, &'static str, &'static str);
 
-const FORMATS: &[(&str, &str)] = &[
-    ("png", "image/png"),
-    ("jpg", "image/jpeg"),
-    ("gif", "image/gif"),
-    ("webp", "image/webp"),
-    ("wav", "audio/wav"),
-    ("mp3", "audio/mpeg"),
-    ("mp4", "video/mp4"),
-    ("webm", "video/webm"),
+const FORMATS: &[Format] = &[
+    ("png", "image", "image/png"),
+    ("jpg", "image", "image/jpeg"),
+    ("gif", "image", "image/gif"),
+    ("webp", "image", "image/webp"),
+    ("wav", "audio", "audio/wav"),
+    ("mp3", "audio", "audio/mpeg"),
+    ("mp4", "video", "video/mp4"),
+    ("webm", "video", "video/webm"),
 ];
 
-fn format(ext: &str) -> Result<(&'static str, &'static str)> {
+fn format(ext: &str) -> Result<Format> {
     let ext = if ext == "jpeg" { "jpg" } else { ext };
     FORMATS
         .iter()
@@ -106,11 +87,10 @@ fn validate(ext: &str, mime: &str, bytes: &[u8]) -> Result<()> {
 fn store(
     settings: &Settings,
     config: &Config,
-    (ext, mime): (&str, &str),
+    (ext, kind, mime): Format,
     bytes: &[u8],
     label: Option<&str>,
 ) -> Result<Part> {
-    let kind = mime.split_once('/').unwrap().0;
     ensure!(
         accepts(config, kind),
         "{} does not accept {kind}; convert the file or switch models",
@@ -131,22 +111,13 @@ fn store(
         tmp.persist(&path)?;
         fs::File::open(&dir)?.sync_all()?;
     }
-    let uri = format!("media://{name}");
-    let part = match kind {
-        "image" => json!({"type":"input_image","image_url":uri,"detail":"auto"}),
-        "audio" => json!({"type":"input_audio","input_audio":{"data":uri,"format":ext}}),
-        _ => json!({"type":"input_video","video_url":uri}),
-    };
     let prefix = label.map(|name| format!("{name} | ")).unwrap_or_default();
     let text = format!(
         "[{prefix}{mime}, {} bytes: {}]",
         bytes.len(),
         path.display()
     );
-    Ok(Part::Media {
-        label: text,
-        input: part,
-    })
+    Ok(Part::Media { label: text, name })
 }
 
 pub fn prompt(settings: &Settings, config: &Config, blocks: &[Value]) -> Result<Vec<Part>> {
@@ -168,7 +139,7 @@ pub fn prompt(settings: &Settings, config: &Config, blocks: &[Value]) -> Result<
                 let format = FORMATS
                     .iter()
                     .copied()
-                    .find(|(_, ty)| *ty == mime && mime.starts_with(kind))
+                    .find(|&(_, k, m)| k == kind && m == mime)
                     .context("unsupported or mismatched mimeType")?;
                 let data = b["data"].as_str().context("missing base64 data")?;
                 ensure!(data.len() <= MEDIA_BYTES.div_ceil(3) * 4, "media too large");
@@ -249,56 +220,73 @@ pub fn collect(
     Ok(parts)
 }
 
-fn reference(part: &Value) -> Option<(&'static str, &str)> {
-    let (kind, uri) = match part["type"].as_str()? {
-        "input_image" => ("image", &part["image_url"]),
-        "input_audio" => ("audio", &part["input_audio"]["data"]),
-        "input_video" => ("video", &part["video_url"]),
-        _ => return None,
-    };
-    Some((kind, uri.as_str()?.strip_prefix("media://")?))
-}
-
-pub fn references(item: &Value) -> impl Iterator<Item = (&'static str, &str)> {
-    ["content", "output"]
-        .into_iter()
-        .filter_map(|field| item[field].as_array())
-        .flatten()
-        .filter_map(reference)
-}
-
-fn load(settings: &Settings, name: &str) -> Result<(&'static str, Vec<u8>)> {
+fn stored_format(name: &str) -> Result<Format> {
     let (hash, ext) = name.split_once('.').context("invalid media reference")?;
     ensure!(
         hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid media hash"
     );
-    let (_, mime) = format(ext)?;
-    let bytes = read_file(&settings.root.join("media").join(name))
-        .with_context(|| format!("reading attachment {name}"))?;
-    Ok((mime, bytes))
+    format(ext)
 }
 
-pub fn hydrate(settings: &Settings, mut item: Value) -> Result<Value> {
-    for field in ["content", "output"] {
-        let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) else {
-            continue;
-        };
+fn load(settings: &Settings, name: &str) -> Result<Vec<u8>> {
+    read_file(&settings.root.join("media").join(name))
+        .with_context(|| format!("reading attachment {name}"))
+}
+
+pub fn input_text(text: &str) -> Value {
+    json!({"type":"input_text", "text":text})
+}
+
+// Requests and estimates share labels, omissions and ordering. An estimate
+// needs each attachment's type but never its bytes.
+#[derive(Clone, Copy)]
+pub enum Attachments<'a> {
+    Inline(&'a Settings),
+    Estimate,
+}
+
+impl Attachments<'_> {
+    pub fn model_parts(self, config: &Config, parts: &[Part]) -> Result<Vec<Value>> {
+        let mut content = Vec::new();
         for part in parts {
-            let Some((kind, name)) = reference(part) else {
-                continue;
-            };
-            let (mime, bytes) = load(settings, name)?;
-            if kind == "audio" {
-                part["input_audio"]["data"] = B64.encode(bytes).into();
-            } else {
-                let mut url = format!("data:{mime};base64,");
-                B64.encode_string(bytes, &mut url);
-                part[format!("{kind}_url")] = url.into();
+            match part {
+                Part::Text(text) => content.push(input_text(text)),
+                Part::Media { label, name } => {
+                    let format @ (_, kind, _) = stored_format(name)?;
+                    if accepts(config, kind) {
+                        content.push(input_text(label));
+                        content.push(self.input(name, format)?);
+                    } else {
+                        // The label keeps the path usable from Bash; never read the file.
+                        let text = format!("{label} (media omitted: unsupported by current model)");
+                        content.push(input_text(&text));
+                    }
+                }
             }
         }
+        Ok(content)
     }
-    Ok(item)
+
+    fn input(self, name: &str, (ext, kind, mime): Format) -> Result<Value> {
+        let mut input = json!({"type":format!("input_{kind}")});
+        let Self::Inline(settings) = self else {
+            return Ok(input);
+        };
+        let bytes = load(settings, name)?;
+        if kind == "audio" {
+            input["input_audio"]["data"] = B64.encode(bytes).into();
+            input["input_audio"]["format"] = ext.into();
+        } else {
+            let mut url = format!("data:{mime};base64,");
+            B64.encode_string(bytes, &mut url);
+            input[format!("{kind}_url")] = url.into();
+            if kind == "image" {
+                input["detail"] = "auto".into();
+            }
+        }
+        Ok(input)
+    }
 }
 
 pub fn replay(settings: &Settings, parts: &[Part]) -> Result<Vec<Value>> {
@@ -306,11 +294,10 @@ pub fn replay(settings: &Settings, parts: &[Part]) -> Result<Vec<Value>> {
     for part in parts {
         match part {
             Part::Text(text) => blocks.push(json!({"type":"text","text":text})),
-            Part::Media { input, .. } => {
-                let (kind, name) = reference(input).context("invalid attachment")?;
-                let (mime, bytes) = load(settings, name)?;
+            Part::Media { name, .. } => {
+                let (_, kind, mime) = stored_format(name)?;
                 let mut block = json!({"type":kind,"mimeType":mime});
-                block["data"] = B64.encode(bytes).into();
+                block["data"] = B64.encode(load(settings, name)?).into();
                 blocks.push(block);
             }
         }

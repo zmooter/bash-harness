@@ -372,6 +372,10 @@ fn finished_tool_call_updates_report_structured_raw_output_and_exit_code() {
         call("ok", "echo ok"),
         call("fail", "echo nope; exit 2"),
         call_with("timeout", json!({"command":"sleep 5", "timeout_sec":0.1})),
+        call_with(
+            "aborted",
+            json!({"command":"printf '%016d' 0", "compact_after":0, "max_inline_bytes":4}),
+        ),
     ]);
     let body = h.end();
     let check = |h: &Harness| {
@@ -403,6 +407,11 @@ fn finished_tool_call_updates_report_structured_raw_output_and_exit_code() {
             tool_text(&body, "timeout")
         );
         assert!(timed_out["rawOutput"].get("exitCode").is_none());
+
+        let aborted = finished("aborted");
+        assert_eq!(aborted["status"], "failed");
+        assert_eq!(aborted["rawOutput"]["output"], tool_text(&body, "aborted"));
+        assert_eq!(aborted["rawOutput"]["exitCode"], 0);
     };
     check(&h);
     h.replay();

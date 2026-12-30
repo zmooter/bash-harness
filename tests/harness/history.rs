@@ -55,10 +55,11 @@ fn bash_history_is_one_read_only_line_per_prior_step() {
     let history = history_lines(&h.end(), "inspect");
     assert_eq!(history.len(), 3);
     assert_eq!(history[0], user[0]);
-    assert!(!json!(history).to_string().contains("secret"));
     assert_eq!(history[1]["text"], "checking");
-    assert!(history[1].get("reasoning").is_none());
-    assert!(!json!(history).to_string().contains("visible"));
+    let projected = json!(history).to_string();
+    for reasoning in ["secret", "visible", "private"] {
+        assert!(!projected.contains(reasoning));
+    }
     let calls = &history[1]["calls"];
     assert_eq!(calls[0]["command"], checked);
     assert_eq!(calls[2]["exit"], 3);

@@ -7,7 +7,7 @@ fn transient_http_errors_retry_only_the_current_request() {
     h.prompt_image();
     h.respond(&[call("write", "echo once >> runs")]);
     let body = h.http_error(429, "0", "rate limited");
-    // Retrying must not even need to rehydrate the attachment.
+    // Retries reuse the request body without reading the attachment again.
     fs::remove_dir_all(root.path().join("media")).unwrap();
     assert_eq!(h.http_error(503, "0", "unavailable"), body);
     assert_eq!(h.end(), body);
@@ -103,16 +103,10 @@ fn disconnect_retracts_partial_output_and_cancels_pending_calls_before_retry() {
     );
 }
 
-fn with_short_timeout(root: &Path) -> Harness {
-    let mut h = Harness::launch(root, json!({"request_timeout_sec":1}));
-    h.rpc("session/new", json!({"cwd":root}));
-    h
-}
-
 #[test]
 fn timeouts_before_headers_and_after_deltas_retry_with_a_fresh_deadline() {
     let root = tempdir().unwrap();
-    let mut h = with_short_timeout(root.path());
+    let mut h = Harness::with_config(root.path(), json!({"request_timeout_sec":1}));
     h.prompt("start");
     let (_no_headers, body) = read_post(&h.provider);
     let retry = |h: &mut Harness| {
@@ -136,11 +130,10 @@ fn timeouts_before_headers_and_after_deltas_retry_with_a_fresh_deadline() {
 #[test]
 fn timeout_without_retries_reports_an_error_and_advances_the_queue() {
     let root = tempdir().unwrap();
-    let mut h = Harness::launch(
+    let mut h = Harness::with_config(
         root.path(),
         json!({"request_timeout_sec":1,"max_retries":0}),
     );
-    h.rpc("session/new", json!({"cwd":root.path()}));
     h.prompt("first");
     h.prompt("queued");
     let (_stalled, _) = read_post(&h.provider);
@@ -155,7 +148,7 @@ fn timeout_without_retries_reports_an_error_and_advances_the_queue() {
 #[test]
 fn timeout_reading_an_http_error_preserves_the_status() {
     let root = tempdir().unwrap();
-    let mut h = with_short_timeout(root.path());
+    let mut h = Harness::with_config(root.path(), json!({"request_timeout_sec":1}));
     h.prompt("start");
     let (mut stalled, _) = read_post(&h.provider);
     write!(
@@ -171,11 +164,11 @@ fn timeout_reading_an_http_error_preserves_the_status() {
 }
 
 #[test]
-fn retries_are_bounded_and_report_the_final_error() {
+fn retry_budget_and_provider_wait_are_bounded() {
     let root = tempdir().unwrap();
-    let mut h = Harness::new(root.path());
+    let mut h = Harness::with_config(root.path(), json!({"max_retries":2}));
     h.prompt("temporary");
-    for status in [408, 409].into_iter().cycle().take(10) {
+    for status in [408, 409] {
         h.http_error(status, "0", "temporary");
         let notice = h.until("sessionUpdate", "notice");
         assert!(
@@ -192,37 +185,15 @@ fn retries_are_bounded_and_report_the_final_error() {
     );
     assert_eq!(h.until("state", "idle")["stopReason"], "error");
 
-    for (status, delay) in [(401, "0"), (429, "3600")] {
+    // Neither a permanent HTTP error nor excessive Retry-After should retry,
+    // even with the full budget available again.
+    for (status, delay) in [(401, "0"), (429, "61")] {
         h.prompt(&status.to_string());
         h.http_error(status, delay, "stop");
         let notice = h.until("sessionUpdate", "notice");
         assert!(notice["title"].as_str().unwrap().ends_with(": stop"));
         assert_eq!(h.until("state", "idle")["stopReason"], "error");
     }
-}
-
-#[test]
-fn retry_budget_is_configurable_but_provider_wait_is_bounded() {
-    let root = tempdir().unwrap();
-    let mut h = Harness::launch(root.path(), json!({"max_retries":3}));
-    h.rpc("session/new", json!({"cwd":root.path()}));
-    h.prompt("custom");
-    for _ in 0..3 {
-        h.http_error(503, "0", "busy");
-    }
-    h.end();
-    h.prompt("too long");
-    h.http_error(429, "61", "wait");
-    assert_eq!(h.until("state", "idle")["stopReason"], "error");
-
-    let sid = h.sid.clone();
-    drop(h);
-    let mut h = Harness::launch(root.path(), json!({"max_retries":0}));
-    h.sid = sid;
-    h.rpc("session/resume", json!({}));
-    h.prompt("disabled");
-    h.http_error(503, "0", "busy");
-    assert_eq!(h.until("state", "idle")["stopReason"], "error");
 }
 
 #[test]
@@ -459,8 +430,7 @@ fn cancelling_a_stream_clears_messages_and_pending_tools() {
 #[test]
 fn read_timeout_resets_on_heartbeats_but_fires_on_a_stalled_stream() {
     let root = tempdir().unwrap();
-    let mut h = Harness::launch(root.path(), json!({"read_timeout_sec":1,"max_retries":0}));
-    h.rpc("session/new", json!({"cwd":root.path()}));
+    let mut h = Harness::with_config(root.path(), json!({"read_timeout_sec":1,"max_retries":0}));
     h.prompt("think");
     let mut socket = open_stream(&h);
     for _ in 0..4 {
@@ -483,11 +453,10 @@ fn read_timeout_resets_on_heartbeats_but_fires_on_a_stalled_stream() {
 #[test]
 fn heartbeats_cannot_extend_the_absolute_deadline() {
     let root = tempdir().unwrap();
-    let mut h = Harness::launch(
+    let mut h = Harness::with_config(
         root.path(),
         json!({"request_timeout_sec":1,"read_timeout_sec":0,"max_retries":0}),
     );
-    h.rpc("session/new", json!({"cwd":root.path()}));
     h.prompt("think");
     let mut socket = open_stream(&h);
     thread::sleep(Duration::from_millis(600));

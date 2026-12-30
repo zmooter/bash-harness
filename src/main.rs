@@ -1,6 +1,7 @@
 mod config;
 mod guidance;
 mod history;
+mod input;
 mod ledger;
 mod media;
 mod responses;
@@ -80,45 +81,33 @@ impl Server {
             .ok_or_else(|| v2::Error::session_not_found(sid).into())
     }
 
-    fn share(&self, mut log: Ledger) -> SharedLog {
-        self.events(&log).notices(&mut log);
-        RefCell::new(log).into()
-    }
-
     // Reuse the active ledger rather than trying to lock the same file twice.
-    fn load(&self, sid: &str) -> Result<SharedLog> {
+    fn load(&self, p: &Value) -> Result<SharedLog> {
+        let sid = string(p, "sessionId")?;
         if let Some(session) = &self.session
             && session.events.sid == sid
         {
             return Ok(session.log.clone());
         }
-        Ok(self.share(Ledger::open(&self.settings, sid)?))
+        Ok(RefCell::new(Ledger::open(&self.settings, sid)?).into())
     }
 
-    fn open_log(&self, method: &str, p: &Value) -> Result<SharedLog> {
-        let cwd = directory(p)?;
-        let log = match method {
-            "session/new" => Ledger::create(&self.settings, cwd)?,
-            "session/fork" => {
-                let cursor: Option<&str> = serde::Deserialize::deserialize(&p["cursorId"])?;
-                let source = self.load(string(p, "sessionId")?)?;
-                source.borrow().fork(&self.settings, cwd, cursor)?
-            }
-            "session/resume" => {
-                ensure!(
-                    p["replayFrom"].is_null() || p["replayFrom"]["type"] == "start",
-                    "unsupported replayFrom"
-                );
-                let log = self.load(string(p, "sessionId")?)?;
-                ensure!(
-                    cwd == log.borrow().cwd,
-                    "resume cwd must match saved session"
-                );
-                return Ok(log);
-            }
-            _ => unreachable!(),
-        };
-        Ok(self.share(log))
+    // Fork and title changes can recover a ledger without resuming it.
+    fn load_with_notices(&self, p: &Value) -> Result<SharedLog> {
+        let log = self.load(p)?;
+        let events = self.events(&log.borrow());
+        events.notices(&mut log.borrow_mut());
+        Ok(log)
+    }
+
+    fn attach(&self, log: SharedLog) -> Session {
+        let events = self.events(&log.borrow());
+        Session {
+            settings: self.settings.clone(),
+            events,
+            log,
+            worker: None,
+        }
     }
 
     fn open(&mut self, method: &str, p: &Value) -> Result<Value> {
@@ -133,30 +122,41 @@ impl Server {
                 && p["systemPrompt"].is_null(),
             "unsupported session options"
         );
-        let log = self.open_log(method, p)?;
-        let settings = &self.settings;
+        let cwd = directory(p)?;
         let resume = method == "session/resume";
-        let events = self.events(&log.borrow());
-        if resume {
-            events.resume(settings, &log.borrow(), !p["replayFrom"].is_null())?;
-        }
-        let mut result = json!({"configOptions":settings.options(log.borrow().config())});
-        if !resume {
-            result["sessionId"] = events.sid.clone().into();
-        }
-        let mut session = Session {
-            settings: settings.clone(),
-            log,
-            events,
-            worker: None,
+        let session = if resume {
+            ensure!(
+                p["replayFrom"].is_null() || p["replayFrom"]["type"] == "start",
+                "unsupported replayFrom"
+            );
+            let mut session = self.attach(self.load(p)?);
+            session
+                .resume(&cwd, !p["replayFrom"].is_null())
+                .map_err(|e| {
+                    // Repairs are already durable. A failed replay has no replay_complete
+                    // after which to send live notices, so report them in the RPC error.
+                    let mut error = rpc_error(e);
+                    for notice in &session.log.borrow().notices {
+                        error.message.push_str("; ");
+                        error.message.push_str(notice);
+                    }
+                    error
+                })?;
+            session
+        } else {
+            let log = if method == "session/fork" {
+                let cursor: Option<&str> = serde::Deserialize::deserialize(&p["cursorId"])?;
+                let source = self.load_with_notices(p)?;
+                source.borrow().fork(&self.settings, cwd, cursor)?
+            } else {
+                Ledger::create(&self.settings, cwd)?
+            };
+            self.attach(RefCell::new(log).into())
         };
-        if resume {
-            session.dequeue();
-            if session.worker.is_none() {
-                session
-                    .events
-                    .update(json!({"sessionUpdate":"state_update","state":"idle"}));
-            }
+        let mut result = session.options();
+        if !resume {
+            session.events.notices(&mut session.log.borrow_mut());
+            result["sessionId"] = session.events.sid.clone().into();
         }
         self.session = Some(session);
         Ok(result)
@@ -243,7 +243,7 @@ impl Server {
             "session/set_title" => {
                 let title = string(p, "title")?.trim();
                 ensure!(!title.is_empty(), "empty session title");
-                self.load(string(p, "sessionId")?)?
+                self.load_with_notices(p)?
                     .borrow_mut()
                     .append(Record::Title {
                         title: title.into(),

@@ -20,13 +20,22 @@ pub struct Model {
     #[serde(default)]
     pub modalities: Vec<String>,
     #[serde(default = "default_efforts")]
-    pub efforts: Vec<String>,
+    efforts: Vec<String>,
     default_effort: Option<String>,
 }
 
 impl Model {
     fn default_effort(&self) -> &str {
         self.default_effort.as_deref().unwrap_or(&self.efforts[0])
+    }
+
+    fn check_effort(&self, effort: &str) -> Result<()> {
+        ensure!(
+            self.efforts.iter().any(|e| e == effort),
+            "effort {effort:?} not supported by {}",
+            self.id
+        );
+        Ok(())
     }
 
     pub fn selection(&self, effort: &str) -> Config {
@@ -113,11 +122,7 @@ fn validate_models(models: &[Model]) -> Result<Config> {
             m.id
         );
         if let Some(default) = &m.default_effort {
-            ensure!(
-                m.efforts.contains(default),
-                "default_effort {default:?} must be in efforts for {}",
-                m.id
-            );
+            m.check_effort(default).context("invalid default_effort")?;
         }
         ensure!(
             m.modalities
@@ -184,15 +189,13 @@ impl SettingsFile {
 
 impl Settings {
     pub fn load() -> Result<Self> {
-        let config_dir = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| path.is_absolute())
-                    .map(|home| home.join(".config"))
-            })
+        let absolute = |name: &str| {
+            env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        let config_dir = absolute("XDG_CONFIG_HOME")
+            .or_else(|| absolute("HOME").map(|home| home.join(".config")))
             .map(|dir| dir.join("bash-harness"));
         let path = match env::var_os("AGENT_CONFIG") {
             Some(path) => PathBuf::from(path),
@@ -222,12 +225,7 @@ impl Settings {
     // queued turn until both are usable again.
     pub fn model(&self, config: &Config) -> Result<&Model> {
         let model = self.lookup(&config.model)?;
-        ensure!(
-            model.efforts.contains(&config.effort),
-            "effort {:?} not supported by {}",
-            config.effort,
-            model.id
-        );
+        model.check_effort(&config.effort)?;
         Ok(model)
     }
 
@@ -246,9 +244,9 @@ impl Settings {
                 Ok(Some(model.selection(effort)))
             }
             "effort" => {
-                let config = self.lookup(&current.model)?.selection(value);
-                self.model(&config)?;
-                Ok(Some(config))
+                let model = self.lookup(&current.model)?;
+                model.check_effort(value)?;
+                Ok(Some(model.selection(value)))
             }
             _ => anyhow::bail!("unknown option: {id}"),
         }
@@ -257,9 +255,14 @@ impl Settings {
     // Clients also use these choices to discover models for *other* sessions.
     pub fn options(&self, config: &Config) -> Value {
         fn choices<'a>(ids: impl Iterator<Item = &'a str>, current: &str) -> Vec<Value> {
-            let mut options: Vec<_> = ids.map(|id| json!({"value":id,"name":id})).collect();
+            let mut options = Vec::new();
+            let mut offered = false;
+            for id in ids {
+                offered |= id == current;
+                options.push(json!({"value":id,"name":id}));
+            }
             // ACP requires currentValue to appear even if the catalog changed.
-            if !options.iter().any(|o| o["value"] == current) {
+            if !offered {
                 options.push(
                     json!({"value":current,"name":current,"description":"Saved session value"}),
                 );

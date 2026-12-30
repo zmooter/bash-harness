@@ -1,6 +1,6 @@
 use crate::{
     config::Settings,
-    id,
+    id, input,
     ledger::{CommandResult, Handoff, Ledger, Record, ResponseItem, input_tokens},
     responses,
     shell::{BashArgs, Capture, Invocation, Output},
@@ -20,24 +20,18 @@ struct Target {
     cancel: CancellationToken,
 }
 
-#[derive(Default)]
-struct Control {
-    cancel: CancellationToken,
-    target: RefCell<Option<Target>>,
-}
-
 pub struct Worker {
-    control: Rc<Control>,
+    turn: Rc<Turn>,
     pub done: LocalBoxFuture<'static, Result<()>>,
 }
 
 impl Worker {
     pub fn cancel(&self) {
-        self.control.cancel.cancel();
+        self.turn.cancel.cancel();
     }
 
     pub fn cancel_call(&self, id: &str, terminal: bool) -> Result<()> {
-        let active = self.control.target.borrow();
+        let active = self.turn.target.borrow();
         let target = active
             .as_ref()
             .filter(|t| (if terminal { &t.terminal } else { &t.call }) == id)
@@ -52,17 +46,16 @@ impl Worker {
         events: Events,
         first_request: reqwest::Request,
     ) -> Self {
-        let control = Rc::new(Control::default());
-        let turn = Turn {
+        let turn = Rc::new(Turn {
             settings,
             log,
             events,
-            control: control.clone(),
-            empty_usage: Value::Null,
-        };
+            cancel: CancellationToken::new(),
+            target: RefCell::new(None),
+        });
         Self {
-            control,
-            done: turn.run(first_request).boxed_local(),
+            done: turn.clone().run(first_request).boxed_local(),
+            turn,
         }
     }
 }
@@ -71,19 +64,13 @@ struct Turn {
     settings: Rc<Settings>,
     log: SharedLog,
     events: Events,
-    control: Rc<Control>,
-    empty_usage: Value,
+    cancel: CancellationToken,
+    target: RefCell<Option<Target>>,
 }
 
 impl Turn {
-    async fn run(mut self, first_request: reqwest::Request) -> Result<()> {
-        // Leave a failed step open for recovery rather than sealing a partial batch.
-        let result = self.generate(first_request).await.and_then(|reason| {
-            self.log
-                .borrow_mut()
-                .finish_turn(reason, self.empty_usage)?;
-            Ok(reason)
-        });
+    async fn run(self: Rc<Self>, first_request: reqwest::Request) -> Result<()> {
+        let result = self.generate(first_request).await;
         let reason = match &result {
             Ok(reason) => *reason,
             Err(e) => {
@@ -100,40 +87,54 @@ impl Turn {
         result.map(|_| ())
     }
 
-    async fn generate(&mut self, first_request: reqwest::Request) -> Result<&'static str> {
+    // Provider failures end the turn normally. A failed ledger write instead
+    // propagates out of the loop, leaving the turn open for recovery.
+    async fn generate(&self, first_request: reqwest::Request) -> Result<&'static str> {
         let mut request = Ok(first_request);
-        let cancel = self.control.cancel.clone();
-        loop {
+        let mut end_usage = Value::Null;
+        let reason = loop {
             let (response, preview) = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Ok("cancelled"),
+                _ = self.cancel.cancelled() => break "cancelled",
                 result = async { responses::stream(&self.settings, request?, &self.events).await } => match result {
                     Ok(response) => response,
                     Err(e) => {
                         self.events.notice(&format!("{e:#}"));
-                        return Ok("error");
+                        break "error";
                     }
                 },
             };
             let reason = response.reason;
+            if response.items.is_empty() {
+                // An incomplete response can report usage without creating a step.
+                end_usage = response.usage;
+                break reason;
+            }
             let calls = self.record_response(response, preview)?;
             if calls.is_empty() {
-                return Ok(reason);
+                break reason;
             }
             self.batch(calls, reason != "end_turn").await?;
-            if cancel.is_cancelled() {
-                return Ok("cancelled");
+            if self.cancel.is_cancelled() {
+                break "cancelled";
             }
             if reason != "end_turn" {
-                return Ok(reason);
+                break reason;
             }
-            request = responses::request(&self.settings, &self.log.borrow(), None);
+            request = input::request(&self.settings, &self.log.borrow(), None);
+        };
+        let mut log = self.log.borrow_mut();
+        let measured = input_tokens(&end_usage);
+        log.finish_turn(reason, end_usage)?;
+        if measured.is_some() {
+            self.events.context(&log);
         }
+        Ok(reason)
     }
 
-    // Save the entire provider response before running any of its calls.
+    // Save the entire provider response before publishing it or running any calls.
     fn record_response(
-        &mut self,
+        &self,
         response: responses::Response,
         preview: responses::Preview,
     ) -> Result<Vec<ResponseItem>> {
@@ -141,33 +142,32 @@ impl Turn {
         let step = log.step + 1;
         let turn = log.turn;
         let measured = input_tokens(&response.usage);
-        let mut calls = Vec::new();
-        if response.items.is_empty() {
-            // An incomplete stream can end with usage but no output step.
-            self.empty_usage = response.usage;
-        } else {
-            let footer = (!response.items.iter().any(ResponseItem::is_call)).then(|| {
-                responses::step_footer(
-                    log.config(),
-                    step,
-                    measured.or_else(|| log.last_input_tokens()),
-                )
-            });
-            log.append(Record::Response {
-                turn,
+        let calls: Vec<_> = response
+            .items
+            .iter()
+            .filter(|item| item.is_call())
+            .cloned()
+            .collect();
+        let footer = calls.is_empty().then(|| {
+            input::step_footer(
+                log.config(),
                 step,
-                items: response.items,
-                usage: response.usage,
-                footer,
-            })?;
-            let Some(Record::Response { items, .. }) = log.records.last() else {
-                unreachable!()
-            };
-            preview.publish(items);
-            calls.extend(items.iter().filter(|data| data.is_call()).cloned());
-        }
-        if let Some(tokens) = measured {
-            self.events.usage(Some(tokens), log.config().context_window);
+                measured.or_else(|| log.last_input_tokens()),
+            )
+        });
+        log.append(Record::Response {
+            turn,
+            step,
+            items: response.items,
+            usage: response.usage,
+            footer,
+        })?;
+        let Some(Record::Response { items, .. }) = log.records.last() else {
+            unreachable!()
+        };
+        preview.publish(items);
+        if measured.is_some() {
+            self.events.context(&log);
         }
         Ok(calls)
     }
@@ -178,10 +178,10 @@ impl Turn {
         let mut compact = None;
         let mut calls = calls.into_iter();
         while let Some(call) = calls.next() {
-            let skip = stopped || compact.is_some() || self.control.cancel.is_cancelled();
+            let skip = stopped || compact.is_some() || self.cancel.is_cancelled();
             let args = call.arguments();
             self.events
-                .tool(&call, &self.log.borrow().cwd, &args, !skip);
+                .tool(&call, &self.log.borrow().meta().cwd, &args, !skip);
             let out = if skip {
                 Output::skipped()
             } else {
@@ -207,7 +207,7 @@ impl Turn {
             let after = args.compact_after;
             if let Some(step) = after {
                 // Reject invalid cuts before a potentially destructive command.
-                responses::compact_boundary(&self.log.borrow(), step)?;
+                input::compact_boundary(&self.log.borrow(), step)?;
             }
             capture = self.execute(call, args).await?;
             let log = self.log.borrow();
@@ -217,7 +217,7 @@ impl Turn {
             // The selection is fixed throughout the turn.
             let out = capture.render(&self.settings, log.config());
             let handoff = after
-                .map(|step| responses::handoff(&log, step, &call.acp_id, &out))
+                .map(|step| input::handoff(&log, step, &call.acp_id, &out))
                 .transpose()?;
             Ok::<_, anyhow::Error>((out, handoff))
         }
@@ -262,11 +262,11 @@ impl Turn {
     }
 
     async fn execute(&self, call: &ResponseItem, args: BashArgs<'_>) -> Result<Capture> {
-        let cancel = self.control.cancel.child_token();
+        let cancel = self.cancel.child_token();
         let invocation = {
             let mut log = self.log.borrow_mut();
             Invocation {
-                cwd: log.cwd.clone(),
+                cwd: log.meta().cwd.clone(),
                 scratch: log.scratch.clone(),
                 transcript: log
                     .transcript(&self.settings)
@@ -274,7 +274,7 @@ impl Turn {
                 cancel: cancel.clone(),
             }
         };
-        *self.control.target.borrow_mut() = Some(Target {
+        *self.target.borrow_mut() = Some(Target {
             call: call.item["call_id"].as_str().unwrap().into(),
             terminal: call.acp_id.clone(),
             cancel,
@@ -284,7 +284,7 @@ impl Turn {
                 self.events.terminal_chunk(&call.acp_id, bytes);
             })
             .await;
-        *self.control.target.borrow_mut() = None;
+        *self.target.borrow_mut() = None;
         result
     }
 
@@ -298,8 +298,7 @@ impl Turn {
             annotation: output.annotation(),
             output,
         };
-        let footer =
-            last.then(|| responses::step_footer(log.config(), step, log.last_input_tokens()));
+        let footer = last.then(|| input::step_footer(log.config(), step, log.last_input_tokens()));
         log.append(Record::Result {
             turn,
             step,

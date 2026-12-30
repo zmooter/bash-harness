@@ -1,25 +1,33 @@
 use crate::config::Settings;
 use anyhow::{Context, Result, ensure};
 use std::{
-    fs::File,
+    fs::{self, File},
     io::{ErrorKind, Read},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
 };
 
 const MAX_BYTES: u64 = 64 * 1024;
 
 fn read(path: &Path, root: Option<&Path>, remaining: u64) -> Result<String> {
-    let target = match path.canonicalize() {
+    // Pin the target without opening a possible device or FIFO. Check and
+    // read this same file even if the project replaces the path meanwhile.
+    let file = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_PATH)
+        .open(path)
+    {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(String::new()),
         result => result?,
     };
+    ensure!(file.metadata()?.is_file(), "expected a regular file");
+    let target = format!("/proc/self/fd/{}", file.as_raw_fd());
     if let Some(root) = root {
         ensure!(
-            target.starts_with(root),
+            fs::read_link(&target)?.starts_with(root),
             "target outside session working directory"
         );
     }
-    ensure!(target.metadata()?.is_file(), "expected a regular file");
     let mut text = String::new();
     File::open(target)?
         .take(remaining + 1)

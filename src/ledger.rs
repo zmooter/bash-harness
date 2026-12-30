@@ -2,9 +2,8 @@ use crate::{
     config::{Config, Settings},
     guidance,
     history::Transcript,
-    id,
+    id, input,
     media::Part,
-    responses,
     shell::Output,
 };
 use anyhow::{Context, Result, ensure};
@@ -29,7 +28,10 @@ pub struct Submission {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct PromptPrefix {
+pub struct SessionMeta {
+    pub cwd: PathBuf,
+    config: Config,
+    instructions: String,
     pub step_one_guidance: String,
     pub tools: Vec<Value>,
     pub prompt_cache_key: String,
@@ -123,13 +125,7 @@ impl Handoff {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Record {
-    Meta {
-        cwd: PathBuf,
-        config: Config,
-        instructions: String,
-        #[serde(flatten)]
-        prefix: PromptPrefix,
-    },
+    Meta(SessionMeta),
     Config {
         config: Config,
         instructions: String,
@@ -215,7 +211,6 @@ pub struct Ledger {
     file: File,
     // The file holds exactly `records`, in `end` bytes.
     end: u64,
-    pub cwd: PathBuf,
     // Index of the latest Meta or Config record. Only responses after it
     // have compatible reasoning and measurements, even after switching back.
     config_index: usize,
@@ -304,12 +299,14 @@ impl Ledger {
 
     pub fn create(settings: &Settings, cwd: PathBuf) -> Result<Self> {
         let sid = id();
-        let meta = Record::Meta {
-            prefix: PromptPrefix::new(&sid, guidance::snapshot(settings, &cwd)?),
-            instructions: responses::instructions(&settings.default),
+        let meta = Record::Meta(SessionMeta {
+            step_one_guidance: guidance::snapshot(settings, &cwd)?,
+            tools: vec![input::bash_tool()],
+            prompt_cache_key: sid.clone(),
+            instructions: input::instructions(&settings.default),
             cwd,
             config: settings.default.clone(),
-        };
+        });
         Self::publish(settings, sid, vec![meta], None)
     }
 
@@ -319,8 +316,8 @@ impl Ledger {
             None => self.records.len(),
         };
         let mut prefix = self.branch_prefix(end);
-        if let Record::Meta { cwd: original, .. } = &mut prefix[0] {
-            *original = cwd;
+        if let Record::Meta(meta) = &mut prefix[0] {
+            meta.cwd = cwd;
         }
         Self::publish(settings, id(), prefix, None)
     }
@@ -359,9 +356,10 @@ impl Ledger {
     }
 
     fn fold(settings: &Settings, id: String, file: File, records: Vec<Record>) -> Result<Self> {
-        let Some(Record::Meta { cwd, .. }) = records.first() else {
-            anyhow::bail!("missing session metadata")
-        };
+        ensure!(
+            matches!(records.first(), Some(Record::Meta(_))),
+            "missing session metadata"
+        );
         let scratch = settings.root.join("scratch").join(&id);
         fs::DirBuilder::new()
             .recursive(true)
@@ -373,7 +371,6 @@ impl Ledger {
             end: file.metadata()?.len(),
             file,
             scratch,
-            cwd: cwd.clone(),
             config_index: 0,
             turn: 0,
             step: 0,
@@ -391,12 +388,8 @@ impl Ledger {
 
     fn selection(&self) -> (&Config, &str) {
         match &self.records[self.config_index] {
-            Record::Meta {
-                config,
-                instructions,
-                ..
-            }
-            | Record::Config {
+            Record::Meta(meta) => (&meta.config, &meta.instructions),
+            Record::Config {
                 config,
                 instructions,
             } => (config, instructions),
@@ -438,11 +431,11 @@ impl Ledger {
         })
     }
 
-    pub fn prefix(&self) -> &PromptPrefix {
-        let Record::Meta { prefix, .. } = &self.records[0] else {
+    pub fn meta(&self) -> &SessionMeta {
+        let Record::Meta(meta) = &self.records[0] else {
             unreachable!("fold requires session metadata")
         };
-        prefix
+        meta
     }
 
     // The last turn stays open until its end is recorded.
@@ -457,18 +450,15 @@ impl Ledger {
         let i = self.records.len();
         match &rec {
             Record::Config { .. } => self.config_index = i,
-            Record::Meta { .. }
+            Record::Meta(_)
             | Record::Title { .. }
             | Record::Response { .. }
             | Record::Result { .. } => {}
             Record::Queued { prompt } => self.queue.push_back(prompt.clone()),
             Record::Prompt { prompt, .. } => {
                 // Message IDs are unique, so a prompt consumes only its own queue entry.
-                if let Some(head) = self.queue.front()
-                    && head.message_id == prompt.message_id
-                {
-                    self.queue.pop_front();
-                }
+                self.queue
+                    .pop_front_if(|head| head.message_id == prompt.message_id);
             }
             Record::Compact { handoff, .. } => {
                 self.active
@@ -545,7 +535,7 @@ impl Ledger {
 
     pub fn user_record(&self, p: Submission) -> Record {
         let step = self.step + 1;
-        let mut footer = responses::step_footer(self.config(), step, self.last_input_tokens());
+        let mut footer = input::step_footer(self.config(), step, self.last_input_tokens());
         // Recovery keeps the interrupted step number but removes it from active input.
         if self
             .active
@@ -618,7 +608,7 @@ impl Ledger {
             if config.model == current.model && config.modalities == current.modalities {
                 instructions.to_owned()
             } else {
-                responses::instructions(&config)
+                input::instructions(&config)
             };
         self.append(Record::Config {
             config,
@@ -634,7 +624,7 @@ impl Ledger {
         records.extend(
             self.records[end..]
                 .iter()
-                .filter(|r| matches!(r, Record::Title { .. }))
+                .rfind(|r| matches!(r, Record::Title { .. }))
                 .cloned(),
         );
 

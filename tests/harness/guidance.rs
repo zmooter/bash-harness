@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::fs::symlink;
 
 #[test]
 fn resume_and_fork_reuse_the_recorded_prefix_not_the_current_template() {
@@ -8,9 +9,9 @@ fn resume_and_fork_reuse_the_recorded_prefix_not_the_current_template() {
     h.prompt("first");
     let first = h.end();
     let sid = h.sid.clone();
+    let path = h.ledger_path(root);
     drop(h);
 
-    let path = root.join(format!("sessions/{}.jsonl", sid.as_str().unwrap()));
     let mut records: Vec<Value> = fs::read_to_string(&path)
         .unwrap()
         .lines()
@@ -55,7 +56,8 @@ fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
     fs::create_dir_all(cwd.join("child")).unwrap();
     fs::write(&global, "personal defaults").unwrap();
     fs::write(home.join("AGENTS.md"), "parent rules").unwrap();
-    fs::write(cwd.join("AGENTS.md"), "local rules").unwrap();
+    fs::write(cwd.join("rules.md"), "local rules").unwrap();
+    symlink("rules.md", cwd.join("AGENTS.md")).unwrap();
     fs::write(cwd.join("child/AGENTS.md"), "child rules").unwrap();
 
     let mut h = Harness::launch(home, json!({}));
@@ -98,8 +100,8 @@ fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
     assert_eq!(retained["input"][0], first["input"][0]);
     let reset = h.end();
     assert_same_prefix(&first, &reset);
-    assert!(!reset.to_string().contains("local rules"));
-    assert!(!reset.to_string().contains("personal defaults"));
+    let input = reset["input"].to_string();
+    assert!(!input.contains("local rules") && !input.contains("personal defaults"));
     h.rpc("session/new", json!({"cwd":cwd}));
     h.prompt("new session");
     let updated = h.end();
@@ -170,8 +172,12 @@ fn invalid_guidance_does_not_publish_a_partial_session() {
     let cwd = root.join("project");
     fs::create_dir(&cwd).unwrap();
     let path = cwd.join("AGENTS.md");
+    let global = root.join(".config/bash-harness/AGENTS.md");
+    fs::create_dir_all(global.parent().unwrap()).unwrap();
+    fs::write(global, "global rules").unwrap();
     let mut h = Harness::launch(root, json!({}));
-    for bytes in [vec![0xff], vec![b'x'; 65537]] {
+    // The 64 KiB budget is shared with global guidance.
+    for bytes in [vec![0xff], vec![b'x'; 64 * 1024]] {
         fs::write(&path, bytes).unwrap();
         let reply = h.raw("session/new", json!({"cwd":cwd}));
         assert!(
@@ -183,7 +189,7 @@ fn invalid_guidance_does_not_publish_a_partial_session() {
     }
     fs::remove_file(&path).unwrap();
     fs::write(root.join("outside"), "not project guidance").unwrap();
-    std::os::unix::fs::symlink("../outside", path).unwrap();
+    symlink("../outside", path).unwrap();
     assert!(h.raw("session/new", json!({"cwd":cwd}))["error"].is_object());
     assert_eq!(h.rpc("session/list", json!({}))["sessions"], json!([]));
 }

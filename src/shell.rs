@@ -152,7 +152,10 @@ fn keep_spill(file: NamedTempFile) -> Option<PathBuf> {
 }
 
 fn model_text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).replace('\0', "\\0")
+    match String::from_utf8_lossy(bytes) {
+        s if s.contains('\0') => s.replace('\0', "\\0"),
+        s => s.into_owned(),
+    }
 }
 
 fn is_utf8_cont(b: u8) -> bool {
@@ -192,14 +195,34 @@ fn trim_tail(end: &[u8]) -> &[u8] {
     &tail[skip..]
 }
 
+// The shell's exit and the tool's status are distinct: a command can exit 0
+// but produce a rejected handoff.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Exit {
+    #[default]
+    NotRun,
+    Code(i32),
+    Cancelled,
+    TimedOut(Duration),
+}
+
+impl Exit {
+    fn diagnostic(self) -> String {
+        match self {
+            Self::Cancelled => "Command cancelled".into(),
+            Self::TimedOut(limit) => format!("Command timed out after {}s", limit.as_secs_f64()),
+            Self::NotRun => "command did not exit normally".into(),
+            Self::Code(_) => String::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Capture {
     media_dir: Option<TempDir>,
-    code: Option<i32>,
-    cancelled: bool,
+    exit: Exit,
     seconds: f64,
     incomplete: bool,
-    diagnostic: String,
     cap: usize,
     total: usize,
     // All bytes until the first overflow; then only the rolling tail.
@@ -246,14 +269,8 @@ impl Capture {
     }
 
     pub fn check_handoff(&self) -> Result<()> {
-        let Some(code) = self.code else {
-            let reason = self
-                .diagnostic
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("command did not exit normally");
-            anyhow::bail!("{reason}");
+        let Exit::Code(code) = self.exit else {
+            anyhow::bail!(self.exit.diagnostic());
         };
         ensure!(code == 0, "command exited with status {code}");
         ensure!(
@@ -276,7 +293,7 @@ impl Capture {
         let path = path.display();
         if self.total > OUTPUT_LIMIT {
             format!("partial log (first {OUTPUT_LIMIT} bytes): {path}")
-        } else if self.incomplete || self.code.is_none() {
+        } else if self.incomplete || !matches!(self.exit, Exit::Code(_)) {
             format!("partial log: {path}")
         } else {
             format!("full output: {path}")
@@ -284,18 +301,17 @@ impl Capture {
     }
 
     fn output(&self, text: String, spill_path: Option<PathBuf>) -> Output {
-        let status = if self.cancelled {
-            Status::Cancelled
-        } else if self.code == Some(0) {
-            Status::Completed
-        } else {
-            Status::Failed
+        let (status, code) = match self.exit {
+            Exit::Code(0) => (Status::Completed, Some(0)),
+            Exit::Code(code) => (Status::Failed, Some(code)),
+            Exit::Cancelled => (Status::Cancelled, None),
+            Exit::TimedOut(_) | Exit::NotRun => (Status::Failed, None),
         };
         Output {
             text,
             spill_path,
             status,
-            code: self.code,
+            code,
             seconds: self.seconds,
             ..Output::default()
         }
@@ -319,8 +335,10 @@ impl Capture {
             )
         };
         let mut out = self.output(text, path);
-        out.diagnostics = self.diagnostic.clone();
-        if !self.cancelled
+        if out.code.is_none() {
+            out.diagnostics = format!("\n{}", self.exit.diagnostic());
+        }
+        if self.exit != Exit::Cancelled
             && let Some(dir) = &self.media_dir
         {
             out.media = media::collect(settings, config, dir.path(), &mut out.diagnostics)
@@ -342,7 +360,11 @@ impl Capture {
         if self.total > 0 {
             text.push_str(&format!("\n[{}]", self.spill_note(path.as_deref())));
         }
-        self.output(text, path)
+        let mut out = self.output(text, path);
+        if out.status == Status::Completed {
+            out.status = Status::Failed;
+        }
+        out
     }
 }
 
@@ -416,11 +438,7 @@ impl Invocation {
             cap,
             ..Capture::default()
         };
-        let mut code = None;
-        let mut cancelled = false;
-        let mut diagnostic = String::new();
-        let mut incomplete = false;
-        {
+        let (exit, incomplete) = {
             let read = async {
                 let mut buf = [0; 8192];
                 let mut sent = 0;
@@ -444,27 +462,23 @@ impl Invocation {
                 }
             };
             let wait = async {
-                tokio::select! {
+                let exit = tokio::select! {
                     biased;
-                    _ = self.cancel.cancelled() => {
-                        cancelled = true;
-                        diagnostic.push_str("\nCommand cancelled");
-                    }
+                    _ = self.cancel.cancelled() => Exit::Cancelled,
                     status = child.wait() => {
                         let status = status?;
                         group.disarm();
-                        code = status.code().or_else(|| status.signal().map(|s| 128 + s));
-                        return Ok::<_, anyhow::Error>(());
+                        let code = status.code().or_else(|| status.signal().map(|s| 128 + s))
+                            .context("command did not exit normally")?;
+                        return Ok::<_, anyhow::Error>(Exit::Code(code));
                     }
-                    _ = sleep(limit) => {
-                        diagnostic.push_str(&format!("\nCommand timed out after {}s", limit.as_secs_f64()));
-                    }
-                }
+                    _ = sleep(limit) => Exit::TimedOut(limit),
+                };
                 let _ = killpg(pid, Signal::SIGTERM);
                 sleep(SIGTERM_GRACE).await;
                 group.kill(); // SIGKILL the group before reaping its leader.
                 child.wait().await?;
-                Ok(())
+                Ok(exit)
             };
             // Drain even during SIGTERM cleanup. Only bound the drain once the
             // foreground shell has exited: background writers may keep the pipe open.
@@ -472,22 +486,24 @@ impl Invocation {
             tokio::select! {
                 done = &mut read => {
                     done?;
-                    wait.await?;
+                    (wait.await?, false)
                 }
-                status = &mut wait => {
-                    status?;
-                    match timeout(PIPE_DRAIN_TIMEOUT, read).await {
-                        Ok(done) => done?,
-                        Err(_) => incomplete = true,
-                    }
+                outcome = &mut wait => {
+                    let outcome = outcome?;
+                    let incomplete = match timeout(PIPE_DRAIN_TIMEOUT, read).await {
+                        Ok(done) => {
+                            done?;
+                            false
+                        }
+                        Err(_) => true,
+                    };
+                    (outcome, incomplete)
                 }
             }
-        }
+        };
         capture.incomplete = incomplete;
         capture.seconds = start.elapsed().as_secs_f64();
-        capture.code = code;
-        capture.cancelled = cancelled;
-        capture.diagnostic = diagnostic;
+        capture.exit = exit;
         capture.media_dir = Some(media_dir);
         Ok(capture)
     }

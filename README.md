@@ -1,6 +1,8 @@
 # bash-harness
 
-A Linux [ACP v2](https://agentclientprotocol.com/) server for the OpenAI Responses API. An ACP client drives the session over stdio. The model has one tool, `bash`, and decides when to compact its context. There is no REPL.
+A Linux [ACP v2](https://agentclientprotocol.com/) server for the OpenAI Responses API. Your ACP client drives the session over stdio. The model has one tool, `bash`, and decides when to compact its context.
+
+[Run](#run) · [ACP exchange](#acp-exchange) · [Bash](#bash) · [Context and compaction](#context-and-compaction) · [Design](DESIGN.md)
 
 **Use only with trusted clients and projects.** Bash inherits the server user's environment (including credentials), filesystem and network access. There is no sandbox or permission prompt. For isolation, run the whole server in a VM or container.
 
@@ -12,11 +14,11 @@ Build with stable Rust. You need Bash on `PATH` and Linux with `memfd_create` an
 cargo build --release --locked
 ```
 
-Configure your ACP client to launch the absolute path to `target/release/bash-harness`. If the endpoint requires a bearer token, set `OPENAI_API_KEY` in the launch environment, not in the file.
+Set your ACP client's launch command to the absolute path to `target/release/bash-harness`. Set `OPENAI_API_KEY` in the launch environment if the endpoint requires a bearer token. The binary speaks JSON-RPC, not an interactive shell.
 
 ### Configuration
 
-Create `~/.config/bash-harness/config.json` (or `$XDG_CONFIG_HOME/bash-harness/config.json` when `XDG_CONFIG_HOME` is an absolute path). Replace the example IDs and limits with real ones:
+Create `~/.config/bash-harness/config.json`. Replace these example models and limits with your provider's values:
 
 ```json
 {
@@ -27,7 +29,7 @@ Create `~/.config/bash-harness/config.json` (or `$XDG_CONFIG_HOME/bash-harness/c
 }
 ```
 
-To use another file, set `AGENT_CONFIG` to its **absolute path** in the ACP client's launch environment. The harness reads exactly one file at startup. It never searches the project for configuration. A missing file, invalid setting or unknown field (including inside a model) stops startup. Restart the harness to pick up changes.
+The server reads **one file at startup**: `AGENT_CONFIG` (must be absolute), otherwise `$XDG_CONFIG_HOME/bash-harness/config.json` if `XDG_CONFIG_HOME` is absolute, otherwise the path above. It never searches the project. Missing files, invalid settings and unknown fields stop startup. Restart to apply changes.
 
 - `models` is required and must be a nonempty array. Each model needs a unique `id` and a positive `context_window` in tokens. The first model is the default.
 - `efforts` defaults to `["low","medium","high"]`. `default_effort` selects an entry without reordering the list and defaults to the first. Switching models keeps the current effort if supported.
@@ -45,11 +47,11 @@ To use another file, set `AGENT_CONFIG` to its **absolute path** in the ACP clie
 
 ### Timeouts and retries
 
-The request deadline covers connection setup, upload, waiting for headers and reading the entire response. Incoming data, including SSE heartbeats, resets the read timeout but never extends the request deadline. Raise or disable the read timeout if your provider routinely goes quiet during reasoning. Each attempt gets fresh timers. Backoff and Bash commands do not count toward them.
+Each attempt has two timers. The request deadline covers connection, upload and the entire response. The read timeout resets on incoming data, including SSE heartbeats. Raise or disable it if the provider goes quiet during reasoning. Neither timer includes Bash or retry delays.
 
-Timeouts, disconnects and other transport failures are retryable even after the provider has streamed partial output. HTTP 408, 409, 429 and 5xx are also retryable. Retries discard the failed attempt’s output, reuse the same request body and never rerun Bash. A provider may still bill for a disconnected attempt.
+Timeouts, disconnects and HTTP 408, 409, 429 or 5xx can trigger retries even after streaming starts. The harness retracts provisional output and resends the same request body. It never reruns Bash. A provider may still bill for a disconnected attempt.
 
-The first retry waits 1 second. The backoff ceiling doubles up to 60 seconds. Each wait is randomized between half the current ceiling and the ceiling, with a 1-second minimum. A provider's `Retry-After` (seconds or HTTP date) overrides backoff, subject to the same minimum. A request to wait longer than 60 seconds fails the turn rather than retrying early. The client gets a `notice` before each retry. `session/cancel` interrupts the wait.
+Retries start at 1 second. The ceiling doubles to 60 seconds, with a random delay between half the ceiling and the ceiling (minimum 1 second). `Retry-After` in seconds or HTTP date overrides this delay. A wait above 60 seconds ends the turn rather than retrying early. Each retry sends a `notice`; `session/cancel` interrupts the wait.
 
 ## ACP exchange
 
@@ -64,21 +66,15 @@ Stdin and stdout carry newline-delimited JSON-RPC 2.0 using the ACP v2 preview i
 
 Keep stdin open. A prompt returns a `messageId` without waiting for generation. Retry with the same `idempotencyKey` to avoid duplicate submissions. Read `session/update` notifications through the idle `state_update`.
 
-Assistant text, refusals and reasoning stream as chunks. Append them by `messageId`; `agent_message` and `agent_thought` snapshots replace the accumulated content. Within each response, consecutive reasoning items appear as one thought with blank lines between summaries. An assistant message or tool call ends the group.
+### Rendering updates
 
-A `pending` tool call can show a partial JSON **string** in `rawInput` before the complete arguments replace it. Only a saved response can start a command. On cancellation, failure or retry, the harness clears provisional messages with empty snapshots and marks abandoned tools `cancelled`.
+| Preview | How to apply it | Final snapshot |
+| --- | --- | --- |
+| `agent_message_chunk`, `agent_thought_chunk` | Append by `messageId`. | `agent_message` or `agent_thought` replaces all chunks. Consecutive reasoning items form one thought, with blank lines between summaries. |
+| `tool_call_update` | Replace `rawInput` by `toolCallId`. While `pending` it may be a partial JSON **string**. | Complete arguments replace the string. Only a saved response can start a command. `rawOutput` includes `output` and, when available, `exitCode`. |
+| `terminal_output_chunk` | Base64-decode and append bytes by `terminalId`. | Decode `terminal_update.output.data` and **replace** the preview. |
 
-Append base64-decoded `terminal_output_chunk` bytes by `terminalId`. At command completion, `terminal_update.output.data` **replaces** the preview with the final base64-encoded result. Replay sends the snapshots without the provisional chunks.
-
-### Session settings
-
-Change `model` or `effort` with `session/set_config_option` while idle, including between turns. Reasserting the current value is harmless even during a turn. A switch keeps the conversation, tool results, handoffs and original guidance.
-
-If the new model cannot accept a saved attachment, it receives a text placeholder instead, for example `[image/png, 12345 bytes: /path/to/file.png] (media omitted: unsupported by current model)`. The path lets the model work with the file through Bash. This applies to saved and queued prompts, tool results and handoffs. ACP replay keeps the original attachments. Switching back restores any that are still in active context.
-
-After either setting changes, the harness stops sending earlier reasoning to the provider, even if you switch back. ACP replay still shows the earlier thoughts. The next prompt uses the selected model's context window and starts with `last_ctx=0` until a new measurement arrives. Switching to a smaller window does not automatically shorten the conversation.
-
-The harness snapshots the window and input types at the first prompt and on each change. Restarting with a larger catalog entry does not silently expand a saved selection. `max_output_tokens` remains adjustable. If the saved selection is unavailable, replay still works but generation fails rather than silently switching models. If a queued request cannot be prepared, the queue pauses with a `notice`. Changing the model or effort retries the queue. You can also restore the configuration or missing attachment and resume, or fork to continue without the queue.
+On cancellation, failure or retry, empty snapshots clear provisional messages and abandoned tools become `cancelled`. Replay sends snapshots without provisional chunks.
 
 ### Session operations
 
@@ -89,16 +85,27 @@ Only one session is active. While a turn runs, further prompts queue on disk in 
 | `session/cancel` | Notification. Stop the foreground turn and start the next queued prompt. |
 | `tool_call/cancel`, `terminal/cancel` | Requests. Stop just the matching command and let the model continue. |
 | `session/close` | Cancel the turn and leave queued prompts for resume. |
-| `session/resume` | Send `sessionId` and the saved `cwd`. Include `"replayFrom":{"type":"start"}` for full history through `replay_complete`; omit for no replay. Current title (if set) and context usage, then `state_update`, precede the response. |
+| `session/resume` | Send `sessionId` and the saved `cwd`. Include `"replayFrom":{"type":"start"}` for full history through `replay_complete`; omit for no replay. After replay, expect any recovery notices, the current title (if set), context usage and `state_update` before the response. |
 | `session/fork` | Send `sessionId` and `cwd` (which may differ). Copy through the end or up to a `cursorId`, keeping the current settings, with fresh scratch and no queue. |
 | `session/rewind` | Permanently cut the transcript at `cursorId`. Requires an empty queue. Keep the session ID, title, settings, cwd and scratch. **Workspace files are not rolled back.** |
 | `session/list`, `session/set_title`, `session/delete` | Manage saved sessions. Delete removes the ledger and scratch, not shared media or spill logs. |
 
 A cursor points **before** a user message. Advertise `capabilities.session.cursors: {}` for forkable `cursor_update` positions or `rewind: {}` as above for both operations. Compaction expires cursors in replaced history.
 
+### Changing model or effort
+
+Use `session/set_config_option` while idle. Reasserting the current value is harmless even during a turn. A real change keeps the conversation, tool results, handoffs and guidance, with two differences:
+
+- Earlier reasoning stays in ACP replay but is never sent to the provider again, even if you switch back. `last_ctx` resets until the next measurement. A smaller window does not shorten the conversation automatically.
+- Unsupported saved attachments in prompts, the queue, results and handoffs become text for the model, e.g. `[image/png, 12345 bytes: /path/to/file.png] (media omitted: unsupported by current model)`. Bash can still use the path. ACP keeps the originals, and switching back restores attachments still in context.
+
+The window and input types are saved at the first prompt and on each switch. Restarting with a larger catalog entry does not expand them. `max_output_tokens` remains adjustable. If the saved selection is unavailable, replay still works but generation fails rather than silently switching models.
+
+**Paused queue?** If a request cannot be prepared, a `notice` explains why. Restore the missing configuration or attachment and resume, change the selection to retry, or fork to continue without the queue.
+
 ### Session guidance
 
-`session/new` snapshots global `$XDG_CONFIG_HOME/bash-harness/AGENTS.md` (default `~/.config/bash-harness/AGENTS.md`), then `AGENTS.md` directly in the working directory. Project guidance takes precedence. There is no Git, parent-directory or skills discovery. Reference additional files for the model to read through Bash.
+`session/new` snapshots global `$XDG_CONFIG_HOME/bash-harness/AGENTS.md` (default `~/.config/bash-harness/AGENTS.md`), then `AGENTS.md` directly in the working directory. Project guidance takes precedence. There is no parent-directory search. `AGENT_CONFIG` does not relocate global guidance.
 
 Missing files are skipped. Files must be regular UTF-8 files totaling at most 64 KiB. Project symlinks must resolve inside the working directory. Resume, rewind and fork reuse the snapshot, even if a fork changes directories.
 
@@ -118,11 +125,11 @@ Guidance appears only in the model's copy of step 1's user message, before the p
 
 **Output:** `max_inline_bytes` limits combined stdout and stderr in raw bytes (default 32 KiB, maximum 32 MiB). Higher values are rejected before Bash runs. The terminal can preview a prefix within this budget, in batches of up to 32 KiB about every 100 ms. Short commands may finish before the first batch. `0` hides the preview, not diagnostics or the log path. Compaction calls never stream provisional output.
 
-At completion the model and terminal get the same rendered result. Above the budget they see the head, tail, byte counts and a private log path. The final text escapes NUL and replaces invalid UTF-8. Logs contain at most the first 32 MiB of raw bytes and are marked partial after timeout, cancellation, incomplete pipe reads or log truncation. A failed log write is reported without stopping the command.
+For ordinary calls, the model and terminal see the same command output and exit annotation. Above the budget they see the head, tail, byte counts and a private log path. The final text escapes NUL and replaces invalid UTF-8. Logs contain at most the first 32 MiB of raw bytes and are marked partial after timeout, cancellation, incomplete pipe reads or log truncation. A failed log write is reported without stopping the command.
 
 ### Reading history
 
-`$AGENT_SESSION` is an inherited file descriptor path, not the on-disk ledger. Read it directly inside the call. Do not resolve it with `realpath` or pass the path alone to a process that closes inherited descriptors (such as Python `subprocess` by default). Line N is step N. Each command starts at offset zero. The harness appends completed steps before the next batch, so background readers can see later history and should ignore a partial final line. The file is not sealed; do not modify it. For example:
+Read `$AGENT_SESSION` directly inside the call. **Line N is step N.** The path names an inherited read-only file descriptor, not the on-disk ledger. Do not resolve it with `realpath` or pass just the path to a process that closes inherited descriptors (like Python `subprocess` by default).
 
 ```sh
 sed -n '42p' "$AGENT_SESSION"
@@ -135,6 +142,8 @@ jq -r '.calls[]? | .command' "$AGENT_SESSION"
 {"step":2,"turn":1,"role":"assistant","input_tokens":1250,"calls":[{"command":"cargo test","status":"completed","exit":0,"seconds":1.2,"output":"ok\n"}]}
 {"step":3,"turn":1,"role":"assistant","input_tokens":1380,"text":"The tests passed.","stop_reason":"end_turn"}
 ```
+
+Each command starts at offset zero. Background readers can see later appends and should ignore a partial last line. The file is not sealed; do not modify it.
 
 On assistant steps, `input_tokens` measures the entire input **before** that response, excluding the response and its tool results. If the provider omits the count, the field is absent rather than carried forward from an earlier step.
 
@@ -152,26 +161,26 @@ Put files directly in `$AGENT_MEDIA`, not in subdirectories. Each attachment is 
 | `audio` | WAV, MP3 | File signature and size. |
 | `video` | MP4, WebM | File signature and size. Requires client and provider support for `input_video` with `video_url`. |
 
-### Context and compaction
+## Context and compaction
 
 A user prompt is one step. A model response with all its tool results is another. After each step the model receives a separate `user` message, for example `[step=1 | last_ctx=0/200000 (0%)]`. The final response's meter appears on the next request. `last_ctx` is the latest `usage.input_tokens` reported since the last settings change, not an estimate: it excludes that response and subsequent tool results. Past meters keep their original values. ACP `usage_update` reports the current window as `size` and clears `used` with `null` when no applicable measurement exists.
 
 The model is instructed to compact at natural boundaries and before continuing at 80% or higher. The harness does not enforce that threshold or summarize automatically. A handoff still shows the **pre-compaction** measurement; the next reported count reflects the cut.
 
-To compact, print a handoff and name the last completed active step to **keep**. After a prompt at step 1 and an exploratory batch at step 2:
+To compact, print a handoff and name the last completed active step to **keep**. For example, suppose step 1 was the user's request and step 2 was an exploratory batch. At step 3 the model can call `bash` with:
 
 ```json
-{"command":"cat \"$AGENT_SCRATCH/handoff.txt\"","compact_after":1,"max_inline_bytes":65536}
+{"command":"echo 'Tests pass except the parser case. Next: inspect src/parser.rs.'","compact_after":1}
 ```
 
-This keeps the prompt and replaces the exploration with combined output and any media. Use `2` to keep the batch as well, or `0` to replace all active history, including the request. Invalid boundaries are rejected before Bash runs.
+The next request contains step 1 and the handoff from step 3 (combined output and any media). Step 2 remains in ACP replay and Bash history. Use `2` to keep it in context as well, or `0` to replace all active history, including the user request. Invalid boundaries are rejected before Bash runs.
 
 - **Success** requires exit 0, complete output within the inline budget and at least 10% estimated context headroom. The check is local. Success skips remaining calls in the batch.
-- **Failure** preserves history and reports the reason without previewing output or media. If there was output, the tool tries to save a private raw log with the same 32 MiB cap. Inspect or edit the log, or `cat` a complete log with a larger inline budget to retry.
+- **Failure** preserves history and reports the reason without previewing output or media. A rejected handoff counts as a failed tool call even if Bash exited `0`; `exitCode` still reports the actual process exit. If there was output, the tool tries to save a private raw log with the same 32 MiB cap. Inspect or edit the log, or `cat` a complete log with a larger inline budget to retry.
 
 ## Development
 
-See [Design](DESIGN.md) for the turn loop, storage and recovery invariants. Tests use real Bash processes, disposable state directories and local mock endpoints. No provider credentials are needed.
+See [Design](DESIGN.md) for the turn loop, storage and recovery invariants. Session storage is internal and can change between builds; use a separate `state_dir` when testing. Tests use real Bash processes, disposable state directories and local mock endpoints. No provider credentials are needed.
 
 ```sh
 cargo fmt --check

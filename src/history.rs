@@ -34,24 +34,21 @@ impl Transcript {
             *self = Self::new()?;
         }
         let mut writer = BufWriter::new(&self.file);
-        while self.next < records.len() {
-            let (Record::Prompt { step, turn, .. } | Record::Response { step, turn, .. }) =
-                &records[self.next]
-            else {
-                self.next += 1;
-                continue;
-            };
-            if *step == current {
-                break;
-            }
-            let start = self.next;
-            while self.next < records.len() && records[self.next].step().is_none_or(|n| n == *step)
+        // A prompt or response starts a step. Every record before the next
+        // one belongs to it or, like queue and title records, is ignored.
+        let starts_step =
+            |record: &Record| matches!(record, Record::Prompt { .. } | Record::Response { .. });
+        for group in records[self.next..].chunk_by(|_, next| !starts_step(next)) {
+            if let Record::Prompt { step, turn, .. } | Record::Response { step, turn, .. } =
+                &group[0]
             {
-                self.next += 1;
+                if *step == current {
+                    break;
+                }
+                serde_json::to_writer(&mut writer, &render(*step, *turn, group, root)?)?;
+                writer.write_all(b"\n")?;
             }
-            let line = render(*step, *turn, &records[start..self.next], root)?;
-            serde_json::to_writer(&mut writer, &line)?;
-            writer.write_all(b"\n")?;
+            self.next += group.len();
         }
         writer.flush()?;
         // Reopening (not dup) gives each invocation a read-only fd at offset 0.

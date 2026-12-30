@@ -1,15 +1,15 @@
 use crate::{
     config::Settings,
-    id,
+    id, input,
     ledger::{Record, Submission},
-    media, responses,
+    media,
     turn::{SharedLog, Worker},
     wire::Events,
 };
 use acp::v2;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::rc::Rc;
+use std::{path::Path, rc::Rc};
 
 pub struct Session {
     pub log: SharedLog,
@@ -19,6 +19,25 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn options(&self) -> Value {
+        json!({"configOptions":self.settings.options(self.log.borrow().config())})
+    }
+
+    pub fn resume(&mut self, cwd: &Path, replay: bool) -> Result<()> {
+        ensure!(
+            cwd == self.log.borrow().meta().cwd,
+            "resume cwd must match saved session"
+        );
+        self.events
+            .resume(&self.settings, &mut self.log.borrow_mut(), replay)?;
+        self.dequeue();
+        if self.worker.is_none() {
+            self.events
+                .update(json!({"sessionUpdate":"state_update","state":"idle"}));
+        }
+        Ok(())
+    }
+
     pub fn prompt(&mut self, p: &Value) -> Result<Value> {
         let key: Option<v2::IdempotencyKey> =
             serde::Deserialize::deserialize(&p["idempotencyKey"])?;
@@ -94,7 +113,7 @@ impl Session {
         let mid = prompt.message_id.clone();
         let cursor = prompt.cursor_id.clone();
         let user = log.user_record(prompt);
-        let request = responses::request(&self.settings, &log, Some(&user))?;
+        let request = input::request(&self.settings, &log, Some(&user))?;
         log.append(user)?;
         self.events
             .update(json!({"sessionUpdate":"state_update","state":"running"}));
@@ -124,7 +143,7 @@ impl Session {
             // An explicit selection can repair a queue paused by a catalog change.
             self.dequeue();
         }
-        Ok(json!({"configOptions":self.settings.options(self.log.borrow().config())}))
+        Ok(self.options())
     }
 
     pub fn rewind(&self, cursor: &str) -> Result<()> {
