@@ -151,6 +151,7 @@ fn model_selection_uses_catalog_defaults_and_switches_only_between_turns() {
     assert!(body.get("max_output_tokens").is_none());
     let instructions = body["instructions"].as_str().unwrap();
     assert!(instructions.starts_with("You are running as second in bash-harness on "));
+    assert!(!instructions.contains("AGENT_MEDIA"));
     let batch = h.end();
     assert_eq!(batch["input"][2], thought);
     fs::write(guidance, "changed guidance").unwrap();
@@ -174,7 +175,9 @@ fn model_selection_uses_catalog_defaults_and_switches_only_between_turns() {
     assert_eq!(fresh["max_output_tokens"], 8192);
     let instructions = fresh["instructions"].as_str().unwrap();
     assert!(instructions.starts_with("You are running as first in bash-harness on "));
-    assert!(instructions.ends_with("Supported inputs: text, image"));
+    assert!(instructions.contains(
+        r#"- "$AGENT_MEDIA": Copy media files here to inspect them (supported: image)."#
+    ));
     let input = fresh["input"].as_array().unwrap();
     assert!(
         input[0]["content"][0]["text"]
@@ -458,7 +461,7 @@ fn runtime_capabilities_freeze_at_first_acceptance_but_output_cap_is_tunable() {
     h.prompt("first");
     let first = h.end();
     let instructions = first["instructions"].as_str().unwrap();
-    assert!(instructions.ends_with("Supported inputs: text"));
+    assert!(!instructions.contains("AGENT_MEDIA"));
     drop(h);
 
     let expanded = json!([{"id":"vision","context_window":24000,"modalities":["image"],"max_output_tokens":1234}]);

@@ -18,12 +18,11 @@ use std::{
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
 use tokio_util::io::StreamReader;
 
-const INSTRUCTIONS: &str = r#"Environment:
+const ENV_INSTRUCTIONS: &str = r#"Environment:
 - "$AGENT_SESSION": Read-only JSONL history of prior steps (including compacted ones), one step per line.
-- "$AGENT_SCRATCH": Persistent session directory for temporary files and scripts.
-- "$AGENT_MEDIA": Copy supported media files here to inspect them.
+- "$AGENT_SCRATCH": Persistent session directory for temporary files and scripts."#;
 
-Each user prompt is a step; each model response with its tool results is another, followed by [step=… | last_ctx=…]. last_ctx is the latest reported input token count (0 until measured after a model or effort change). It excludes the response that reported it, its tool outputs, later prompts and any subsequent compaction.
+const STEP_INSTRUCTIONS: &str = r#"Each user prompt is a step; each model response with its tool results is another, followed by [step=… | last_ctx=…]. last_ctx is the latest reported input token count (0 until measured after a model or effort change). It excludes the response that reported it, its tool outputs, later prompts and any subsequent compaction.
 
 Consider compacting at natural task boundaries to keep your context lean and focused. If last_ctx is 80% or higher, you must compact before continuing (unless you just compacted)."#;
 
@@ -77,13 +76,17 @@ pub fn step_footer(config: &Config, step: u64, tokens: Option<usize>) -> String 
 }
 
 pub fn instructions(config: &Config) -> String {
-    let inputs = std::iter::once("text")
-        .chain(config.modalities.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(", ");
     let os = os_name();
+    let media = if config.modalities.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n- \"$AGENT_MEDIA\": Copy media files here to inspect them (supported: {}).",
+            config.modalities.join(", ")
+        )
+    };
     format!(
-        "You are running as {} in bash-harness on {os} with no sandbox.\n\n{INSTRUCTIONS}\n\nSupported inputs: {inputs}",
+        "You are running as {} in bash-harness on {os} with no sandbox.\n\n{ENV_INSTRUCTIONS}{media}\n\n{STEP_INSTRUCTIONS}",
         config.model
     )
 }
@@ -826,5 +829,25 @@ mod tests {
         assert_eq!(parse_pretty_name("NAME=Linux\n"), None);
         assert_eq!(parse_pretty_name("PRETTY_NAME=\"   \""), None);
         assert_eq!(parse_pretty_name("PRETTY_NAME=\"bad\x07name\""), None);
+    }
+
+    #[test]
+    fn instructions_embed_supported_modalities_in_agent_media_bullet() {
+        let config = |modalities: &[&str]| Config {
+            model: "test-model".into(),
+            effort: "medium".into(),
+            context_window: 10_000,
+            modalities: modalities.iter().map(|&s| s.into()).collect(),
+        };
+
+        let text_only = instructions(&config(&[]));
+        assert!(!text_only.contains("AGENT_MEDIA"));
+        assert!(!text_only.contains("Supported inputs:"));
+
+        let multi = instructions(&config(&["image", "audio"]));
+        assert!(multi.contains(
+            r#"- "$AGENT_MEDIA": Copy media files here to inspect them (supported: image, audio)."#
+        ));
+        assert!(!multi.contains("Supported inputs:"));
     }
 }
