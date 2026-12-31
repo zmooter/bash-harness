@@ -16,6 +16,8 @@ cargo build --release --locked
 
 Set your ACP client's launch command to the absolute path to `target/release/bash-harness`. Set `OPENAI_API_KEY` in the launch environment if the endpoint requires a bearer token. The binary speaks JSON-RPC, not an interactive shell.
 
+For T3 Code, see the [optional client patches](patches/t3-code/README.md). They are not part of the default build.
+
 ### Configuration
 
 Create `~/.config/bash-harness/config.json`. Replace these example models and limits with your provider's values:
@@ -70,7 +72,7 @@ A prompt returns a `messageId` when inserted into the conversation, **not** when
 
 Retry a submission with the same `idempotencyKey` and a fresh request ID. While held, all retries share its eventual outcome. Inserted keys are scoped to the session and survive restart as long as the message is retained. Rewinding removes the message, but retries still return its original ID until close or disconnect. Use a **new key** for an edit. Forks do not inherit submission keys.
 
-No native MCP transports are advertised. Omit `mcpServers` or send `[]`. One deliberate exception: T3 Code sends a stdio list containing `t3-code` even without an advertised transport. When the bridge command matches `T3_ACP_MCP_NODE` in the launch environment, the harness ignores that list, never launches its entries, and leaves T3's separately supplied Bash bridge available.
+The harness has no native MCP transports. Omit `mcpServers` or send `[]`. New, resume and fork requests with a nonempty server list return `-32602`.
 
 ### Rendering updates
 

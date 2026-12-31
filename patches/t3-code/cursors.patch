@@ -1,0 +1,240 @@
+diff --git a/src/main.rs b/src/main.rs
+index b619069..ade6afa 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -31,7 +31,7 @@ use tokio::{
+     sync::mpsc,
+ };
+ use turn::SharedLog;
+-use wire::send;
++use wire::{Cursors, send};
+
+ fn id() -> String {
+     uuid::Uuid::new_v4().to_string()
+@@ -48,7 +48,7 @@ enum Phase {
+ struct Server {
+     settings: Rc<Settings>,
+     phase: Phase,
+-    rewind: bool,
++    cursors: Cursors,
+     sessions: HashMap<String, Session>,
+ }
+
+@@ -112,7 +112,7 @@ impl Server {
+                 return session.resume(&cwd, replay);
+             }
+             let log = Ledger::open(&self.settings, sid)?;
+-            let mut session = Session::new(self.settings.clone(), log, self.rewind);
++            let mut session = Session::new(self.settings.clone(), log, self.cursors);
+             let result = session.resume(&cwd, replay)?;
+             self.sessions.insert(sid.to_owned(), session);
+             return Ok(result);
+@@ -125,7 +125,7 @@ impl Server {
+             Ledger::create(&self.settings, cwd)?
+         };
+         let sid = log.id.clone();
+-        let session = Session::new(self.settings.clone(), log, self.rewind);
++        let session = Session::new(self.settings.clone(), log, self.cursors);
+         session.events.notices(&mut session.log.borrow_mut());
+         let mut result = session.options();
+         result["sessionId"] = sid.clone().into();
+@@ -183,8 +183,14 @@ impl Server {
+             ensure!(p["info"].is_object(), "expected client info");
+             let _: v2::Implementation = serde::Deserialize::deserialize(&p["info"])?;
+         }
+-        let session = &p["capabilities"]["session"];
+-        self.rewind = session["rewind"].is_object();
++        self.cursors = if p["capabilities"]["session"]["rewind"].is_object() {
++            Cursors::ForkAndRewind
++        } else if p["info"]["name"] == "t3-code" {
++            // T3 Code without native history support renders each cursor as a tool call.
++            Cursors::Hidden
++        } else {
++            Cursors::Fork
++        };
+         self.phase = Phase::Initialized;
+         let mut prompt = json!({});
+         for model in &self.settings.models {
+@@ -346,7 +352,7 @@ async fn main() -> Result<()> {
+     let mut server = Server {
+         settings: Rc::new(Settings::load()?),
+         phase: Phase::New,
+-        rewind: false,
++        cursors: Cursors::Hidden,
+         sessions: HashMap::new(),
+     };
+     shell::check_support()?;
+diff --git a/src/responses.rs b/src/responses.rs
+index 4f773e1..6c05b14 100644
+--- a/src/responses.rs
++++ b/src/responses.rs
+@@ -488,7 +488,7 @@ mod tests {
+     use super::*;
+
+     fn test_stream() -> Stream {
+-        Stream::new(&Events::new("test".into(), false))
++        Stream::new(&Events::new("test".into(), crate::wire::Cursors::Fork))
+     }
+
+     fn feed(event: Value) -> Result<Response> {
+diff --git a/src/session.rs b/src/session.rs
+index b10b138..20135f7 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -4,7 +4,7 @@ use crate::{
+     ledger::{Ledger, Record, Submission},
+     media,
+     turn::{SharedLog, Worker},
+-    wire::Events,
++    wire::{Cursors, Events},
+ };
+ use acp::v2;
+ use anyhow::{Context, Result, bail, ensure};
+@@ -21,9 +21,9 @@ pub struct Session {
+ }
+
+ impl Session {
+-    pub fn new(settings: Rc<Settings>, log: Ledger, rewind: bool) -> Self {
++    pub fn new(settings: Rc<Settings>, log: Ledger, cursors: Cursors) -> Self {
+         Self {
+-            events: Events::new(log.id.clone(), rewind),
++            events: Events::new(log.id.clone(), cursors),
+             settings,
+             log: Rc::new(RefCell::new(log)),
+             worker: None,
+@@ -233,7 +233,7 @@ impl Session {
+
+     pub async fn rewind(&mut self, cursor: &str) -> Result<()> {
+         ensure!(
+-            self.events.rewind,
++            self.events.cursors == Cursors::ForkAndRewind,
+             "client did not advertise rewind support"
+         );
+         // Validate first. Cancellation can append records but cannot move the cut.
+diff --git a/src/turn.rs b/src/turn.rs
+index 1cd48c0..26a151d 100644
+--- a/src/turn.rs
++++ b/src/turn.rs
+@@ -4,7 +4,7 @@ use crate::{
+     ledger::{CommandResult, Handoff, Ledger, Record, ResponseItem, input_tokens},
+     responses,
+     shell::{BashArgs, Capture, Invocation, Output},
+-    wire::{Events, compacted},
++    wire::{Cursors, Events, compacted},
+ };
+ use acp::v2;
+ use anyhow::{Context, Result};
+@@ -223,7 +223,9 @@ impl Turn {
+
+     fn commit(&self, handoff: Handoff) -> Result<()> {
+         let mut log = self.log.borrow_mut();
+-        let expired: Vec<_> = {
++        let expired: Vec<_> = if self.events.cursors == Cursors::Hidden {
++            Vec::new()
++        } else {
+             let keep = log.through(handoff.compact_after).len();
+             log.cursors_from(keep).map(|(_, c)| c.to_owned()).collect()
+         };
+diff --git a/src/wire.rs b/src/wire.rs
+index d44c85d..9a7d284 100644
+--- a/src/wire.rs
++++ b/src/wire.rs
+@@ -30,9 +30,16 @@ pub fn send(msg: Value) {
+     }
+ }
+
++#[derive(Clone, Copy, PartialEq)]
++pub enum Cursors {
++    Hidden,
++    Fork,
++    ForkAndRewind,
++}
++
+ pub struct Events {
+     sid: String,
+-    pub rewind: bool,
++    pub cursors: Cursors,
+     pub drafts: RefCell<Drafts>,
+     terminal: RefCell<Option<Terminal>>,
+ }
+@@ -45,10 +52,10 @@ struct Terminal {
+ }
+
+ impl Events {
+-    pub fn new(sid: String, rewind: bool) -> Rc<Self> {
++    pub fn new(sid: String, cursors: Cursors) -> Rc<Self> {
+         Rc::new(Self {
+             sid,
+-            rewind,
++            cursors,
+             drafts: RefCell::default(),
+             terminal: RefCell::default(),
+         })
+@@ -121,10 +128,11 @@ impl Events {
+         message["content"] = Value::Array(content);
+         self.update(message);
+         if let Some(cursor_id) = cursor {
+-            let mut caps = json!({"fork":{}});
+-            if self.rewind {
+-                caps["rewind"] = json!({});
+-            }
++            let caps = match self.cursors {
++                Cursors::Hidden => return,
++                Cursors::Fork => json!({"fork":{}}),
++                Cursors::ForkAndRewind => json!({"fork":{},"rewind":{}}),
++            };
+             self.update(json!({
+                 "sessionUpdate": "cursor_update", "cursorId": cursor_id, "capabilities": caps,
+                 "anchor": {"type":"user_message", "messageId":message_id, "position":"before"}
+diff --git a/tests/harness/session.rs b/tests/harness/session.rs
+index 3bfa403..e673311 100644
+--- a/tests/harness/session.rs
++++ b/tests/harness/session.rs
+@@ -200,6 +200,47 @@ fn audio_and_video_round_trip_with_distinct_provider_encodings() {
+     assert_eq!(h.updates[0]["content"], prompt);
+ }
+
++#[test]
++fn t3_only_receives_cursor_updates_when_it_advertises_rewind() {
++    let root = tempdir().unwrap();
++    let mut init = json!({
++        "protocolVersion":2,"info":{"name":"t3-code","version":"0.0.0"},
++        "capabilities":{"session":{"promptSuggestions":{}}}
++    });
++    let mut h = Harness::spawn(root.path(), json!({}), &[]);
++    h.rpc("initialize", init.clone());
++    h.rpc("session/new", json!({"cwd":root.path()}));
++    let first = h.prompt("first");
++    h.end();
++    h.prompt("second");
++    h.respond(&[compact("cut", "echo handoff", 1)]);
++    h.end();
++    assert!(
++        h.updates
++            .iter()
++            .any(|u| u["sessionUpdate"] == "compaction_update" && u["status"] == "completed")
++    );
++    let is_cursor = |u: &Value| u["sessionUpdate"] == "cursor_update";
++    assert!(!h.updates.iter().any(is_cursor));
++    h.replay();
++    assert!(!h.updates.iter().any(is_cursor));
++    let sid = h.sid.clone();
++    h.rpc("session/fork", json!({}));
++    drop(h);
++
++    // The same history remains usable by T3 Code with native fork/rewind.
++    let mut h = Harness::spawn(root.path(), json!({}), &[]);
++    init["capabilities"]["session"]["rewind"] = json!({});
++    h.rpc("initialize", init);
++    h.rpc(
++        "session/resume",
++        json!({"sessionId":sid,"replayFrom":{"type":"start"}}),
++    );
++    let cursor = h.updates.iter().find(|u| is_cursor(u)).unwrap();
++    assert_eq!(cursor["anchor"]["messageId"], first);
++    assert_eq!(cursor["capabilities"], json!({"fork":{},"rewind":{}}));
++}
++
+ #[test]
+ fn fork_cursors_need_no_capability_and_rewind_is_opt_in() {
+     let dir = tempdir().unwrap();

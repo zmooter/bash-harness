@@ -1,0 +1,104 @@
+diff --git a/src/main.rs b/src/main.rs
+index b619069..d4e2234 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -19,7 +19,7 @@ use serde_json::{Value, json};
+ use session::Session;
+ use std::{
+     cell::RefCell,
+-    collections::HashMap,
++    collections::{HashMap, HashSet},
+     future::poll_fn,
+     io::{self, BufRead},
+     path::PathBuf,
+@@ -67,6 +67,33 @@ fn directory(p: &Value) -> Result<PathBuf> {
+     Ok(cwd)
+ }
+
++// No native MCP transports. T3 Code still sends a stdio bridge even when
++// session.mcp is absent. Its tools are invoked separately through Bash.
++fn check_mcp(servers: &Value) -> Result<()> {
++    if servers.is_null() {
++        return Ok(());
++    }
++    let servers = servers.as_array().context("expected mcpServers array")?;
++    let mut names = HashSet::new();
++    let mut t3_bridge = false;
++    for server in servers {
++        ensure!(server["type"] == "stdio", "unsupported MCP transport");
++        let server: v2::McpServerStdio =
++            serde::Deserialize::deserialize(server).map_err(|_| v2::Error::invalid_params())?;
++        if server.name == "t3-code" {
++            t3_bridge =
++                std::env::var_os("T3_ACP_MCP_NODE").is_some_and(|node| server.command.0 == node);
++        }
++        ensure!(names.insert(server.name), "duplicate MCP server name");
++        ensure!(server.command.0.is_absolute(), "unsupported MCP server");
++    }
++    ensure!(
++        servers.is_empty() || t3_bridge,
++        "MCP servers are not supported"
++    );
++    Ok(())
++}
++
+ impl Server {
+     fn active(&mut self, p: &Value) -> Result<&mut Session> {
+         let sid = string(p, "sessionId")?;
+@@ -94,10 +121,7 @@ impl Server {
+                 && p["systemPrompt"].is_null(),
+             "unsupported session options"
+         );
+-        ensure!(
+-            p["mcpServers"].is_null() || p["mcpServers"].as_array().is_some_and(Vec::is_empty),
+-            "MCP servers are not supported"
+-        );
++        check_mcp(&p["mcpServers"])?;
+         let cwd = directory(p)?;
+         if method == "session/resume" {
+             let replay = !p["replayFrom"].is_null();
+diff --git a/tests/harness/session.rs b/tests/harness/session.rs
+index 3bfa403..55a05b7 100644
+--- a/tests/harness/session.rs
++++ b/tests/harness/session.rs
+@@ -1,5 +1,40 @@
+ use super::*;
+
++#[test]
++fn session_opens_ignore_t3s_stdio_bridge_only() {
++    let root = tempdir().unwrap();
++    let mut h = Harness::spawn(
++        root.path(),
++        json!({}),
++        &[("T3_ACP_MCP_NODE", "/client/node")],
++    );
++    let init = h.initialize(json!({}));
++    assert!(init.capabilities.session.unwrap().mcp.is_none());
++    // T3 Code supplies servers even when the agent does not advertise MCP.
++    let params = json!({"cwd":root.path(), "mcpServers":[{
++        "type":"stdio", "name":"t3-code", "command":"/client/node", "args":[], "env":[]
++    }]});
++    for servers in [
++        json!(true),
++        json!([{"type":"stdio","name":"other","command":"/bin/true"}]),
++        json!([{"type":"sse","name":"t3-code"}]),
++        json!([{"type":"stdio","name":"t3-code","command":"/other/node"}]),
++        json!([params["mcpServers"][0], params["mcpServers"][0]]),
++    ] {
++        assert_eq!(
++            h.raw(
++                "session/new",
++                json!({"cwd":root.path(),"mcpServers":servers})
++            )["error"]["code"],
++            -32602
++        );
++    }
++    h.rpc("session/new", params.clone());
++    h.rpc("session/close", json!({}));
++    h.rpc("session/resume", params.clone());
++    h.rpc("session/fork", params);
++}
++
+ #[test]
+ fn session_opens_reject_unsupported_mcp_servers() {
+     let root = tempdir().unwrap();

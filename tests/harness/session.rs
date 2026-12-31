@@ -1,38 +1,22 @@
 use super::*;
 
 #[test]
-fn session_opens_ignore_t3s_stdio_bridge_only() {
+fn session_opens_reject_unsupported_mcp_servers() {
     let root = tempdir().unwrap();
-    let mut h = Harness::spawn(
-        root.path(),
-        json!({}),
-        &[("T3_ACP_MCP_NODE", "/client/node")],
-    );
+    let mut h = Harness::spawn(root.path(), json!({}), &[]);
     let init = h.initialize(json!({}));
     assert!(init.capabilities.session.unwrap().mcp.is_none());
-    // T3 Code supplies servers even when the agent does not advertise MCP.
-    let params = json!({"cwd":root.path(), "mcpServers":[{
-        "type":"stdio", "name":"t3-code", "command":"/client/node", "args":[], "env":[]
-    }]});
-    for servers in [
-        json!(true),
-        json!([{"type":"stdio","name":"other","command":"/bin/true"}]),
-        json!([{"type":"sse","name":"t3-code"}]),
-        json!([{"type":"stdio","name":"t3-code","command":"/other/node"}]),
-        json!([params["mcpServers"][0], params["mcpServers"][0]]),
-    ] {
-        assert_eq!(
-            h.raw(
-                "session/new",
-                json!({"cwd":root.path(),"mcpServers":servers})
-            )["error"]["code"],
-            -32602
-        );
+    h.rpc("session/new", json!({"cwd":root.path(),"mcpServers":[]}));
+    for method in ["session/new", "session/resume", "session/fork"] {
+        for servers in [
+            json!(true),
+            json!([{"type":"stdio","name":"example","command":"/bin/true","args":[],"env":[]}]),
+            json!([{"type":"http","name":"example","url":"https://example.org/mcp","headers":[]}]),
+        ] {
+            let params = json!({"cwd":root.path(),"mcpServers":servers});
+            assert_eq!(h.raw(method, params)["error"]["code"], -32602);
+        }
     }
-    h.rpc("session/new", params.clone());
-    h.rpc("session/close", json!({}));
-    h.rpc("session/resume", params.clone());
-    h.rpc("session/fork", params);
 }
 
 #[test]

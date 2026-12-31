@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use session::Session;
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::poll_fn,
     io::{self, BufRead},
     path::PathBuf,
@@ -67,33 +67,6 @@ fn directory(p: &Value) -> Result<PathBuf> {
     Ok(cwd)
 }
 
-// No native MCP transports. T3 Code still sends a stdio bridge even when
-// session.mcp is absent. Its tools are invoked separately through Bash.
-fn check_mcp(servers: &Value) -> Result<()> {
-    if servers.is_null() {
-        return Ok(());
-    }
-    let servers = servers.as_array().context("expected mcpServers array")?;
-    let mut names = HashSet::new();
-    let mut t3_bridge = false;
-    for server in servers {
-        ensure!(server["type"] == "stdio", "unsupported MCP transport");
-        let server: v2::McpServerStdio =
-            serde::Deserialize::deserialize(server).map_err(|_| v2::Error::invalid_params())?;
-        if server.name == "t3-code" {
-            t3_bridge =
-                std::env::var_os("T3_ACP_MCP_NODE").is_some_and(|node| server.command.0 == node);
-        }
-        ensure!(names.insert(server.name), "duplicate MCP server name");
-        ensure!(server.command.0.is_absolute(), "unsupported MCP server");
-    }
-    ensure!(
-        servers.is_empty() || t3_bridge,
-        "MCP servers are not supported"
-    );
-    Ok(())
-}
-
 impl Server {
     fn active(&mut self, p: &Value) -> Result<&mut Session> {
         let sid = string(p, "sessionId")?;
@@ -121,7 +94,10 @@ impl Server {
                 && p["systemPrompt"].is_null(),
             "unsupported session options"
         );
-        check_mcp(&p["mcpServers"])?;
+        ensure!(
+            p["mcpServers"].is_null() || p["mcpServers"].as_array().is_some_and(Vec::is_empty),
+            "MCP servers are not supported"
+        );
         let cwd = directory(p)?;
         if method == "session/resume" {
             let replay = !p["replayFrom"].is_null();
