@@ -2,16 +2,21 @@ use crate::{
     config::Settings,
     ledger::{CommandResult, Handoff, Ledger, Record, ResponseItem},
     media,
+    responses::Drafts,
     shell::Status,
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
+    collections::HashSet,
     io::{self, Write},
     path::Path,
+    rc::Rc,
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 
 pub const PREVIEW_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -25,19 +30,60 @@ pub fn send(msg: Value) {
     }
 }
 
-#[derive(Clone)]
 pub struct Events {
-    pub sid: String,
-    pub cursors: bool,
+    sid: String,
     pub rewind: bool,
+    pub drafts: RefCell<Drafts>,
+    terminal: RefCell<Option<Terminal>>,
+}
+
+// Only the running command can be cancelled or have a live prefix.
+struct Terminal {
+    id: String,
+    cancel: CancellationToken,
+    prefix: Vec<u8>,
 }
 
 impl Events {
+    pub fn new(sid: String, rewind: bool) -> Rc<Self> {
+        Rc::new(Self {
+            sid,
+            rewind,
+            drafts: RefCell::default(),
+            terminal: RefCell::default(),
+        })
+    }
+
+    pub fn cancel_call(&self, id: &str) -> Result<()> {
+        let active = self.terminal.borrow();
+        let target = active
+            .as_ref()
+            .filter(|t| t.id == id)
+            .context("no matching running command")?;
+        target.cancel.cancel();
+        Ok(())
+    }
+
     pub fn update(&self, update: Value) {
         let mut msg =
             json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":self.sid}});
         msg["params"]["update"] = update;
         send(msg);
+    }
+
+    pub fn running(&self) {
+        self.update(json!({"sessionUpdate":"state_update","state":"running"}));
+    }
+
+    pub fn idle(&self, reason: Option<&str>, error: Option<acp::v2::Error>) {
+        let mut update = json!({"sessionUpdate":"state_update","state":"idle"});
+        if let Some(reason) = reason {
+            update["stopReason"] = reason.into();
+        }
+        if let Some(error) = error {
+            update["error"] = json!(error);
+        }
+        self.update(update);
     }
 
     pub fn notice(&self, message: &str) {
@@ -59,7 +105,7 @@ impl Events {
     pub fn context(&self, log: &Ledger) {
         self.update(json!({
             "sessionUpdate":"usage_update",
-            "used":log.last_input_tokens(), "size":log.config().context_window
+            "used":log.context_tokens(), "size":log.selected().context_window
         }));
     }
 
@@ -74,9 +120,7 @@ impl Events {
         let mut message = json!({"sessionUpdate":"user_message","messageId":message_id});
         message["content"] = Value::Array(content);
         self.update(message);
-        if self.cursors
-            && let Some(cursor_id) = cursor
-        {
+        if let Some(cursor_id) = cursor {
             let mut caps = json!({"fork":{}});
             if self.rewind {
                 caps["rewind"] = json!({});
@@ -88,28 +132,9 @@ impl Events {
         }
     }
 
-    pub fn message(&self, mid: &str, thought: bool, parts: Vec<Value>) {
-        self.update(json!({
-            "sessionUpdate": if thought { "agent_thought" } else { "agent_message" },
-            "messageId": mid, "content": parts
-        }));
-    }
-
     pub fn agent(&self, group: &[ResponseItem]) -> bool {
         let thought = group[0].item["type"] == "reasoning";
-        let texts = group.iter().flat_map(|data| {
-            let item = &data.item;
-            let field = if thought && item["summary"].as_array().is_some_and(|s| !s.is_empty()) {
-                "summary"
-            } else {
-                "content"
-            };
-            item[field]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p["text"].as_str().or(p["refusal"].as_str()))
-        });
+        let texts = group.iter().flat_map(ResponseItem::message_text);
         let parts: Vec<_> = if thought {
             let text = texts
                 .filter(|t| !t.is_empty())
@@ -127,15 +152,16 @@ impl Events {
         if parts.is_empty() {
             return false;
         }
-        self.message(&group[0].acp_id, thought, parts);
+        self.update(message(&group[0].acp_id, thought, parts));
         true
     }
 
-    pub fn pending_tool(&self, call_id: &str, name: &str, args: &impl serde::Serialize) {
-        self.update(json!({
-            "sessionUpdate":"tool_call_update", "toolCallId":call_id,
-            "name":name, "kind":"execute", "title":name, "status":"pending", "rawInput":args
-        }));
+    pub fn saved_tool(&self, data: &ResponseItem) {
+        self.update(pending(
+            &data.acp_id,
+            data.item["name"].as_str().unwrap_or("bash"),
+            &data.arguments(),
+        ));
     }
 
     pub fn abandon_tool(&self, call_id: &str) {
@@ -143,6 +169,16 @@ impl Events {
             "sessionUpdate":"tool_call_update", "toolCallId":call_id,
             "status":"cancelled", "rawInput":null
         }));
+    }
+
+    // The process exited but its result couldn't be committed. Do not leave
+    // a cancellable terminal or an in-progress tool on a failed turn.
+    pub fn unsaved_tool(&self, id: &str) {
+        self.terminal.take();
+        self.update(json!({"sessionUpdate":"terminal_update", "terminalId":id,
+            "exitStatus":{}, "capabilities":null}));
+        self.update(json!({"sessionUpdate":"tool_call_update", "toolCallId":id,
+            "status":"failed", "capabilities":null}));
     }
 
     pub fn tool(&self, data: &ResponseItem, cwd: &Path, args: &Value, live: bool) {
@@ -154,7 +190,7 @@ impl Events {
         let command = args["command"].as_str().unwrap_or_default();
         // Link the terminal first so clients don't project it as a standalone command.
         self.update(json!({
-            "sessionUpdate": "tool_call_update", "toolCallId": data.item["call_id"],
+            "sessionUpdate": "tool_call_update", "toolCallId": data.acp_id,
             "kind": "execute", "name": data.item["name"],
             "title": command.trim_start().lines().next().unwrap_or("bash"),
             "status": "in_progress", "rawInput": args, "capabilities": caps,
@@ -166,13 +202,29 @@ impl Events {
         }));
     }
 
-    pub fn terminal_chunk(&self, terminal: &str, bytes: &[u8]) {
+    pub fn start_terminal(&self, id: &str, cancel: CancellationToken) {
+        self.terminal.replace(Some(Terminal {
+            id: id.into(),
+            cancel,
+            prefix: Vec::new(),
+        }));
+    }
+
+    pub fn terminal_chunk(&self, bytes: &[u8]) {
+        let mut current = self.terminal.borrow_mut();
+        let terminal = current.as_mut().expect("output from a running terminal");
+        terminal.prefix.extend_from_slice(bytes);
         self.update(json!({
-            "sessionUpdate":"terminal_output_chunk", "terminalId":terminal, "data":B64.encode(bytes)
+            "sessionUpdate":"terminal_output_chunk", "terminalId":terminal.id, "data":B64.encode(bytes)
         }));
     }
 
     pub fn finished(&self, result: &CommandResult) {
+        self.terminal.take();
+        self.result_snapshot(result);
+    }
+
+    fn result_snapshot(&self, result: &CommandResult) {
         let terminal = &result.terminal_id;
         let mut text = result.text();
         for part in &result.output.media {
@@ -193,7 +245,7 @@ impl Events {
             status => status,
         };
         let mut update = json!({
-            "sessionUpdate": "tool_call_update", "toolCallId": result.call_id,
+            "sessionUpdate": "tool_call_update", "toolCallId": result.terminal_id,
             "status": status, "capabilities": null, "rawOutput": {}
         });
         // Move the potentially large output rather than copying it into nested json! calls.
@@ -204,7 +256,14 @@ impl Events {
         self.update(update);
     }
 
-    pub fn resume(&self, settings: &Settings, log: &mut Ledger, replay: bool) -> Result<()> {
+    pub fn resume(
+        &self,
+        settings: &Settings,
+        log: &mut Ledger,
+        cwd: &Path,
+        replay: bool,
+    ) -> Result<()> {
+        ensure!(cwd == log.meta().cwd, "resume cwd must match saved session");
         if replay {
             self.replay(settings, log)?;
         }
@@ -218,6 +277,15 @@ impl Events {
     }
 
     fn replay(&self, settings: &Settings, log: &Ledger) -> Result<()> {
+        let current = self.terminal.borrow();
+        let finished: HashSet<_> = log
+            .history
+            .iter()
+            .filter_map(|&i| match &log.records[i] {
+                Record::Result { result, .. } => Some(&result.terminal_id),
+                _ => None,
+            })
+            .collect();
         for &i in &log.history {
             match &log.records[i] {
                 Record::Prompt { prompt, .. } => {
@@ -232,26 +300,49 @@ impl Events {
                         media::replay(settings, &prompt.parts)?,
                     );
                 }
-                Record::Response { items, .. } => {
-                    for group in ResponseItem::groups(items) {
+                Record::Response { items, cwd, .. } => {
+                    // First appearance fixes timeline order, not the arrival of final snapshots.
+                    let mut groups: Vec<_> = ResponseItem::groups(items).collect();
+                    groups.sort_by_key(|g| g[0].preview_order.unwrap_or(usize::MAX));
+                    for group in groups {
                         let data = &group[0];
-                        if data.is_call() {
-                            self.tool(data, &log.meta().cwd, &data.arguments(), false);
-                        } else {
+                        if !data.is_call() {
                             self.agent(group);
+                        } else if finished.contains(&data.acp_id) {
+                            self.tool(data, cwd, &data.arguments(), false);
+                        } else if let Some(terminal) = current.as_ref()
+                            && terminal.id == data.acp_id
+                        {
+                            self.tool(data, cwd, &data.arguments(), true);
+                            self.update(json!({"sessionUpdate":"terminal_update","terminalId":terminal.id,"output":{"data":B64.encode(&terminal.prefix)}}));
+                        } else {
+                            self.saved_tool(data);
                         }
                     }
                 }
-                Record::Result { result, .. } => self.finished(result),
+                Record::Result { result, .. } => self.result_snapshot(result),
                 Record::Compact { handoff, .. } => {
                     self.update(compacted(handoff, &log.records[..i])?)
                 }
                 _ => {}
             }
         }
+        self.drafts.borrow().replay(self);
         self.update(json!({"sessionUpdate":"replay_complete"}));
         Ok(())
     }
+}
+
+pub fn message(mid: &str, thought: bool, parts: Vec<Value>) -> Value {
+    json!({
+        "sessionUpdate": if thought { "agent_thought" } else { "agent_message" },
+        "messageId": mid, "content": parts
+    })
+}
+
+pub fn pending(call_id: &str, name: &str, args: &Value) -> Value {
+    json!({"sessionUpdate":"tool_call_update", "toolCallId":call_id,
+        "name":name, "kind":"execute", "title":name, "status":"pending", "rawInput":args})
 }
 
 pub fn compacted(handoff: &Handoff, prior: &[Record]) -> Result<Value> {

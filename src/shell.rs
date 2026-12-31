@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nix::{
+    libc,
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
@@ -14,7 +15,7 @@ use std::{
     collections::VecDeque,
     fs::{File, Permissions},
     io::Write,
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::{fs::PermissionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::Stdio,
@@ -367,23 +368,61 @@ impl Capture {
     }
 }
 
-struct ProcessGroup(Option<Pid>);
+// A reaped shell's numeric PGID can be recycled. A pidfd opened before wait
+// still identifies *its* group, even if only background writers remain.
+pub struct ProcessGroup(OwnedFd);
+
+fn pidfd(pid: Pid) -> std::io::Result<OwnedFd> {
+    // SAFETY: pidfd_open takes a PID and flags, returning a new owned fd.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw(), 0u32) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: successful pidfd_open transferred this descriptor to us.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn signal_group(fd: &OwnedFd, signal: i32) -> std::io::Result<bool> {
+    // SAFETY: the pidfd is live; a null siginfo selects kernel defaults.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            libc::PIDFD_SIGNAL_PROCESS_GROUP,
+        )
+    };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::ESRCH) {
+        Ok(false)
+    } else {
+        Err(e)
+    }
+}
+
+// Fail before accepting commands, not after starting the first one. Signal 0
+// sends nothing; ESRCH is expected if we aren't a process-group leader.
+pub fn check_support() -> Result<()> {
+    let fd = pidfd(Pid::this()).context("opening Linux pidfd")?;
+    signal_group(&fd, 0).context("process-group pidfd signaling requires Linux 6.9+")?;
+    Ok(())
+}
 
 impl ProcessGroup {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-
-    fn kill(&mut self) {
-        if let Some(pid) = self.0.take() {
-            let _ = killpg(pid, Signal::SIGKILL);
-        }
+    pub fn alive(&self) -> bool {
+        signal_group(&self.0, 0).unwrap_or(true)
     }
 }
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
-        self.kill();
+        if let Err(e) = signal_group(&self.0, libc::SIGKILL) {
+            eprintln!("Cannot stop process group: {e}");
+        }
     }
 }
 
@@ -393,7 +432,7 @@ impl Invocation {
         settings: &Settings,
         args: BashArgs<'_>,
         mut chunk: impl FnMut(&[u8]),
-    ) -> Result<Capture> {
+    ) -> Result<(Capture, ProcessGroup)> {
         let limit = args.timeout;
         let cap = args.max_inline_bytes;
         let spills = settings.root.join("spills");
@@ -431,8 +470,10 @@ impl Invocation {
             .spawn()?;
         drop(command); // Close the parent's copies of the pipe writers.
         let pid = Pid::from_raw(child.id().expect("new child has a PID") as i32);
-        // Declared after `child` so drop kills the process group before `child` is reaped.
-        let mut group = ProcessGroup(Some(pid));
+        let group = pidfd(pid).map(ProcessGroup).inspect_err(|_| {
+            // The child has not been reaped, so this PGID still belongs to us.
+            let _ = killpg(pid, Signal::SIGKILL);
+        })?;
         let mut capture = Capture {
             cap,
             ..Capture::default()
@@ -466,7 +507,6 @@ impl Invocation {
                     _ = self.cancel.cancelled() => Exit::Cancelled,
                     status = child.wait() => {
                         let status = status?;
-                        group.disarm();
                         let code = status.code().or_else(|| status.signal().map(|s| 128 + s))
                             .context("command did not exit normally")?;
                         return Ok::<_, anyhow::Error>(Exit::Code(code));
@@ -475,7 +515,7 @@ impl Invocation {
                 };
                 let _ = killpg(pid, Signal::SIGTERM);
                 sleep(SIGTERM_GRACE).await;
-                group.kill(); // SIGKILL the group before reaping its leader.
+                signal_group(&group.0, libc::SIGKILL)?;
                 child.wait().await?;
                 Ok(exit)
             };
@@ -504,6 +544,6 @@ impl Invocation {
         capture.seconds = start.elapsed().as_secs_f64();
         capture.exit = exit;
         capture.media_dir = Some(media_dir);
-        Ok(capture)
+        Ok((capture, group))
     }
 }

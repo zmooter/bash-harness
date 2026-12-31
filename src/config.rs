@@ -275,7 +275,7 @@ impl Settings {
             .into_iter()
             .flat_map(|m| &m.efforts)
             .map(String::as_str);
-        let description = "Change while idle. Earlier reasoning is not sent after a change.";
+        let description = "Applies to the next turn. Earlier reasoning is not sent after a change.";
         json!([
             {"configId":"model", "name":"Model", "category":"model", "description":description,
              "type":"select", "currentValue":config.model, "options":choices(models, &config.model)},

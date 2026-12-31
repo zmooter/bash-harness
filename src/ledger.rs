@@ -4,17 +4,19 @@ use crate::{
     history::Transcript,
     id, input,
     media::Part,
-    shell::Output,
+    shell::{Output, ProcessGroup},
 };
+use acp::v2;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     io::{self, BufRead, BufReader, BufWriter, Write},
     os::unix::fs::{DirBuilderExt, FileExt, MetadataExt},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -42,10 +44,11 @@ pub fn input_tokens(usage: &Value) -> Option<usize> {
 }
 
 // Preserve the provider item verbatim. Its local ID identifies either an ACP
-// message or, for a function call, the associated terminal.
+// message or, for a function call, both the tool and its associated terminal.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ResponseItem {
     pub acp_id: String,
+    pub preview_order: Option<usize>,
     pub item: Value,
 }
 
@@ -63,7 +66,15 @@ impl ResponseItem {
     }
 
     pub fn message_text(&self) -> impl Iterator<Item = &str> {
-        self.item["content"]
+        let summary = &self.item["summary"];
+        let parts = if self.item["type"] == "reasoning"
+            && summary.as_array().is_some_and(|s| !s.is_empty())
+        {
+            summary
+        } else {
+            &self.item["content"]
+        };
+        parts
             .as_array()
             .into_iter()
             .flatten()
@@ -111,7 +122,7 @@ pub struct Handoff {
 
 impl Handoff {
     // The result owns the text and attachments. A terminal ID survives branching
-    // (which removes queue records) and identifies the call even with skipped siblings.
+    // and identifies the call even with skipped siblings.
     pub fn source<'a>(&self, prior: &'a [Record]) -> Result<&'a Output> {
         prior
             .iter()
@@ -143,19 +154,21 @@ pub enum Record {
     },
     Queued {
         #[serde(flatten)]
-        prompt: Submission,
+        prompt: Rc<Submission>,
     },
+    QueueCleared,
     Prompt {
         turn: u64,
         step: u64,
         #[serde(flatten)]
-        prompt: Submission,
+        prompt: Rc<Submission>,
         footer: String,
     },
     Response {
+        cwd: PathBuf,
         turn: u64,
         step: u64,
-        items: Vec<ResponseItem>,
+        items: Rc<[ResponseItem]>,
         usage: Value,
         footer: Option<String>,
     },
@@ -163,7 +176,7 @@ pub enum Record {
         turn: u64,
         step: u64,
         #[serde(flatten)]
-        result: CommandResult,
+        result: Rc<CommandResult>,
         footer: Option<String>,
     },
     Compact {
@@ -217,33 +230,40 @@ pub struct Ledger {
     transcript: Option<Transcript>,
     pub scratch: PathBuf,
     file: File,
-    // The file holds exactly `records`, in `end` bytes.
+    // Durable length, including queue transitions folded directly into the FIFO.
     end: u64,
-    // Index of the latest Meta or Config record. Only responses after it
-    // have compatible reasoning and measurements, even after switching back.
+    // A selection made during a turn takes effect at its TurnEnd, even on recovery.
+    selected: usize,
     config_index: usize,
+    config_boundary: usize,
     pub turn: u64,
     pub step: u64,
-    pub queue: VecDeque<Submission>,
+    pub queue: VecDeque<Rc<Submission>>,
+    pub receipts: HashMap<String, String>,
     pub records: Vec<Record>,
     // Ascending indices into `records`. ACP retains compacted history; the provider
     // does not. Both are stacks: later records only pop a suffix or push themselves.
     pub history: Vec<usize>,
     pub active: Vec<usize>,
     pub notices: Vec<String>,
+    pub jobs: Vec<ProcessGroup>,
 }
 
-fn locked(root: &Path, sid: &str) -> Result<(PathBuf, File)> {
-    ensure!(
-        Uuid::parse_str(sid)?.to_string() == sid,
-        "invalid session ID"
-    );
+fn locked(root: &Path, sid: &str) -> Result<Option<(PathBuf, File)>> {
+    // Session IDs are opaque to the client. Never use an unknown ID as a path.
+    if !Uuid::parse_str(sid).is_ok_and(|uuid| uuid.to_string() == sid) {
+        return Ok(None);
+    }
     let path = root.join("sessions").join(format!("{sid}.jsonl"));
-    let file = File::options().read(true).write(true).open(&path)?;
+    let file = match File::options().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     file.try_lock().context("session already in use")?;
     // A delete or rewind may have unlinked this inode between open and lock.
     check_current(&file, &path)?;
-    Ok((path, file))
+    Ok(Some((path, file)))
 }
 
 fn check_current(file: &File, path: &Path) -> Result<()> {
@@ -289,18 +309,12 @@ fn stage(dir: &Path, records: &[Record]) -> Result<NamedTempFile> {
 }
 
 impl Ledger {
-    // A queued submission is already represented by its prompt once consumed.
-    // Copying the queue record alone could resurrect a discarded prompt on resume.
     fn branch_prefix(&self, end: usize) -> Vec<Record> {
-        let mut records: Vec<_> = self.records[..end]
-            .iter()
-            .filter(|r| !matches!(r, Record::Queued { .. }))
-            .cloned()
-            .collect();
+        let mut records = self.records[..end].to_vec();
         // Keep the current selection. A cut before the switch puts the
         // boundary after all retained responses, before any new ones.
-        if self.config_index >= end {
-            records.push(self.records[self.config_index].clone());
+        if self.selected >= end {
+            records.push(self.records[self.selected].clone());
         }
         records
     }
@@ -321,9 +335,21 @@ impl Ledger {
     pub fn fork(&self, settings: &Settings, cwd: PathBuf, cursor: Option<&str>) -> Result<Self> {
         let end = match cursor {
             Some(cid) => self.cursor(cid)?,
-            None => self.records.len(),
+            None => {
+                ensure!(
+                    self.open_turn().is_none(),
+                    "fork during a turn requires a cursor"
+                );
+                self.records.len()
+            }
         };
         let mut prefix = self.branch_prefix(end);
+        // Copied messages are history, not submissions to the new session.
+        for record in &mut prefix {
+            if let Record::Prompt { prompt, .. } = record {
+                Rc::make_mut(prompt).idempotency_key = None;
+            }
+        }
         if let Record::Meta(meta) = &mut prefix[0] {
             meta.cwd = cwd;
         }
@@ -331,7 +357,8 @@ impl Ledger {
     }
 
     pub fn open(settings: &Settings, sid: &str) -> Result<Self> {
-        let (_, file) = locked(&settings.root, sid)?;
+        let (_, file) =
+            locked(&settings.root, sid)?.ok_or_else(|| v2::Error::session_not_found(sid))?;
         let mut records = Vec::new();
         let torn = scan(&file, |line| {
             records.push(serde_json::from_slice(line)?);
@@ -379,14 +406,18 @@ impl Ledger {
             end: file.metadata()?.len(),
             file,
             scratch,
+            selected: 0,
             config_index: 0,
+            config_boundary: 0,
             turn: 0,
             step: 0,
             queue: VecDeque::new(),
+            receipts: HashMap::new(),
             records: vec![],
             history: vec![],
             active: vec![],
             notices: vec![],
+            jobs: vec![],
         };
         for rec in records {
             log.apply(rec);
@@ -394,8 +425,8 @@ impl Ledger {
         Ok(log)
     }
 
-    fn selection(&self) -> (&Config, &str) {
-        match &self.records[self.config_index] {
+    fn selection(&self, index: usize) -> (&Config, &str) {
+        match &self.records[index] {
             Record::Meta(meta) => (&meta.config, &meta.instructions),
             Record::Config {
                 config,
@@ -405,25 +436,48 @@ impl Ledger {
         }
     }
 
+    pub fn selected(&self) -> &Config {
+        self.selection(self.selected).0
+    }
+
+    fn switch_pending(&self) -> bool {
+        self.selected != self.config_index
+    }
+
     pub fn config(&self) -> &Config {
-        self.selection().0
+        self.selection(self.config_index).0
     }
 
     pub fn instructions(&self) -> &str {
-        self.selection().1
+        self.selection(self.config_index).1
     }
 
     pub fn in_current_config(&self, index: usize) -> bool {
-        index > self.config_index
+        index > self.config_boundary
     }
 
     // Compaction shortens active input, not the history of measurements. Rewind
     // removes both. A turn can also end with usage but no response items.
     pub fn last_input_tokens(&self) -> Option<usize> {
+        self.measurement(false)
+    }
+
+    // Unlike the model's historical meter, ACP describes the current context.
+    pub fn context_tokens(&self) -> Option<usize> {
+        if self.switch_pending() {
+            return None;
+        }
+        self.measurement(true)
+    }
+
+    fn measurement(&self, stop_at_compaction: bool) -> Option<usize> {
         self.history
             .iter()
             .rev()
-            .take_while(|&&i| self.in_current_config(i))
+            .take_while(|&&i| {
+                self.in_current_config(i)
+                    && (!stop_at_compaction || !matches!(self.records[i], Record::Compact { .. }))
+            })
             .find_map(|&i| match &self.records[i] {
                 Record::Response { usage, .. } | Record::TurnEnd { usage, .. } => {
                     input_tokens(usage)
@@ -456,19 +510,25 @@ impl Ledger {
 
     fn apply(&mut self, rec: Record) {
         let i = self.records.len();
-        match &rec {
-            Record::Config { .. } => self.config_index = i,
+        match rec {
+            Record::Config { .. } => self.selected = i,
             Record::Meta(_)
             | Record::Title { .. }
             | Record::Response { .. }
             | Record::Result { .. } => {}
-            Record::Queued { prompt } => self.queue.push_back(prompt.clone()),
-            Record::Prompt { prompt, .. } => {
+            // No queue record belongs to history or to a branch. Move the
+            // submission into the FIFO instead of keeping a second copy.
+            Record::Queued { prompt } => return self.queue.push_back(prompt),
+            Record::QueueCleared => return self.queue.clear(),
+            Record::Prompt { ref prompt, .. } => {
+                if let Some(key) = &prompt.idempotency_key {
+                    self.receipts.insert(key.clone(), prompt.message_id.clone());
+                }
                 // Message IDs are unique, so a prompt consumes only its own queue entry.
                 self.queue
                     .pop_front_if(|head| head.message_id == prompt.message_id);
             }
-            Record::Compact { handoff, .. } => {
+            Record::Compact { ref handoff, .. } => {
                 self.active
                     .truncate(self.through(handoff.compact_after).len());
             }
@@ -493,6 +553,10 @@ impl Ledger {
             self.history.push(i);
         }
         self.records.push(rec);
+        if self.switch_pending() && self.open_turn().is_none() {
+            self.config_index = self.selected;
+            self.config_boundary = i;
+        }
     }
 
     // Do not overwrite an external edit or append after a failed rollback.
@@ -541,7 +605,7 @@ impl Ledger {
         })
     }
 
-    pub fn user_record(&self, p: Submission) -> Record {
+    pub fn user_record(&self, p: Rc<Submission>) -> Record {
         let step = self.step + 1;
         let mut footer = input::step_footer(self.config(), step, self.last_input_tokens());
         // Recovery keeps the interrupted step number but removes it from active input.
@@ -563,17 +627,6 @@ impl Ledger {
         }
     }
 
-    pub fn duplicate(&self, key: &str) -> Option<&str> {
-        self.queue
-            .iter()
-            .chain(self.history.iter().filter_map(|&i| match &self.records[i] {
-                Record::Prompt { prompt, .. } => Some(prompt),
-                _ => None,
-            }))
-            .find(|p| p.idempotency_key.as_deref() == Some(key))
-            .map(|p| p.message_id.as_str())
-    }
-
     // Active step numbers are monotonic, but not necessarily contiguous.
     pub fn through(&self, step: u64) -> &[usize] {
         let end = self
@@ -591,7 +644,7 @@ impl Ledger {
             })
     }
 
-    fn cursor(&self, cid: &str) -> Result<usize> {
+    pub fn cursor(&self, cid: &str) -> Result<usize> {
         self.cursors_from(0)
             .find(|(_, c)| *c == cid)
             .map(|(i, _)| i)
@@ -610,7 +663,6 @@ impl Ledger {
     }
 
     pub fn configure(&mut self, config: Config) -> Result<()> {
-        ensure!(self.open_turn().is_none(), "session busy");
         let instructions = input::instructions(&config);
         self.append(Record::Config {
             config,
@@ -618,9 +670,7 @@ impl Ledger {
         })
     }
 
-    pub fn rewind(&mut self, settings: &Settings, cursor: &str) -> Result<()> {
-        ensure!(self.queue.is_empty(), "cannot rewind with queued prompts");
-        let end = self.cursor(cursor)?;
+    pub fn rewind(&mut self, settings: &Settings, end: usize) -> Result<()> {
         let mut records = self.branch_prefix(end);
         // The title belongs to the session, not the conversation.
         records.extend(
@@ -630,7 +680,11 @@ impl Ledger {
                 .cloned(),
         );
 
-        *self = Self::publish(settings, self.id.clone(), records, Some(self))?;
+        let mut new = Self::publish(settings, self.id.clone(), records, Some(self))?;
+        // The active session remembers *all* insertions until close. Reopening
+        // rebuilds this index from just the messages that survived the cut.
+        new.receipts = std::mem::take(&mut self.receipts);
+        *self = new;
         Ok(())
     }
 
@@ -706,7 +760,9 @@ impl Ledger {
     }
 
     pub fn delete(root: &Path, sid: &str) -> Result<()> {
-        let (path, _lock) = locked(root, sid)?;
+        let Some((path, _lock)) = locked(root, sid)? else {
+            return Ok(());
+        };
         // Keep the ledger until its scratch is gone, so a failure can be retried.
         match fs::remove_dir_all(root.join("scratch").join(sid)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),

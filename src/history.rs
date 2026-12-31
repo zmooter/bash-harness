@@ -39,7 +39,7 @@ impl Transcript {
         };
         let mut writer = BufWriter::new(&self.file);
         // A prompt or response starts a step. Every record before the next
-        // one belongs to it or, like queue and title records, is ignored.
+        // one belongs to it or, like title records, is ignored.
         let starts_step =
             |record: &Record| matches!(record, Record::Prompt { .. } | Record::Response { .. });
         for group in records[self.next..].chunk_by(|_, next| !starts_step(next)) {
@@ -100,7 +100,7 @@ fn render(step: u64, turn: u64, records: &[Record], guidance: &str, root: &Path)
                 if let Some(tokens) = input_tokens(usage) {
                     line["input_tokens"] = json!(tokens);
                 }
-                for data in items {
+                for data in items.iter() {
                     let item = &data.item;
                     if data.is_call() {
                         calls.push(

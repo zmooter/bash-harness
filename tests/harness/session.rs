@@ -1,15 +1,34 @@
 use super::*;
 
 #[test]
-fn session_opens_ignore_client_mcp_servers() {
+fn session_opens_ignore_t3s_stdio_bridge_only() {
     let root = tempdir().unwrap();
-    let mut h = Harness::spawn(root.path(), json!({}), &[]);
+    let mut h = Harness::spawn(
+        root.path(),
+        json!({}),
+        &[("T3_ACP_MCP_NODE", "/client/node")],
+    );
     let init = h.initialize(json!({}));
     assert!(init.capabilities.session.unwrap().mcp.is_none());
     // T3 Code supplies servers even when the agent does not advertise MCP.
     let params = json!({"cwd":root.path(), "mcpServers":[{
         "type":"stdio", "name":"t3-code", "command":"/client/node", "args":[], "env":[]
     }]});
+    for servers in [
+        json!(true),
+        json!([{"type":"stdio","name":"other","command":"/bin/true"}]),
+        json!([{"type":"sse","name":"t3-code"}]),
+        json!([{"type":"stdio","name":"t3-code","command":"/other/node"}]),
+        json!([params["mcpServers"][0], params["mcpServers"][0]]),
+    ] {
+        assert_eq!(
+            h.raw(
+                "session/new",
+                json!({"cwd":root.path(),"mcpServers":servers})
+            )["error"]["code"],
+            -32602
+        );
+    }
     h.rpc("session/new", params.clone());
     h.rpc("session/close", json!({}));
     h.rpc("session/resume", params.clone());
@@ -30,7 +49,16 @@ fn resume_active_session_replays_without_relocking_or_interrupting_work() {
         .unwrap();
     assert_eq!(h.read()["error"]["code"], -32700);
     let resume = json!({"cwd":root.path(), "replayFrom":{"type":"start"}});
-    assert!(h.raw("session/resume", resume.clone())["error"].is_object());
+    h.rpc("session/resume", resume.clone());
+    assert_eq!(h.updates.last().unwrap()["state"], "running");
+    assert_eq!(
+        h.updates
+            .iter()
+            .filter(|u| u["sessionUpdate"] == "replay_complete")
+            .count(),
+        1
+    );
+    assert!(h.raw("session/resume", json!({"cwd":"/"}))["error"].is_object());
     let first = h.end();
     h.rpc("session/set_title", json!({"title":"project"}));
     let current = [
@@ -73,8 +101,10 @@ fn streams_serial_tools_media_and_durable_fifo() {
     );
     assert_eq!(invalid["error"]["code"], -32602);
     h.prompt_image();
-    let queued = h.prompt("next");
-    assert_eq!(h.prompt("next"), queued);
+    let request = h.submit("next");
+    let retry = h.submit("next");
+    h.rpc("session/list", json!({}));
+    assert!(h.replies.is_empty(), "queueing is not acceptance");
     let thought = json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[{"type":"summary_text","text":"plan"}]});
     let first = h.respond(&[
         thought.clone(),
@@ -114,6 +144,9 @@ fn streams_serial_tools_media_and_durable_fifo() {
     assert!(text.contains("Media error (bad.pdf): unsupported format"));
     assert!(text.contains("Media error (nested): directory; place files directly in $AGENT_MEDIA"));
     assert!(!text.contains(root.to_str().unwrap()));
+    let queued = h.reply(request)["result"]["messageId"].clone();
+    assert!(queued.is_string());
+    assert_eq!(h.reply(retry)["result"]["messageId"], queued);
     assert_eq!(h.end()["input"][10]["content"][0]["text"], "next");
     for update in [
         "agent_message_chunk",
@@ -154,12 +187,20 @@ fn streams_serial_tools_media_and_durable_fifo() {
 fn audio_and_video_round_trip_with_distinct_provider_encodings() {
     let dir = tempdir().unwrap();
     let models = json!([{"id":"multi","modalities":["audio","video"],"context_window":10000}]);
-    let mut h = Harness::with_config(dir.path(), json!({"models":models}));
+    let mut h = Harness::spawn(dir.path(), json!({"models":models}), &[]);
+    let init = h.rpc(
+        "initialize",
+        json!({"protocolVersion":2,"info":{"name":"test","version":"1"}}),
+    );
+    let caps = &init["capabilities"]["session"]["prompt"];
+    assert!(caps.get("video").is_none());
+    assert!(caps["_meta"]["io.github.zmooter.bash-harness/video"].is_object());
+    h.rpc("session/new", json!({"cwd":dir.path()}));
     let audio = B64.encode(b"RIFF0000WAVE");
     let video = B64.encode(b"\0\0\0\x18ftypisom");
     let prompt = json!([
         {"type":"audio", "mimeType":"audio/wav", "data":audio},
-        {"type":"video", "mimeType":"video/mp4", "data":video}
+        {"type":"_io.github.zmooter.bash-harness/video", "mimeType":"video/mp4", "data":video}
     ]);
     h.rpc("session/prompt", json!({"prompt":prompt}));
     let content = &h.end()["input"][0]["content"];
@@ -176,7 +217,7 @@ fn audio_and_video_round_trip_with_distinct_provider_encodings() {
 }
 
 #[test]
-fn cursor_updates_follow_client_capabilities_across_turns_and_replay() {
+fn fork_cursors_need_no_capability_and_rewind_is_opt_in() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let mut h = Harness::spawn(root, json!({}), &[]);
@@ -207,9 +248,10 @@ fn cursor_updates_follow_client_capabilities_across_turns_and_replay() {
             .any(|u| u["sessionUpdate"] == "replay_complete")
     );
     assert!(
-        !h.updates
+        h.updates
             .iter()
-            .any(|u| u["sessionUpdate"] == "cursor_update")
+            .any(|u| u["sessionUpdate"] == "cursor_update"
+                && u["capabilities"] == json!({"fork":{}}))
     );
     drop(h);
 
@@ -231,38 +273,18 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
     let root = dir.path();
     let mut h = Harness::new(root);
     h.prompt("first");
-    let cursor = h.cursor();
     let image = json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}],"idempotencyKey":"image"});
-    let queued = h.rpc("session/prompt", image.clone());
+    let queued = h.send("session/prompt", image.clone());
+    h.rpc("session/list", json!({}));
     let media = root.join("media");
     let missing = root.join("unmounted");
     fs::rename(&media, &missing).unwrap();
     h.end();
     let notice = h.until("sessionUpdate", "notice");
     assert!(notice["title"].as_str().unwrap().contains("queue paused"));
-    let error = h.raw("session/rewind", json!({"cursorId":cursor}));
-    assert!(
-        error["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("queued prompts")
-    );
-    let last = h.prompt("last");
-    // The ACP user message still needs the original file, even for a model
-    // that will omit the image. Switching succeeds but the queue stays paused.
-    for model in ["text", "vision"] {
-        h.rpc(
-            "session/set_config_option",
-            json!({"configId":"model","type":"id","value":model}),
-        );
-        assert!(
-            h.updates.last().unwrap()["title"]
-                .as_str()
-                .unwrap()
-                .contains("queue paused")
-        );
-    }
-    h.rpc("session/close", json!({}));
+    let last = h.submit("last");
+    h.rpc("session/list", json!({}));
+    assert!(h.replies.is_empty());
     fs::rename(&missing, &media).unwrap();
     h.updates.clear();
     h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
@@ -273,22 +295,12 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
         .unwrap();
     assert_eq!(h.updates[end + 1]["sessionUpdate"], "usage_update");
     assert_eq!(h.updates[end + 2]["state"], "running");
-    assert_eq!(h.updates[end + 3]["messageId"], queued["messageId"]);
-    assert_eq!(h.rpc("session/prompt", image), queued);
-    // The queued text prompt also depends on the image in the active prefix.
-    let (_stream, body) = read_post(&h.provider);
-    assert!(meter(&body["input"][4]).contains("Model or reasoning effort changed"));
-    assert_eq!(body["input"][5]["content"][1]["type"], "input_image");
-    fs::rename(&media, &missing).unwrap();
-    h.cancel();
-    assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
-    let notice = h.until("sessionUpdate", "notice");
-    assert!(notice["title"].as_str().unwrap().contains("queue paused"));
-    assert!(!h.updates.iter().any(|u| u["messageId"] == last));
-    fs::rename(&missing, &media).unwrap();
-    h.rpc("session/resume", json!({}));
-    assert_eq!(h.end()["input"][7]["content"][0]["text"], "last");
-    assert_eq!(h.prompt("last"), last);
+    let mid = h.reply(queued)["result"]["messageId"].clone();
+    assert_eq!(h.updates[end + 3]["messageId"], mid);
+    assert_eq!(h.rpc("session/prompt", image)["messageId"], mid);
+    assert_eq!(h.end()["input"][4]["content"][1]["type"], "input_image");
+    assert!(h.reply(last)["result"]["messageId"].is_string());
+    assert_eq!(h.end()["input"][8]["content"][0]["text"], "last");
 }
 
 #[test]
@@ -350,16 +362,19 @@ fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
         call("two", "sleep 30"),
         call("never", "touch unexpected"),
     ]);
-    h.until("toolCallId", "two");
+    h.until("command", "sleep 30");
     h.rpc("session/set_title", json!({"title":"kept title"}));
-    let queued = h.prompt("next");
+    let held = h.submit("next");
+    h.rpc("session/list", json!({}));
     // Snapshot the ledger mid-batch; close normally so the child is reaped.
     let path = h.ledger_path(dir.path());
     let interrupted = fs::read(&path).unwrap();
     h.rpc("session/close", json!({}));
+    assert_eq!(h.reply(held)["error"]["code"], -32800);
     fs::write(&path, &interrupted).unwrap();
     h.updates.clear();
     h.rpc("session/resume", json!({}));
+    let queued = h.prompt("next");
     let after = h.respond(&[call("inspect", r#"cat "$AGENT_SESSION""#)]);
     let history = history_lines(&h.end(), "inspect");
     assert_eq!(history.len(), 4);
@@ -385,7 +400,7 @@ fn interrupted_batch_preserves_the_last_handoff_and_interleaved_records() {
     assert!(
         !h.updates
             .iter()
-            .any(|u| u["toolCallId"] == "one" || u["sessionUpdate"] == "notice")
+            .any(|u| u["command"] == "echo first" || u["sessionUpdate"] == "notice")
     );
     assert_eq!(h.prompt("next"), queued);
     assert_eq!(
@@ -423,9 +438,10 @@ fn fork_and_rewind_share_the_same_prefix_without_resurrecting_queued_prompts() {
         r#"touch workspace "$AGENT_SCRATCH/keep"; printf '\377'"#,
     )]);
     // The queue entry precedes the cut, but its user message does not.
-    let removed = h.prompt("remove");
+    let held = h.submit("remove");
     h.end();
-    let cursor = h.until("sessionUpdate", "cursor_update")["cursorId"].clone();
+    let removed = h.reply(held)["result"]["messageId"].clone();
+    let cursor = h.cursor();
     let before = h.end();
     h.rpc("session/fork", json!({"cursorId":cursor,"cwd":root}));
     let scratch = root.join("scratch").join(h.sid.as_str().unwrap());
@@ -460,6 +476,7 @@ fn fork_and_rewind_share_the_same_prefix_without_resurrecting_queued_prompts() {
     assert!(!transcript.contains(cursor.as_str().unwrap()));
     assert!(fs::File::open(&path).unwrap().try_lock().is_err());
     assert!(h.raw("session/rewind", json!({"cursorId":cursor}))["error"].is_object());
+    assert_eq!(h.prompt("remove"), removed); // retry receipt lasts until close
     h.replay();
     assert!(!h.updates.iter().any(|u| u["messageId"] == removed));
     assert!(h.terminal_outputs()[0].starts_with("�\n[exit=0"));
@@ -470,7 +487,7 @@ fn fork_and_rewind_share_the_same_prefix_without_resurrecting_queued_prompts() {
             .join("keep")
             .exists()
     );
-    assert_ne!(h.prompt("remove"), removed);
+    assert_ne!(h.prompt("remove"), removed); // after close the receipt is gone
     let rewound = h.end();
     assert_eq!(rewound, branch);
     let listed = h.rpc("session/list", json!({}));

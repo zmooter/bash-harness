@@ -1,7 +1,7 @@
 use crate::{
     config::Settings,
     id, input,
-    ledger::{Record, Submission},
+    ledger::{Ledger, Record, Submission},
     media,
     turn::{SharedLog, Worker},
     wire::Events,
@@ -9,74 +9,114 @@ use crate::{
 use acp::v2;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::{path::Path, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, path::Path, rc::Rc};
 
 pub struct Session {
     pub log: SharedLog,
-    pub events: Events,
+    pub events: Rc<Events>,
     pub worker: Option<Worker>,
-    pub settings: Rc<Settings>,
+    settings: Rc<Settings>,
+    // RPC ids are connection-local, unlike the durable FIFO and retained keys.
+    waiters: HashMap<String, Vec<Value>>,
 }
 
 impl Session {
-    pub fn options(&self) -> Value {
-        json!({"configOptions":self.settings.options(self.log.borrow().config())})
-    }
-
-    pub fn resume(&mut self, cwd: &Path, replay: bool) -> Result<()> {
-        ensure!(
-            cwd == self.log.borrow().meta().cwd,
-            "resume cwd must match saved session"
-        );
-        self.events
-            .resume(&self.settings, &mut self.log.borrow_mut(), replay)?;
-        self.dequeue();
-        if self.worker.is_none() {
-            self.events
-                .update(json!({"sessionUpdate":"state_update","state":"idle"}));
+    pub fn new(settings: Rc<Settings>, log: Ledger, rewind: bool) -> Self {
+        Self {
+            events: Events::new(log.id.clone(), rewind),
+            settings,
+            log: Rc::new(RefCell::new(log)),
+            worker: None,
+            waiters: HashMap::new(),
         }
-        Ok(())
     }
 
-    pub fn prompt(&mut self, p: &Value) -> Result<Value> {
+    pub fn options(&self) -> Value {
+        json!({"configOptions":self.settings.options(self.log.borrow().selected())})
+    }
+
+    pub fn resume(&mut self, cwd: &Path, replay: bool) -> Result<Value> {
+        let mut log = self.log.borrow_mut();
+        self.events
+            .resume(&self.settings, &mut log, cwd, replay)
+            .map_err(|e| {
+                // Repairs are already durable. If replay failed they cannot be
+                // sent as live updates before the error response.
+                let mut error = crate::rpc_error(e);
+                for notice in &log.notices {
+                    error.message.push_str("; ");
+                    error.message.push_str(notice);
+                }
+                error
+            })?;
+        drop(log);
+        // Starting a held prompt already publishes its running state.
+        if self.worker.is_some() {
+            self.events.running();
+        } else {
+            self.dequeue();
+            if self.worker.is_none() {
+                self.events.idle(None, None);
+            }
+        }
+        Ok(self.options())
+    }
+
+    pub fn prompt(&mut self, p: &Value, rid: &Value) -> Result<Option<Value>> {
         let key: Option<v2::IdempotencyKey> =
             serde::Deserialize::deserialize(&p["idempotencyKey"])?;
-        if let Some(k) = &key
-            && let Some(mid) = self.log.borrow().duplicate(k.as_ref())
-        {
-            return Ok(json!({"messageId":mid}));
-        }
         let mut log = self.log.borrow_mut();
-        let model = self.settings.model(log.config())?;
+        if let Some(k) = &key {
+            let k = k.as_ref();
+            if let Some(mid) = log.receipts.get(k) {
+                return Ok(Some(json!({"messageId":mid})));
+            }
+            if let Some(held) = log
+                .queue
+                .iter()
+                .find(|p| p.idempotency_key.as_deref() == Some(k))
+            {
+                self.waiters
+                    .entry(held.message_id.clone())
+                    .or_default()
+                    .push(rid.clone());
+                return Ok(None);
+            }
+        }
+        let model = self.settings.model(log.selected())?;
         if log.turn == 0 {
             // An empty session can outlive a change to the model catalog.
-            let selection = model.selection(&log.config().effort);
-            if &selection != log.config() {
+            let selection = model.selection(&log.selected().effort);
+            if &selection != log.selected() {
                 log.configure(selection)?;
                 self.events.context(&log);
             }
         }
         let parts = media::prompt(
             &self.settings,
-            log.config(),
+            log.selected(),
             p["prompt"].as_array().context("expected prompt blocks")?,
         )?;
-        let prompt = Submission {
+        let prompt = Rc::new(Submission {
             message_id: id(),
             cursor_id: id(),
             idempotency_key: key.map(|k| k.as_ref().to_owned()),
             parts,
-        };
-        let result = json!({"messageId":prompt.message_id});
+        });
         if self.worker.is_some() || !log.queue.is_empty() {
-            log.append(Record::Queued { prompt })?;
+            log.append(Record::Queued {
+                prompt: prompt.clone(),
+            })?;
+            self.waiters
+                .insert(prompt.message_id.clone(), vec![rid.clone()]);
             drop(log);
             self.dequeue();
+            Ok(None)
         } else {
             drop(log);
-            self.start(prompt)?;
+            self.start(&prompt)?;
+            Ok(Some(json!({"messageId":prompt.message_id})))
         }
-        Ok(result)
     }
 
     // Failure leaves the head in place for resume or a configuration change.
@@ -85,14 +125,58 @@ impl Session {
             return;
         }
         let next = self.log.borrow().queue.front().cloned();
-        if let Some(prompt) = next
-            && let Err(e) = self.start(prompt)
-        {
-            self.events.notice(&format!("Prompt queue paused: {e:#}"));
+        if let Some(prompt) = next {
+            if let Err(e) = self.start(&prompt) {
+                self.events.notice(&format!("Prompt queue paused: {e:#}"));
+            } else if let Some(ids) = self.waiters.remove(&prompt.message_id) {
+                for rid in ids {
+                    crate::success(&rid, json!({"messageId":prompt.message_id}));
+                }
+            }
         }
     }
 
-    fn start(&mut self, prompt: Submission) -> Result<()> {
+    pub fn cancel(&mut self) -> Result<()> {
+        if let Some(worker) = &self.worker {
+            worker.token.cancel();
+        }
+        self.clear_queue()
+    }
+
+    fn clear_queue(&mut self) -> Result<()> {
+        if self.log.borrow().queue.is_empty() {
+            return Ok(());
+        }
+        let cleared = self.log.borrow_mut().append(Record::QueueCleared);
+        let error = if cleared.is_ok() {
+            v2::Error::request_cancelled()
+        } else {
+            v2::Error::new(
+                -32603,
+                "Could not persist cancellation; the held prompt may remain on disk",
+            )
+        };
+        for rid in self.waiters.drain().flat_map(|(_, ids)| ids) {
+            crate::error(rid, error.clone());
+        }
+        cleared
+    }
+
+    pub async fn stop_worker(&mut self) -> Result<()> {
+        if let Some(worker) = self.worker.take() {
+            worker.token.cancel();
+            worker.done.await?;
+        }
+        Ok(())
+    }
+
+    pub async fn stop(&mut self) -> Result<()> {
+        let result = self.clear_queue();
+        self.stop_worker().await?;
+        result
+    }
+
+    fn start(&mut self, prompt: &Rc<Submission>) -> Result<()> {
         let mut log = self.log.borrow_mut();
         let config = log.config();
         let model = self.settings.model(config)?;
@@ -110,14 +194,12 @@ impl Session {
         // Prepare both views before consuming the queue entry. Even a text
         // prompt can depend on an unavailable attachment in the active prefix.
         let content = media::replay(&self.settings, &prompt.parts)?;
-        let mid = prompt.message_id.clone();
-        let cursor = prompt.cursor_id.clone();
-        let user = log.user_record(prompt);
+        let user = log.user_record(prompt.clone());
         let request = input::request(&self.settings, &log, Some(&user))?;
         log.append(user)?;
+        self.events.running();
         self.events
-            .update(json!({"sessionUpdate":"state_update","state":"running"}));
-        self.events.user(&mid, Some(&cursor), content);
+            .user(&prompt.message_id, Some(&prompt.cursor_id), content);
         self.worker = Some(Worker::start(
             self.settings.clone(),
             self.log.clone(),
@@ -134,26 +216,31 @@ impl Session {
         };
         let selection =
             self.settings
-                .select(self.log.borrow().config(), &req.config_id.0, &value.0)?;
-        if let Some(config) = selection {
-            let mut log = self.log.borrow_mut();
-            log.configure(config)?;
-            self.events.context(&log);
-            drop(log);
-            // An explicit selection can repair a queue paused by a catalog change.
-            self.dequeue();
-        }
-        Ok(self.options())
+                .select(self.log.borrow().selected(), &req.config_id.0, &value.0)?;
+        let Some(config) = selection else {
+            return Ok(self.options());
+        };
+        self.log.borrow_mut().configure(config)?;
+        let options = self.options();
+        self.events.update(json!({
+            "sessionUpdate":"config_option_update", "configOptions":options["configOptions"]
+        }));
+        self.events.context(&self.log.borrow());
+        // An explicit selection can repair a queue paused by a catalog change.
+        self.dequeue();
+        Ok(options)
     }
 
-    pub fn rewind(&self, cursor: &str) -> Result<()> {
+    pub async fn rewind(&mut self, cursor: &str) -> Result<()> {
         ensure!(
             self.events.rewind,
             "client did not advertise rewind support"
         );
-        ensure!(self.worker.is_none(), "session busy");
+        // Validate first. Cancellation can append records but cannot move the cut.
+        let end = self.log.borrow().cursor(cursor)?;
+        self.stop().await?;
         let mut log = self.log.borrow_mut();
-        log.rewind(&self.settings, cursor)?;
+        log.rewind(&self.settings, end)?;
         self.events.notices(&mut log);
         self.events
             .update(json!({"sessionUpdate":"session_rewound","cursorId":cursor}));

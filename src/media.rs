@@ -13,6 +13,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub const VIDEO_CAPABILITY: &str = "io.github.zmooter.bash-harness/video";
+const VIDEO_BLOCK: &str = "_io.github.zmooter.bash-harness/video";
+
 const MEDIA_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -134,7 +137,8 @@ pub fn prompt(settings: &Settings, config: &Config, blocks: &[Value]) -> Result<
                 let uri = b["uri"].as_str().context("missing URI")?;
                 parts.push(Part::Text(format!("[{name}: {uri}]")));
             }
-            kind @ ("image" | "audio" | "video") => {
+            kind @ ("image" | "audio" | VIDEO_BLOCK) => {
+                let kind = if kind == VIDEO_BLOCK { "video" } else { kind };
                 let mime = b["mimeType"].as_str().context("missing mimeType")?;
                 let format = FORMATS
                     .iter()
@@ -283,6 +287,7 @@ pub fn replay(settings: &Settings, parts: &[Part]) -> Result<Vec<Value>> {
             Part::Text(text) => blocks.push(json!({"type":"text","text":text})),
             Part::Media { name, .. } => {
                 let (_, kind, mime) = stored_format(name)?;
+                let kind = if kind == "video" { VIDEO_BLOCK } else { kind };
                 let mut block = json!({"type":kind,"mimeType":mime});
                 block["data"] = B64.encode(load(settings, name)?).into();
                 blocks.push(block);

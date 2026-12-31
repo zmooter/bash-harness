@@ -1,5 +1,6 @@
 //! One integration binary, with a shared ACP client and local mock Responses endpoint.
 
+mod acp;
 mod compaction;
 mod config;
 mod guidance;
@@ -8,7 +9,7 @@ mod responses;
 mod session;
 mod shell;
 
-use acp::v2;
+use ::acp::v2;
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::{
@@ -70,6 +71,8 @@ struct Harness {
     lines: Receiver<String>,
     provider: TcpListener,
     updates: Vec<Value>,
+    next_id: u64,
+    replies: std::collections::HashMap<u64, Value>,
     sid: Value,
     cwd: Value,
 }
@@ -130,6 +133,8 @@ impl Harness {
             lines,
             provider,
             updates: vec![],
+            next_id: 0,
+            replies: Default::default(),
             sid: Value::Null,
             cwd: json!(root),
         }
@@ -169,11 +174,16 @@ impl Harness {
             let _: v2::UpdateSessionNotification =
                 serde::Deserialize::deserialize(&msg["params"]).unwrap();
             self.updates.push(msg["params"]["update"].clone());
+        } else if let Some(id) = msg["id"].as_u64() {
+            assert!(
+                self.replies.insert(id, msg.clone()).is_none(),
+                "duplicate response {id}"
+            );
         }
         msg
     }
 
-    fn raw(&mut self, method: &str, mut p: Value) -> Value {
+    fn send(&mut self, method: &str, mut p: Value) -> u64 {
         if !matches!(method, "session/new" | "session/list")
             && !self.sid.is_null()
             && p["sessionId"].is_null()
@@ -183,14 +193,31 @@ impl Harness {
         if matches!(method, "session/fork" | "session/resume") && p["cwd"].is_null() {
             p["cwd"] = self.cwd.clone();
         }
-        let msg = json!({"jsonrpc":"2.0","id":1,"method":method,"params":p});
+        self.next_id += 1;
+        let msg = json!({"jsonrpc":"2.0","id":self.next_id,"method":method,"params":p});
         writeln!(self.child.stdin.as_mut().unwrap(), "{msg}").unwrap();
+        self.next_id
+    }
+
+    fn reply(&mut self, id: u64) -> Value {
         loop {
-            let reply = self.read();
-            if reply["id"] == 1 {
+            if let Some(reply) = self.replies.remove(&id) {
                 return reply;
             }
+            self.read();
         }
+    }
+
+    fn raw(&mut self, method: &str, p: Value) -> Value {
+        let id = self.send(method, p);
+        self.reply(id)
+    }
+
+    fn submit(&mut self, text: &str) -> u64 {
+        self.send(
+            "session/prompt",
+            json!({"prompt":[{"type":"text","text":text}],"idempotencyKey":text}),
+        )
     }
 
     fn rpc(&mut self, method: &str, p: Value) -> Value {

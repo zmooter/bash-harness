@@ -11,7 +11,7 @@ fn bash_history_is_one_read_only_line_per_prior_step() {
             {"type":"image","mimeType":"image/png","data":PNG}
         ]}),
     );
-    h.prompt("queued");
+    h.submit("queued");
     let inspect = r#"cat "$AGENT_SESSION""#;
     let checked = r#"
         set -e
@@ -96,7 +96,7 @@ fn bash_history_is_one_read_only_line_per_prior_step() {
         compacted["summary"][0]["text"],
         after["input"][0]["content"][0]["text"]
     );
-    // Dropping the interleaved queue record shifts indices but not the handoff source.
+    // A fork keeps the handoff, not the interleaved FIFO transitions.
     h.rpc("session/fork", json!({}));
     h.prompt("fork");
     assert_eq!(h.end()["input"][0], after["input"][0]);

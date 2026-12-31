@@ -194,7 +194,7 @@ fn compaction_preserves_prefix_and_invalidates_only_collapsed_cursors() {
     assert!(
         h.updates
             .iter()
-            .any(|u| u["toolCallId"] == "skip" && u["status"] == "cancelled")
+            .any(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "cancelled")
     );
     assert!(
         h.updates
@@ -366,4 +366,30 @@ fn compaction_reseeds_with_media() {
     h.prompt("another");
     let resumed = h.end();
     assert_eq!(resumed["input"][0], fresh["input"][0]);
+}
+
+#[test]
+fn compaction_clears_acp_context_until_a_new_measurement() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("cut");
+    h.respond(&[compact("compact", "echo summary", 0)]);
+    let body = h.respond_with_usage(
+        &[json!({"type":"message","content":[{"text":"done"}]})],
+        Value::Null,
+    );
+    h.until("state", "idle");
+    assert!(meter(&body["input"][1]).contains("last_ctx=8600/"));
+    for replay in [false, true] {
+        if replay {
+            h.replay();
+        }
+        let context = h
+            .updates
+            .iter()
+            .rev()
+            .find(|u| u["sessionUpdate"] == "usage_update")
+            .unwrap();
+        assert_eq!(context.get("used"), Some(&Value::Null));
+    }
 }

@@ -49,7 +49,7 @@ fn terminal_and_replay_use_the_final_inline_result_for_each_command() {
         let tool = h
             .updates
             .iter()
-            .position(|u| u["toolCallId"] == "silent")
+            .position(|u| u["status"] == "in_progress" && u["rawInput"]["max_inline_bytes"] == 0)
             .unwrap();
         let terminal = &h.updates[tool]["content"][0]["terminalId"];
         let start = h
@@ -195,9 +195,9 @@ fn cancellation_scope_and_timeouts() {
         call("b", "echo ready; sleep 30"),
         timeout,
     ]);
-    h.until("toolCallId", "a");
-    h.rpc("tool_call/cancel", json!({"toolCallId":"a"}));
-    let tool = h.until("toolCallId", "b");
+    let tool = h.until("status", "in_progress");
+    h.rpc("tool_call/cancel", json!({"toolCallId":tool["toolCallId"]}));
+    let tool = h.until("status", "in_progress");
     h.rpc(
         "terminal/cancel",
         json!({"terminalId":tool["content"][0]["terminalId"]}),
@@ -214,7 +214,7 @@ fn cancellation_scope_and_timeouts() {
         call("long", "echo ready; sleep 30"),
         call("skip", "touch skipped"),
     ]);
-    h.until("toolCallId", "long");
+    h.until("status", "in_progress");
     h.cancel();
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
     assert!(!dir.path().join("skipped").exists());
@@ -283,7 +283,7 @@ fn invalid_bash_arguments_never_run_and_leave_the_batch_usable() {
     let raw = h
         .updates
         .iter()
-        .find(|u| u["toolCallId"] == "both")
+        .find(|u| u["rawInput"]["compact_after"] == 0 && u["rawInput"]["timeout_sec"].is_string())
         .unwrap();
     assert_eq!(raw["rawInput"]["timeout_sec"], "1");
 }
@@ -379,28 +379,33 @@ fn finished_tool_call_updates_report_structured_raw_output_and_exit_code() {
     ]);
     let body = h.end();
     let check = |h: &Harness| {
-        let finished = |id: &str| {
+        let finished = |command: &str| {
+            let id = &h
+                .updates
+                .iter()
+                .find(|u| u["rawInput"]["command"] == command)
+                .unwrap()["toolCallId"];
             h.updates
                 .iter()
                 .rev()
                 .find(|u| {
                     u["sessionUpdate"] == "tool_call_update"
-                        && u["toolCallId"] == id
+                        && &u["toolCallId"] == id
                         && u["rawOutput"].is_object()
                 })
                 .unwrap()
         };
-        let ok = finished("ok");
+        let ok = finished("echo ok");
         assert_eq!(ok["status"], "completed");
         assert_eq!(ok["rawOutput"]["output"], tool_text(&body, "ok"));
         assert_eq!(ok["rawOutput"]["exitCode"], 0);
 
-        let fail = finished("fail");
+        let fail = finished("echo nope; exit 2");
         assert_eq!(fail["status"], "failed");
         assert_eq!(fail["rawOutput"]["output"], tool_text(&body, "fail"));
         assert_eq!(fail["rawOutput"]["exitCode"], 2);
 
-        let timed_out = finished("timeout");
+        let timed_out = finished("sleep 5");
         assert_eq!(timed_out["status"], "failed");
         assert_eq!(
             timed_out["rawOutput"]["output"],
@@ -408,7 +413,7 @@ fn finished_tool_call_updates_report_structured_raw_output_and_exit_code() {
         );
         assert!(timed_out["rawOutput"].get("exitCode").is_none());
 
-        let aborted = finished("aborted");
+        let aborted = finished("printf '%016d' 0");
         assert_eq!(aborted["status"], "failed");
         assert_eq!(aborted["rawOutput"]["output"], tool_text(&body, "aborted"));
         assert_eq!(aborted["rawOutput"]["exitCode"], 0);

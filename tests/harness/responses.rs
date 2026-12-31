@@ -78,9 +78,10 @@ fn disconnect_retracts_partial_output_and_cancels_pending_calls_before_retry() {
     let abandoned = h
         .updates
         .iter()
-        .filter(|u| u["toolCallId"] == "abandoned")
+        .filter(|u| u["sessionUpdate"] == "tool_call_update")
         .collect::<Vec<_>>();
     assert_eq!(abandoned.len(), 2);
+    assert_eq!(abandoned[0]["toolCallId"], abandoned[1]["toolCallId"]);
     assert_eq!(abandoned[0]["status"], "pending");
     assert_eq!(abandoned[1]["status"], "cancelled");
     assert!(abandoned[1]["rawInput"].is_null());
@@ -99,7 +100,7 @@ fn disconnect_retracts_partial_output_and_cancels_pending_calls_before_retry() {
     assert!(
         !h.updates
             .iter()
-            .any(|u| u["toolCallId"] == "abandoned" || u["content"] == json!([]))
+            .any(|u| u["sessionUpdate"] == "tool_call_update" || u["content"] == json!([]))
     );
 }
 
@@ -135,13 +136,14 @@ fn timeout_without_retries_reports_an_error_and_advances_the_queue() {
         json!({"request_timeout_sec":1,"max_retries":0}),
     );
     h.prompt("first");
-    h.prompt("queued");
+    let held = h.submit("queued");
     let (_stalled, _) = read_post(&h.provider);
     assert_eq!(
         h.until("sessionUpdate", "notice")["title"],
         "Responses request timed out"
     );
     assert_eq!(h.until("state", "idle")["stopReason"], "error");
+    assert!(h.reply(held)["result"]["messageId"].is_string());
     assert_eq!(h.end()["input"][2]["content"][0]["text"], "queued");
 }
 
@@ -160,7 +162,10 @@ fn timeout_reading_an_http_error_preserves_the_status() {
         h.until("sessionUpdate", "notice")["title"],
         "Responses HTTP 401 Unauthorized: timed out reading error body"
     );
-    assert_eq!(h.until("state", "idle")["stopReason"], "error");
+    let idle = h.until("state", "idle");
+    assert_eq!(idle["stopReason"], "error");
+    assert_eq!(idle["error"]["code"], -32000);
+    assert!(idle["error"]["message"].as_str().unwrap().contains("401"));
 }
 
 #[test]
@@ -218,17 +223,20 @@ fn no_retry_on_protocol_errors() {
 }
 
 #[test]
-fn cancellation_interrupts_retry_after_and_advances_queue() {
+fn cancellation_interrupts_retry_after_and_drops_held_prompts() {
     let root = tempdir().unwrap();
     let mut h = Harness::new(root.path());
     h.prompt("first");
-    h.prompt("queued");
+    let held = h.submit("queued");
     h.http_error(429, "30", "busy");
     let notice = h.until("sessionUpdate", "notice");
     assert!(notice["title"].as_str().unwrap().contains("30.0s"));
     h.cancel();
+    let later = h.submit("later");
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
-    assert_eq!(h.end()["input"][2]["content"][0]["text"], "queued");
+    assert_eq!(h.reply(held)["error"]["code"], -32800);
+    assert!(h.reply(later)["result"]["messageId"].is_string());
+    assert_eq!(h.end()["input"][2]["content"][0]["text"], "later");
 }
 
 #[test]
@@ -381,12 +389,15 @@ fn pending_tool_streams_raw_arguments_but_waits_for_the_complete_response() {
     let delta =
         json!({"type":"response.function_call_arguments.delta","output_index":1,"delta":partial});
     write!(socket, "data: {added}\n\ndata: {delta}\n\n").unwrap();
-    assert_eq!(h.until("toolCallId", "pending")["status"], "pending");
-    let preview = h.until("toolCallId", "pending");
+    assert_eq!(
+        h.until("sessionUpdate", "tool_call_update")["status"],
+        "pending"
+    );
+    let preview = h.until("sessionUpdate", "tool_call_update");
     assert_eq!(preview["rawInput"], partial);
     let done = json!({"type":"response.function_call_arguments.done","output_index":1,"arguments":item["arguments"]});
     write!(socket, "data: {done}\n\n").unwrap();
-    let ready = h.until("toolCallId", "pending");
+    let ready = h.until("sessionUpdate", "tool_call_update");
     assert_eq!(ready["status"], "pending");
     assert_eq!(ready["rawInput"]["command"], "echo once >> runs");
     assert!(
@@ -398,8 +409,14 @@ fn pending_tool_streams_raw_arguments_but_waits_for_the_complete_response() {
     let item_done = json!({"type":"response.output_item.done", "output_index":1,"item":item});
     let complete = json!({"type":"response.completed","response":{"output":[{"type":"reasoning","summary":[]},item]}});
     write!(socket, "data: {item_done}\n\ndata: {complete}\n\n").unwrap();
-    assert_eq!(h.until("toolCallId", "pending")["status"], "in_progress");
-    assert_eq!(h.until("toolCallId", "pending")["status"], "completed");
+    assert_eq!(
+        h.until("sessionUpdate", "tool_call_update")["status"],
+        "in_progress"
+    );
+    assert_eq!(
+        h.until("sessionUpdate", "tool_call_update")["status"],
+        "completed"
+    );
     h.end();
     assert_eq!(
         fs::read_to_string(root.path().join("runs")).unwrap(),
@@ -417,12 +434,18 @@ fn cancelling_a_stream_clears_messages_and_pending_tools() {
     let added = json!({"type":"response.output_item.added", "output_index":1,"item":call("abandoned", "touch bad")});
     write!(socket, "data: {delta}\n\ndata: {added}\n\n").unwrap();
     let chunk = h.until("sessionUpdate", "agent_message_chunk");
-    assert_eq!(h.until("toolCallId", "abandoned")["status"], "pending");
+    assert_eq!(
+        h.until("sessionUpdate", "tool_call_update")["status"],
+        "pending"
+    );
     h.cancel();
     let clear = h.until("sessionUpdate", "agent_message");
     assert_eq!(clear["messageId"], chunk["messageId"]);
     assert_eq!(clear["content"], json!([]));
-    assert_eq!(h.until("toolCallId", "abandoned")["status"], "cancelled");
+    assert_eq!(
+        h.until("sessionUpdate", "tool_call_update")["status"],
+        "cancelled"
+    );
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
     assert!(!root.path().join("bad").exists());
 }
@@ -468,4 +491,117 @@ fn heartbeats_cannot_extend_the_absolute_deadline() {
     );
     assert!(start.elapsed() < Duration::from_millis(900));
     assert_eq!(h.until("state", "idle")["stopReason"], "error");
+}
+
+#[test]
+fn interrupted_and_overlapping_replays_do_not_reset_the_stream() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("first");
+    h.end();
+    h.prompt_image();
+    let mut stream = open_stream(&h);
+    let delta = json!({"type":"response.output_text.delta","delta":"partial"});
+    writeln!(stream, "data: {delta}\n").unwrap();
+    let mid = h.until("sessionUpdate", "agent_message_chunk")["messageId"].clone();
+    let replay = json!({"replayFrom":{"type":"start"}});
+    let media = dir.path().join("media");
+    let missing = dir.path().join("missing");
+    fs::rename(&media, &missing).unwrap();
+    h.updates.clear();
+    assert!(h.raw("session/resume", replay.clone())["error"].is_object());
+    assert_eq!(h.updates[0]["sessionUpdate"], "user_message");
+    assert!(
+        !h.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "replay_complete")
+    );
+    fs::rename(missing, media).unwrap();
+    h.updates.clear();
+    let first = h.send("session/resume", replay.clone());
+    let second = h.send("session/resume", replay);
+    for id in [first, second] {
+        assert!(h.reply(id)["result"].is_object());
+        let end = h.updates.len();
+        assert_eq!(h.updates[end - 4]["messageId"], mid);
+        assert_eq!(h.updates[end - 4]["content"][0]["text"], "partial");
+        assert_eq!(h.updates[end - 3]["sessionUpdate"], "replay_complete");
+        assert_eq!(h.updates[end - 1]["state"], "running");
+        assert_eq!(
+            h.updates
+                .iter()
+                .filter(|u| u["sessionUpdate"] == "replay_complete")
+                .count(),
+            1
+        );
+        h.updates.clear();
+    }
+    let done = json!({"type":"response.completed","response":{"output":[{"type":"message","content":[{"text":"final"}]}]}});
+    writeln!(stream, "data: {done}\n").unwrap();
+    let final_message = h.until("sessionUpdate", "agent_message");
+    assert_eq!(final_message["messageId"], mid);
+    assert_eq!(final_message["content"][0]["text"], "final");
+    assert_eq!(h.until("state", "idle")["stopReason"], "end_turn");
+}
+
+#[test]
+fn active_replay_preserves_interleaved_previews_until_cancel() {
+    let dir = tempdir().unwrap();
+    let mut h = Harness::new(dir.path());
+    h.prompt("stream");
+    let mut socket = open_stream(&h);
+    // Deliberately different from output-index order. The message and thought
+    // even share an index: neither a replay nor a retraction may merge them.
+    for event in [
+        json!({"type":"response.output_text.delta","output_index":2,"delta":"hel"}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{
+            "type":"function_call","name":"bash","call_id":"x","arguments":""}}),
+        json!({"type":"response.reasoning_summary_text.delta","output_index":2,"delta":"plan"}),
+        json!({"type":"response.output_text.delta","output_index":2,"delta":"lo"}),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"command\":"}),
+    ] {
+        writeln!(socket, "data: {event}\n").unwrap();
+    }
+    let message = h.until("sessionUpdate", "agent_message_chunk")["messageId"].clone();
+    let tool = h.until("status", "pending")["toolCallId"].clone();
+    let thought = h.until("sessionUpdate", "agent_thought_chunk")["messageId"].clone();
+    let partial = h.until("status", "pending");
+    assert_eq!(partial["rawInput"], r#"{"command":"#);
+    let replay = |h: &mut Harness, expected: &Value| {
+        h.updates.clear();
+        h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
+        let i = h
+            .updates
+            .iter()
+            .position(|u| u["sessionUpdate"] == "replay_complete")
+            .unwrap();
+        assert_eq!(h.updates[i - 3]["messageId"], message);
+        assert_eq!(h.updates[i - 3]["content"][0]["text"], "hello");
+        assert_eq!(&h.updates[i - 2], expected);
+        assert_eq!(h.updates[i - 1]["messageId"], thought);
+        assert_eq!(h.updates[i - 1]["content"][0]["text"], "plan");
+    };
+    replay(&mut h, &partial);
+    let done = json!({"type":"response.function_call_arguments.done","output_index":0,"arguments":r#"{"command":"touch bad"}"#});
+    writeln!(socket, "data: {done}\n").unwrap();
+    let complete = h.until("status", "pending");
+    assert_eq!(complete["toolCallId"], tool);
+    assert_eq!(complete["rawInput"]["command"], "touch bad");
+    replay(&mut h, &complete);
+    h.updates.clear();
+    h.cancel();
+    assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
+    for mid in [message, thought] {
+        assert!(
+            h.updates
+                .iter()
+                .any(|u| u["messageId"] == mid && u["content"] == json!([]))
+        );
+    }
+    assert!(
+        h.updates
+            .iter()
+            .any(|u| u["toolCallId"] == tool && u["status"] == "cancelled")
+    );
+    assert!(!dir.path().join("bad").exists());
 }

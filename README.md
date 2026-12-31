@@ -8,7 +8,7 @@ A Linux [ACP v2](https://agentclientprotocol.com/) server for the OpenAI Respons
 
 ## Run
 
-Build with stable Rust. You need Bash on `PATH` and Linux with `memfd_create` and `/proc/self/fd`.
+Build with stable Rust. You need Bash on `PATH` and Linux 6.9+ with process-group pidfd signaling, `memfd_create` and `/proc/self/fd`.
 
 ```sh
 cargo build --release --locked
@@ -64,7 +64,13 @@ Stdin and stdout carry newline-delimited JSON-RPC 2.0 using the ACP v2 preview i
 {"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"SESSION_ID","idempotencyKey":"submission-1","prompt":[{"type":"text","text":"Summarize this workspace."}]}}
 ```
 
-Keep stdin open. A prompt returns a `messageId` without waiting for generation. Retry with the same `idempotencyKey` to avoid duplicate submissions. Read `session/update` notifications through the idle `state_update`.
+Keep stdin open. Use strings or integers from `-9007199254740991` through `9007199254740991` as request IDs. Give each outstanding request its own ID. The harness negotiates v2 for clients requesting version 2 or higher; v1 alone is unsupported.
+
+A prompt returns a `messageId` when inserted into the conversation, **not** when queued or when generation finishes. Keep reading `session/update` notifications and matching replies by ID while prompts are pending. On generation failure, the idle `state_update` carries `stopReason: "error"` and an `error` object.
+
+Retry a submission with the same `idempotencyKey` and a fresh request ID. While held, all retries share its eventual outcome. Inserted keys are scoped to the session and survive restart as long as the message is retained. Rewinding removes the message, but retries still return its original ID until close or disconnect. Use a **new key** for an edit. Forks do not inherit submission keys.
+
+No native MCP transports are advertised. Omit `mcpServers` or send `[]`. One deliberate exception: T3 Code sends a stdio list containing `t3-code` even without an advertised transport. When the bridge command matches `T3_ACP_MCP_NODE` in the launch environment, the harness ignores that list, never launches its entries, and leaves T3's separately supplied Bash bridge available.
 
 ### Rendering updates
 
@@ -74,27 +80,27 @@ Keep stdin open. A prompt returns a `messageId` without waiting for generation. 
 | `tool_call_update` | Replace `rawInput` by `toolCallId`. While `pending` it may be a partial JSON **string**. | Complete arguments replace the string. Only a saved response can start a command. `rawOutput` includes `output` and, when available, `exitCode`. |
 | `terminal_output_chunk` | Base64-decode and append bytes by `terminalId`. | Decode `terminal_update.output.data` and **replace** the preview. |
 
-On cancellation, failure or retry, empty snapshots clear provisional messages and abandoned tools become `cancelled`. Replay sends snapshots without provisional chunks.
+On cancellation, failure or retry, empty snapshots clear provisional messages and abandoned tools become `cancelled`. Tool and terminal IDs are local to the harness, not provider call IDs. Use the terminal reference in the tool's `content` to associate them. Replay sends replacement snapshots, including current partial output if a turn is running.
 
 ### Session operations
 
-Only one session is active. While a turn runs, further prompts queue on disk in order. Open, fork or rewind while idle.
+One connection can have multiple active sessions. Each runs one foreground turn at a time and holds further prompts on disk in order. Closing stdin stops current work but leaves held prompts for resume. Explicit cancellation or close drops them instead.
 
 | Method | Behavior |
 | --- | --- |
-| `session/cancel` | Notification. Stop the foreground turn and start the next queued prompt. |
+| `session/cancel` | Notification. Stop the foreground turn and drop earlier held prompts (`-32800` for each request). Later submissions are unaffected. |
 | `tool_call/cancel`, `terminal/cancel` | Requests. Stop just the matching command and let the model continue. |
-| `session/close` | Cancel the turn and leave queued prompts for resume. |
-| `session/resume` | Send `sessionId` and the saved `cwd`. Include `"replayFrom":{"type":"start"}` for full history through `replay_complete`; omit for no replay. After replay, expect any recovery notices, the current title (if set), context usage and `state_update` before the response. |
-| `session/fork` | Send `sessionId` and `cwd` (which may differ). Copy through the end or up to a `cursorId`, keeping the current settings, with fresh scratch and no queue. |
-| `session/rewind` | Permanently cut the transcript at `cursorId`. Requires an empty queue. Keep the session ID, title, settings, cwd and scratch. **Workspace files are not rolled back.** |
+| `session/close` | Cancel the turn, discard held prompts, stop session process groups and release the session. |
+| `session/resume` | Send `sessionId` and the saved `cwd`. Include `"replayFrom":{"type":"start"}` for full history through `replay_complete`; omit for no replay. Resuming an active session does not restart or interrupt its turn. After replay, expect any recovery notices, the current title (if set), context usage and `state_update` before the response. |
+| `session/fork` | Send `sessionId` and `cwd` (which may differ). Copy through the end or up to a `cursorId`, keeping the current settings, with fresh scratch and no queue. A running source requires a cursor and stays active. |
+| `session/rewind` | Cancel foreground and held work, stop session process groups and permanently cut the transcript at `cursorId`. Keep the session ID, title, settings, cwd and scratch. **Workspace files are not rolled back.** |
 | `session/list`, `session/set_title`, `session/delete` | Manage saved sessions. Delete removes the ledger and scratch, not shared media or spill logs. |
 
-A cursor points **before** a user message. Advertise `capabilities.session.cursors: {}` for forkable `cursor_update` positions or `rewind: {}` as above for both operations. Compaction expires cursors in replaced history.
+A cursor points **before** a user message. Forkable `cursor_update` positions require no client capability. Advertise `capabilities.session.rewind: {}` as above to enable rewind too. Compaction expires cursors in replaced history.
 
 ### Changing model or effort
 
-Use `session/set_config_option` while idle. Reasserting the current value is harmless even during a turn. A real change keeps the conversation, tool results, handoffs and guidance, with two differences:
+Use `session/set_config_option` at any time. A change updates the selected options immediately and applies to the next turn, including held prompts. The current turn finishes with its original model and effort. Reasserting the current value is a no-op. A real change keeps the conversation, tool results, handoffs and guidance, with two differences:
 
 - Earlier reasoning stays in ACP replay but is never sent to the provider again, even if you switch back. Pre-switch assistant messages and function calls are replayed as fresh Responses inputs without provider output IDs (keeping visible text, refusals, `phase` and `call_id`), system instructions update with the new model and effort, and a standalone notice is inserted at the switch boundary while pre-switch history remains active. `last_ctx` resets until the next measurement. A smaller window does not shorten the conversation automatically.
 - Unsupported saved attachments in prompts, the queue, results and handoffs become text for the model, e.g. `[image/png, 12345 bytes: /path/to/file.png] (media omitted: unsupported by current model)`. Bash can still use the path. ACP keeps the originals, and switching back restores attachments still in context.
@@ -121,7 +127,7 @@ Guidance appears before the user's prompt in step 1 of model input and `$AGENT_S
 | `$AGENT_SCRATCH` | Session directory for persistent scripts and temporary files. |
 | `$AGENT_MEDIA` | Per-call directory. Copy files here for the model to inspect. Removed after the call. |
 
-**Timeout:** 120 seconds by default; positive fractions are allowed. Timeout and cancellation terminate the process group and preserve partial output. Background jobs can survive normal exit. Redirect their output, save their PIDs and clean them up. Use `wait` for work that must finish within a call.
+**Timeout:** 120 seconds by default; positive fractions are allowed. Timeout and cancellation terminate the process group and preserve partial output. Background jobs can survive normal Bash exit. Redirect their output, save their PIDs and clean them up. Close, delete, rewind and harness shutdown kill remaining processes in the session's Bash process groups. This is not containment: processes that leave the group (for example via `setsid`) can escape cleanup. Use `wait` for work that must finish within a call.
 
 **Output:** `max_inline_bytes` limits combined stdout and stderr in raw bytes (default 32 KiB, maximum 32 MiB). Higher values are rejected before Bash runs. The terminal can preview a prefix within this budget, in batches of up to 32 KiB about every 100 ms. Short commands may finish before the first batch. `0` hides the preview, not diagnostics or the log path. Compaction calls never stream provisional output.
 
@@ -159,11 +165,13 @@ Put files directly in `$AGENT_MEDIA`, not in subdirectories. Each attachment is 
 | --- | --- | --- |
 | `image` | PNG, JPEG, GIF, WebP | Decode in the declared format with a 128 MiB allocation budget. |
 | `audio` | WAV, MP3 | File signature and size. |
-| `video` | MP4, WebM | File signature and size. Requires client and provider support for `input_video` with `video_url`. |
+| `video` | MP4, WebM | File signature and size. Requires the ACP extension below for prompts and provider support for `input_video` with `video_url`. |
+
+Video is not a standard ACP v2 block. When configured, the harness advertises `"io.github.zmooter.bash-harness/video": {}` under `capabilities.session.prompt._meta`. Send `type: "_io.github.zmooter.bash-harness/video"` with `mimeType` and base64 `data`. Image and audio use their standard ACP types. The selected model must support the submitted modality.
 
 ## Context and compaction
 
-A user prompt is one step. A model response with all its tool results is another. After each step the model receives a separate `user` message, for example `[step=1 | last_ctx=0/200000 (0%)]`. The final response's meter appears on the next request. `last_ctx` is the latest `usage.input_tokens` reported since the last settings change, not an estimate: it excludes that response and subsequent tool results. Past meters keep their original values. ACP `usage_update` reports the current window as `size` and clears `used` with `null` when no applicable measurement exists.
+A user prompt is one step. A model response with all its tool results is another. After each step the model receives a separate `user` message, for example `[step=1 | last_ctx=0/200000 (0%)]`. The final response's meter appears on the next request. `last_ctx` is the latest `usage.input_tokens` reported since the last settings change, not an estimate: it excludes that response and subsequent tool results. Past meters keep their original values. ACP `usage_update` reports the current window as `size` and clears `used` with `null` when no applicable measurement exists, including after a compaction until the provider reports a new count.
 
 The model is instructed to compact at natural boundaries and before continuing at 80% or higher. The harness does not enforce that threshold or summarize automatically. A handoff still shows the **pre-compaction** measurement; the next reported count reflects the cut.
 

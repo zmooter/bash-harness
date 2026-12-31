@@ -3,14 +3,15 @@ use crate::{
     config::Settings,
     id,
     ledger::{ResponseItem, arguments},
-    wire::{Events, PREVIEW_INTERVAL},
+    wire::{self, Events, PREVIEW_INTERVAL},
 };
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use futures_util::TryStreamExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io,
+    rc::Rc,
     time::{Duration, Instant, SystemTime},
 };
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
@@ -22,97 +23,147 @@ pub struct Response {
     pub reason: &'static str,
 }
 
+// Each provisional entity owns its ACP identity and its replayable content.
+// The two maps share a single order of first appearance.
+#[derive(Default)]
+pub struct Drafts {
+    messages: BTreeMap<(usize, bool), Message>,
+    calls: BTreeMap<usize, PendingCall>,
+}
+
+struct Message {
+    id: String,
+    order: usize,
+    text: String,
+}
+
 struct PendingCall {
     id: String,
+    order: usize,
+    provider_id: String,
     name: String,
-    partial: Option<String>,
+    input: Value,
+    // Only deltas not yet published are buffered. None means final.
+    unsent: Option<String>,
     last_update: Option<Instant>,
 }
 
-impl PendingCall {
-    // Both function_call_arguments.done and output_item.done can finalize the
-    // same input. Publish it once and release the accumulated string.
-    fn ready(&mut self, events: &Events, item: &Value) {
-        if self.partial.take().is_some() {
-            events.pending_tool(&self.id, &self.name, &arguments(item));
+impl Drafts {
+    fn next_order(&self) -> usize {
+        self.messages.len() + self.calls.len()
+    }
+
+    pub fn replay(&self, events: &Events) {
+        let mut updates = vec![Value::Null; self.next_order()];
+        for (&(_, thought), m) in &self.messages {
+            let text = json!({"type":"text", "text":m.text});
+            updates[m.order] = wire::message(&m.id, thought, vec![text]);
+        }
+        for call in self.calls.values() {
+            updates[call.order] = wire::pending(&call.id, &call.name, &call.input);
+        }
+        for update in updates {
+            events.update(update);
         }
     }
 }
 
-// One attempt owns its provisional ACP updates through the response ledger write.
-// Dropping a cancelled future must clean them up just like a failed read.
+// One attempt owns the drafts through the ledger write. Dropping it after
+// cancellation or a failed read/write retracts any unmatched entities.
 pub struct Preview {
-    events: Events,
-    messages: BTreeMap<(usize, bool), String>,
-    calls: BTreeMap<usize, PendingCall>,
+    events: Rc<Events>,
 }
 
 impl Drop for Preview {
     fn drop(&mut self) {
-        for (&(_, thought), mid) in &self.messages {
-            self.events.message(mid, thought, vec![]);
+        let drafts = self.events.drafts.take();
+        for ((_, thought), m) in drafts.messages {
+            self.events.update(wire::message(&m.id, thought, vec![]));
         }
-        for call in self.calls.values() {
+        for call in drafts.calls.values() {
             self.events.abandon_tool(&call.id);
         }
     }
 }
 
 impl Preview {
-    // Unmatched deltas (including those omitted from an incomplete response)
-    // are still provisional. Drop clears them, not the committed snapshots.
-    pub fn publish(mut self, items: &[ResponseItem]) {
+    pub fn publish(self, items: &[ResponseItem]) {
+        let mut drafts = self.events.drafts.borrow_mut();
         for group in ResponseItem::groups(items) {
             let data = &group[0];
             if data.is_call() {
-                self.calls.retain(|_, call| data.item["call_id"] != call.id);
+                if data.preview_order.is_none() {
+                    self.events.saved_tool(data);
+                }
+                drafts.calls.retain(|_, call| call.id != data.acp_id);
             } else if self.events.agent(group) {
-                self.messages.retain(|_, mid| *mid != data.acp_id);
+                drafts.messages.retain(|_, m| m.id != data.acp_id);
             }
         }
     }
 
-    fn delta(&mut self, index: usize, thought: bool, text: &str) {
-        let mid = self.messages.entry((index, thought)).or_insert_with(id);
-        self.events.delta(mid, thought, text);
-    }
-
-    fn tool(&mut self, index: usize, item: &Value, done: bool) {
-        let Some(call_id) = item["call_id"].as_str() else {
-            return;
-        };
-        let name = item["name"].as_str().unwrap_or("bash");
-        let call = self.calls.entry(index).or_insert_with(|| PendingCall {
-            id: call_id.to_owned(),
-            name: name.to_owned(),
-            partial: Some(item["arguments"].as_str().unwrap_or_default().to_owned()),
-            last_update: None,
-        });
-        if done {
-            call.ready(&self.events, item);
-        } else {
-            self.events
-                .pending_tool(&call.id, &call.name, &item["arguments"]);
+    fn delta(&self, index: usize, thought: bool, text: &str, paragraph: bool) {
+        let mut drafts = self.events.drafts.borrow_mut();
+        let order = drafts.next_order();
+        let message = drafts
+            .messages
+            .entry((index, thought))
+            .or_insert_with(|| Message {
+                id: id(),
+                order,
+                text: String::new(),
+            });
+        let start = message.text.len();
+        if paragraph && start > 0 {
+            message.text.push_str("\n\n");
         }
+        message.text.push_str(text);
+        self.events
+            .delta(&message.id, thought, &message.text[start..]);
     }
 
-    fn arguments(&mut self, index: usize, event: &Value) {
-        let Some(call) = self.calls.get_mut(&index) else {
+    // Both arguments.done and output_item.done can finish one call. Publish
+    // complete input once; never parse partial JSON or replay unsent bytes.
+    fn tool(&self, index: usize, item: &Value, done: bool) {
+        let mut drafts = self.events.drafts.borrow_mut();
+        if let Some(provider_id) = item["call_id"].as_str() {
+            let order = drafts.next_order();
+            drafts.calls.entry(index).or_insert_with(|| PendingCall {
+                id: id(),
+                order,
+                provider_id: provider_id.into(),
+                name: item["name"].as_str().unwrap_or("bash").into(),
+                input: item["arguments"].clone(),
+                unsent: Some(String::new()),
+                last_update: None,
+            });
+        }
+        let Some(call) = drafts.calls.get_mut(&index) else {
             return;
         };
-        if event.get("arguments").is_some() {
-            call.ready(&self.events, event);
-        } else if let (Some(raw), Some(delta)) = (&mut call.partial, event["delta"].as_str()) {
-            // rawInput replaces rather than appends. Never parse partial JSON.
-            raw.push_str(delta);
+        let Some(buffer) = &mut call.unsent else {
+            return;
+        };
+        if done {
+            call.input = arguments(item);
+            call.unsent = None;
+        } else if let Some(delta) = item["delta"].as_str() {
+            buffer.push_str(delta);
             if call
                 .last_update
-                .is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL)
+                .is_some_and(|t| t.elapsed() < PREVIEW_INTERVAL)
             {
-                self.events.pending_tool(&call.id, &call.name, raw);
-                call.last_update = Some(Instant::now());
+                return;
             }
+            match &mut call.input {
+                Value::String(raw) => raw.push_str(buffer),
+                _ => call.input = Value::String(std::mem::take(buffer)),
+            }
+            buffer.clear();
+            call.last_update = Some(Instant::now());
         }
+        self.events
+            .update(wire::pending(&call.id, &call.name, &call.input));
     }
 }
 
@@ -129,13 +180,11 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(events: &Events) -> Self {
+    fn new(events: &Rc<Events>) -> Self {
         Self {
             thoughts: BTreeMap::new(),
             preview: Preview {
                 events: events.clone(),
-                messages: BTreeMap::new(),
-                calls: BTreeMap::new(),
             },
             done: BTreeMap::new(),
         }
@@ -163,11 +212,7 @@ impl Stream {
             .unwrap_or_default();
         let start = thought.start;
         let new_part = thought.last_part.replace(part) != Some(part);
-        if new_part && self.preview.messages.contains_key(&(start, true)) {
-            self.preview.delta(start, true, &format!("\n\n{text}"));
-        } else {
-            self.preview.delta(start, true, text);
-        }
+        self.preview.delta(start, true, text, new_part);
     }
 
     fn event(&mut self, data: &str) -> Result<Option<Response>> {
@@ -179,14 +224,15 @@ impl Stream {
         match kind {
             "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(text) = event["delta"].as_str() {
-                    self.preview.delta(index, false, text);
+                    self.preview.delta(index, false, text, false);
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 self.thought_delta(index, &event)
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
-                self.preview.arguments(index, &event)
+                self.preview
+                    .tool(index, &event, event.get("arguments").is_some())
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let done = kind == "response.output_item.done";
@@ -225,28 +271,37 @@ impl Stream {
         };
         ensure!(incomplete || !output.is_empty(), "empty model response");
         let mut items = Vec::with_capacity(output.len());
+        let drafts = self.preview.events.drafts.borrow();
         // The final output determines the groups. The first streamed item may
         // follow one or more items that had no deltas.
         for group in output.chunk_by_mut(|(_, a), (_, b)| ResponseItem::same_thought(a, b)) {
             let item = &group[0].1;
-            let acp_id = match item["type"].as_str() {
+            let matched = match item["type"].as_str() {
                 Some("function_call") => {
                     ensure!(item["call_id"].is_string(), "missing call_id");
-                    id()
+                    drafts
+                        .calls
+                        .get(&group[0].0)
+                        .filter(|c| c.provider_id == item["call_id"])
+                        .map(|c| (&c.id, c.order))
                 }
                 Some("message" | "reasoning") => {
                     let thought = item["type"] == "reasoning";
                     group
                         .iter()
-                        .find_map(|(index, _)| self.preview.messages.get(&(*index, thought)))
-                        .cloned()
-                        .unwrap_or_else(id)
+                        .find_map(|(index, _)| drafts.messages.get(&(*index, thought)))
+                        .map(|m| (&m.id, m.order))
                 }
                 other => bail!("unsupported Responses output: {other:?}"),
+            };
+            let (acp_id, preview_order) = match matched {
+                Some((id, order)) => (id.clone(), Some(order)),
+                None => (id(), None),
             };
             for (_, item) in group {
                 items.push(ResponseItem {
                     acp_id: acp_id.clone(),
+                    preview_order,
                     item: item.take(),
                 });
             }
@@ -290,7 +345,7 @@ fn stream_error(error: reqwest::Error) -> io::Error {
 pub async fn stream(
     settings: &Settings,
     request: reqwest::Request,
-    events: &Events,
+    events: &Rc<Events>,
 ) -> Result<(Response, Preview)> {
     // Cloning a buffered JSON request shares the serialized bytes, including
     // inline attachments. Never rebuild a step or rerun its tools on retry.
@@ -387,9 +442,7 @@ async fn http_error(response: reqwest::Response) -> anyhow::Error {
     let status = response.status();
     let text = match response.text().await {
         Ok(text) => text,
-        Err(e) if e.is_timeout() => {
-            return anyhow!("Responses HTTP {status}: timed out reading error body");
-        }
+        Err(e) if e.is_timeout() => "timed out reading error body".into(),
         Err(_) => String::new(),
     };
     let error = serde_json::from_str::<Value>(&text).unwrap_or_default();
@@ -398,7 +451,12 @@ async fn http_error(response: reqwest::Response) -> anyhow::Error {
         None if text.trim().is_empty() => "request failed",
         None => text.trim(),
     };
-    anyhow!("Responses HTTP {status}: {message}")
+    let code = if status == reqwest::StatusCode::UNAUTHORIZED {
+        -32000
+    } else {
+        -32603
+    };
+    acp::v2::Error::new(code, format!("Responses HTTP {status}: {message}")).into()
 }
 
 // A blank line or EOF dispatches the buffered SSE event. Ignore other fields
@@ -428,14 +486,9 @@ async fn read_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn test_stream() -> Stream {
-        Stream::new(&Events {
-            sid: "test".into(),
-            cursors: false,
-            rewind: false,
-        })
+        Stream::new(&Events::new("test".into(), false))
     }
 
     fn feed(event: Value) -> Result<Response> {
@@ -484,10 +537,14 @@ mod tests {
     fn empty_output_falls_back_to_done_items_at_their_original_indices() {
         let mut stream = test_stream();
         // Preserve the message ID even with gaps in the provider's indices.
-        stream
-            .preview
-            .messages
-            .insert((2, false), "streamed".into());
+        stream.preview.events.drafts.borrow_mut().messages.insert(
+            (2, false),
+            Message {
+                id: "streamed".into(),
+                order: 0,
+                text: String::new(),
+            },
+        );
         for (index, kind) in [(2, "message"), (0, "reasoning")] {
             let done = json!({"type":"response.output_item.done","output_index":index,
                 "item":{"type":kind,"content":[]}});
@@ -497,7 +554,7 @@ mod tests {
         assert_eq!(response.items[0].item["type"], "reasoning");
         assert_eq!(response.items[1].item["type"], "message");
         assert_eq!(response.items[1].acp_id, "streamed");
-        stream.preview.messages.clear();
+        stream.preview.events.drafts.borrow_mut().messages.clear();
     }
 
     #[test]

@@ -129,13 +129,13 @@ fn model_selection_uses_catalog_defaults_and_switches_only_between_turns() {
             .any(|u| u["sessionUpdate"] == "config_option_update")
     );
     assert_eq!(h.rpc(SET_OPTION, option("model", "second")), selected);
-    assert_eq!(
-        h.raw(SET_OPTION, option("effort", "high"))["error"]["code"],
-        -32602
-    );
-    assert_eq!(
-        h.raw(SET_OPTION, option("model", "first"))["error"]["message"],
-        "session busy"
+    let next_selection = h.rpc(SET_OPTION, option("model", "first"));
+    assert_eq!(next_selection["configOptions"][0]["currentValue"], "first");
+    assert!(
+        h.updates
+            .iter()
+            .any(|u| u["sessionUpdate"] == "config_option_update"
+                && u["configOptions"] == next_selection["configOptions"])
     );
     let thought = json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[{"text":"plan"}]});
     let progress = json!({
@@ -156,6 +156,8 @@ fn model_selection_uses_catalog_defaults_and_switches_only_between_turns() {
     );
     assert!(!instructions.contains("AGENT_MEDIA"));
     let batch = h.end();
+    assert_eq!(batch["model"], "second");
+    assert_eq!(batch["reasoning"]["effort"], "none");
     assert_eq!(
         &batch["input"].as_array().unwrap()[2..5],
         &[thought, progress, tool]
@@ -163,7 +165,7 @@ fn model_selection_uses_catalog_defaults_and_switches_only_between_turns() {
     fs::write(guidance, "changed guidance").unwrap();
     let selected = h.rpc(SET_OPTION, option("model", "first"));
     let cleared = json!({"sessionUpdate":"usage_update","used":null,"size":20000});
-    assert_eq!(h.updates.last().unwrap(), &cleared);
+    assert!(h.updates.contains(&cleared));
     h.rpc("session/close", json!({}));
     h.updates.clear();
     let resumed = h.rpc("session/resume", json!({"replayFrom":{"type":"start"}}));
@@ -389,7 +391,7 @@ fn unavailable_settings_pause_the_queue_until_restored() {
     let mut h = Harness::new(root.path());
     h.prompt_image();
     let _held = read_post(&h.provider);
-    let queued = h.prompt("queued");
+    h.submit("queued");
     let sid = h.sid.clone();
     drop(h);
 
@@ -421,7 +423,13 @@ fn unavailable_settings_pause_the_queue_until_restored() {
     let request = h.end();
     assert_eq!(request["reasoning"]["effort"], "low");
     assert_eq!(request["input"][2]["content"][0]["text"], "queued");
-    assert_eq!(h.prompt("queued"), queued);
+    let mid = h
+        .updates
+        .iter()
+        .find(|u| u["sessionUpdate"] == "user_message")
+        .unwrap()["messageId"]
+        .clone();
+    assert_eq!(h.prompt("queued"), mid);
 }
 
 #[test]
@@ -430,8 +438,11 @@ fn switching_resumes_a_paused_queue_and_preserves_a_media_only_prompt() {
     let mut h = Harness::new(dir.path());
     h.prompt("first");
     let _held = read_post(&h.provider);
-    let queued = h.prompt("queued");
-    h.prompt_image();
+    h.submit("queued");
+    h.send(
+        "session/prompt",
+        json!({"prompt":[{"type":"image","mimeType":"image/png","data":PNG}]}),
+    );
     let sid = h.sid.clone();
     drop(h);
 
@@ -444,7 +455,11 @@ fn switching_resumes_a_paused_queue_and_preserves_a_media_only_prompt() {
     h.rpc("session/resume", json!({}));
     assert_eq!(h.updates.last().unwrap()["state"], "idle");
     h.rpc(SET_OPTION, option("model", "text"));
-    assert!(h.updates.iter().any(|u| u["messageId"] == queued));
+    assert!(
+        h.updates
+            .iter()
+            .any(|u| u["content"][0]["text"] == "queued")
+    );
     let body = h.end();
     assert_eq!(body["model"], "text");
     assert!(meter(&body["input"][2]).contains("Model or reasoning effort changed"));
@@ -488,7 +503,10 @@ fn rewind_to_start_restores_guidance_and_keeps_session_preferences() {
     h.rpc(SET_OPTION, option("model", "text"));
     h.rpc(SET_OPTION, option("effort", "none"));
     h.rpc("session/rewind", json!({"cursorId":cursor}));
-    h.prompt("start");
+    h.rpc(
+        "session/prompt",
+        json!({"prompt":[{"type":"text","text":"start"}],"idempotencyKey":"revised"}),
+    );
     let next = h.end();
     assert_eq!(next["input"], initial["input"]);
     assert_ne!(initial["instructions"], next["instructions"]);
