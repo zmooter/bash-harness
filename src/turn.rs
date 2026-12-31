@@ -216,9 +216,7 @@ impl Turn {
             }
             // The selection is fixed throughout the turn.
             let out = capture.render(&self.settings, log.config());
-            let handoff = after
-                .map(|step| input::handoff(&log, step, &call.acp_id, &out))
-                .transpose()?;
+            let handoff = after.map(|step| input::handoff(&log, step, &call.acp_id));
             Ok::<_, anyhow::Error>((out, handoff))
         }
         .await;

@@ -137,16 +137,29 @@ fn model_selection_uses_catalog_defaults_and_switches_only_between_turns() {
         h.raw(SET_OPTION, option("model", "first"))["error"]["message"],
         "session busy"
     );
-    let thought =
-        json!({"type":"reasoning","encrypted_content":"opaque","summary":[{"text":"plan"}]});
-    let body = h.respond(&[thought.clone(), call("test", "echo output")]);
+    let thought = json!({"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[{"text":"plan"}]});
+    let progress = json!({
+        "type":"message", "id":"msg_1", "status":"completed", "role":"assistant", "phase":"commentary",
+        "content":[{"type":"output_text", "text":"Checking", "annotations":[]}]
+    });
+    let mut tool = call("test", "echo output");
+    tool["id"] = json!("fc_1");
+    tool["status"] = json!("completed");
+    let body = h.respond(&[thought.clone(), progress.clone(), tool.clone()]);
     assert_eq!(body["reasoning"]["effort"], "none");
     assert!(body.get("max_output_tokens").is_none());
+    // Switches before the first prompt never emit a switch notice.
+    assert_eq!(body["input"].as_array().unwrap().len(), 2);
     let instructions = body["instructions"].as_str().unwrap();
-    assert!(instructions.starts_with("You are running as second in bash-harness on "));
+    assert!(
+        instructions.starts_with("You are running as second (effort: none) in bash-harness on ")
+    );
     assert!(!instructions.contains("AGENT_MEDIA"));
     let batch = h.end();
-    assert_eq!(batch["input"][2], thought);
+    assert_eq!(
+        &batch["input"].as_array().unwrap()[2..5],
+        &[thought, progress, tool]
+    );
     fs::write(guidance, "changed guidance").unwrap();
     let selected = h.rpc(SET_OPTION, option("model", "first"));
     let cleared = json!({"sessionUpdate":"usage_update","used":null,"size":20000});
@@ -167,14 +180,27 @@ fn model_selection_uses_catalog_defaults_and_switches_only_between_turns() {
     assert_eq!(fresh["reasoning"]["effort"], "medium");
     assert_eq!(fresh["max_output_tokens"], 8192);
     let instructions = fresh["instructions"].as_str().unwrap();
-    assert!(instructions.starts_with("You are running as first in bash-harness on "));
+    assert!(
+        instructions.starts_with("You are running as first (effort: medium) in bash-harness on ")
+    );
     assert!(instructions.contains(
         r#"- "$AGENT_MEDIA": Copy media files here to inspect them (supported: image)."#
     ));
     let input = fresh["input"].as_array().unwrap();
     assert_eq!(&input[..2], body["input"].as_array().unwrap());
-    assert_eq!(&input[2..5], &batch["input"].as_array().unwrap()[3..]);
-    assert_eq!(input[5]["role"], "assistant");
+    // Pre-switch response items drop reasoning and rebuild as fresh inputs without output IDs/status.
+    assert_eq!(
+        input[2],
+        json!({"type":"message", "role":"assistant", "phase":"commentary", "content":"Checking"})
+    );
+    assert_eq!(input[3], call("test", "echo output"));
+    assert_eq!(&input[4..6], &batch["input"].as_array().unwrap()[5..]);
+    assert_eq!(
+        input[6],
+        json!({"type":"message", "role":"assistant", "content":"done"})
+    );
+    assert!(meter(&input[8]).contains("Model or reasoning effort changed"));
+    assert_eq!(input[9]["content"][0]["text"], "follow-up");
     assert_eq!(
         meter(input.last().unwrap()),
         "[step=4 | last_ctx=0/20000 (0%)]"
@@ -182,6 +208,35 @@ fn model_selection_uses_catalog_defaults_and_switches_only_between_turns() {
     assert!(
         h.updates
             .contains(&json!({"sessionUpdate":"usage_update","used":8600,"size":20000}))
+    );
+}
+
+#[test]
+fn effort_switch_replays_visible_text_and_stringifies_structured_call_arguments() {
+    let root = tempdir().unwrap();
+    let mut h = Harness::new(root.path());
+    h.prompt("first");
+    let mut tool = call("inspect", "echo ok");
+    tool["arguments"] = json!({"command":"echo ok"});
+    h.respond(&[tool]);
+    h.respond(&[
+        json!({"type":"reasoning", "id":"rs_1", "summary":[], "encrypted_content":"private"}),
+        json!({"type":"message", "role":"assistant", "id":"msg_1", "content":[
+            {"type":"output_text", "text":"Checked."},
+            {"type":"refusal", "refusal":"Cannot continue."}
+        ]}),
+    ]);
+    assert_eq!(h.until("state", "idle")["stopReason"], "refusal");
+    h.rpc(SET_OPTION, option("effort", "high"));
+    h.prompt("next");
+    let next = h.end();
+    assert_eq!(next["input"][2], call("inspect", "echo ok"));
+    assert!(tool_text(&next, "inspect").starts_with("ok\n"));
+    assert_eq!(
+        next["input"][5],
+        json!({
+            "type":"message", "role":"assistant", "content":"Checked.\nCannot continue."
+        })
     );
 }
 
@@ -200,9 +255,27 @@ fn effort_switch_boundary_survives_branching_and_switching_back() {
     h.rpc(SET_OPTION, option("effort", "high"));
     h.prompt("third");
     let changed = h.respond_with_usage(&[new.clone(), call("third", "true")], Value::Null);
-    assert_same_prefix(&initial, &changed);
+    assert_eq!(initial["tools"], changed["tools"]);
+    assert_eq!(initial["prompt_cache_key"], changed["prompt_cache_key"]);
+    assert_ne!(initial["instructions"], changed["instructions"]);
+    assert!(
+        changed["instructions"]
+            .as_str()
+            .unwrap()
+            .starts_with("You are running as vision (effort: high) in bash-harness on ")
+    );
     assert_eq!(changed["reasoning"]["effort"], "high");
-    assert!(!changed["input"].as_array().unwrap().contains(&old));
+    let changed_input = changed["input"].as_array().unwrap();
+    assert!(!changed_input.contains(&old));
+    assert_eq!(
+        changed_input
+            .iter()
+            .filter(|item| item["content"][0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Model or reasoning effort changed")))
+            .count(),
+        1
+    );
     let next = h.end();
     let input = next["input"].as_array().unwrap();
     assert!(input.contains(&new));
@@ -241,7 +314,18 @@ fn effort_switch_boundary_survives_branching_and_switching_back() {
     assert_eq!(h.end(), branch);
     h.rpc(SET_OPTION, option("effort", "low"));
     h.prompt("back");
-    assert!(!h.end()["input"].as_array().unwrap().contains(&old));
+    let back = h.end();
+    let back_input = back["input"].as_array().unwrap();
+    assert!(!back_input.contains(&old));
+    assert_eq!(
+        back_input
+            .iter()
+            .filter(|item| item["content"][0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Model or reasoning effort changed")))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -363,11 +447,12 @@ fn switching_resumes_a_paused_queue_and_preserves_a_media_only_prompt() {
     assert!(h.updates.iter().any(|u| u["messageId"] == queued));
     let body = h.end();
     assert_eq!(body["model"], "text");
-    assert_eq!(body["input"][2]["content"][0]["text"], "queued");
+    assert!(meter(&body["input"][2]).contains("Model or reasoning effort changed"));
+    assert_eq!(body["input"][3]["content"][0]["text"], "queued");
     let text = h.end();
     let input = text["input"].as_array().unwrap();
-    assert_eq!(input.len(), 8);
-    assert_eq!(meter(&input[7]), "[step=4 | last_ctx=8600/10000 (86%)]");
+    assert_eq!(input.len(), 9);
+    assert_eq!(meter(&input[8]), "[step=4 | last_ctx=8600/10000 (86%)]");
     assert!(
         h.updates
             .iter()
@@ -376,11 +461,13 @@ fn switching_resumes_a_paused_queue_and_preserves_a_media_only_prompt() {
     h.rpc(SET_OPTION, option("model", "replacement"));
     h.prompt("restore");
     let restored = h.end();
+    // Second switch moves the single boundary notice after step 4, so the
+    // media-only prompt (step 4) shifts back to index 6 before the notice.
     let content = &restored["input"][6]["content"];
     assert_eq!(content[1]["type"], "input_image");
-    assert_eq!(input[6]["role"], "user");
+    assert_eq!(input[7]["role"], "user");
     assert_eq!(
-        input[6]["content"],
+        input[7]["content"],
         json!([{"type":"input_text","text":omitted(&content[0])}])
     );
 }

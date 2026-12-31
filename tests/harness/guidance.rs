@@ -85,12 +85,16 @@ fn guidance_is_scoped_to_step_one_and_not_shown_in_acp() {
     h.replay();
     assert_eq!(h.updates[0]["content"], original);
     h.prompt("second");
+    h.respond(&[call("history", r#"cat "$AGENT_SESSION""#)]);
     let resumed = h.end();
     assert_eq!(resumed["input"][0], first["input"][0]);
     assert_eq!(
         resumed["input"][4]["content"],
         json!([{"type":"input_text", "text":"second"}])
     );
+    let lines = history_lines(&resumed, "history");
+    assert_eq!(lines[0]["text"], format!("{guidance}first"));
+    assert_eq!(lines[2]["text"], "second");
 
     h.rpc("session/fork", json!({"cwd":home}));
     h.prompt("compact");
@@ -141,28 +145,6 @@ fn disabling_project_guidance_still_loads_global_xdg_rules() {
     let instructions = body["input"][0]["content"][0]["text"].as_str().unwrap();
     assert!(instructions.contains("global rules"));
     assert!(!instructions.contains("workspace rules"));
-}
-
-#[test]
-fn guidance_counts_toward_compaction_headroom_only_when_step_one_is_kept() {
-    let dir = tempdir().unwrap();
-    fs::write(dir.path().join("AGENTS.md"), "x".repeat(32_000)).unwrap();
-    let mut h = Harness::new(dir.path());
-    h.prompt("start");
-    // No provider measurement: the estimate must include the retained guidance.
-    h.respond_with_usage(&[compact("keep", "printf '%03000d' 0", 1)], Value::Null);
-    let body = h.respond(&[compact("reset", "printf '%03000d' 0", 0)]);
-    let output = tool_text(&body, "keep");
-    assert!(output.contains("too large") && !output.contains("0000000000"));
-    assert_eq!(
-        fs::read(spill_path(output, "full output")).unwrap(),
-        vec![b'0'; 3000]
-    );
-    let reset = h.end();
-    assert_eq!(
-        reset["input"][0]["content"][0]["text"],
-        format!("Handoff from step 3:\n{}", "0".repeat(3000))
-    );
 }
 
 #[test]

@@ -317,8 +317,7 @@ impl Capture {
         }
     }
 
-    // Overflow spills are finalized here, so reject oversized handoffs first.
-    // Keep inline bytes until the headroom check can no longer reject the cut.
+    // Overflow spills are finalized here, so validate handoffs before rendering.
     pub fn render(&mut self, settings: &Settings, config: &Config) -> Output {
         let path = self.spill.take().and_then(keep_spill);
         let text = if self.total <= self.cap {

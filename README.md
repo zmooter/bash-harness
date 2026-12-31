@@ -96,7 +96,7 @@ A cursor points **before** a user message. Advertise `capabilities.session.curso
 
 Use `session/set_config_option` while idle. Reasserting the current value is harmless even during a turn. A real change keeps the conversation, tool results, handoffs and guidance, with two differences:
 
-- Earlier reasoning stays in ACP replay but is never sent to the provider again, even if you switch back. `last_ctx` resets until the next measurement. A smaller window does not shorten the conversation automatically.
+- Earlier reasoning stays in ACP replay but is never sent to the provider again, even if you switch back. Pre-switch assistant messages and function calls are replayed as fresh Responses inputs without provider output IDs (keeping visible text, refusals, `phase` and `call_id`), system instructions update with the new model and effort, and a standalone notice is inserted at the switch boundary while pre-switch history remains active. `last_ctx` resets until the next measurement. A smaller window does not shorten the conversation automatically.
 - Unsupported saved attachments in prompts, the queue, results and handoffs become text for the model, e.g. `[image/png, 12345 bytes: /path/to/file.png] (media omitted: unsupported by current model)`. Bash can still use the path. ACP keeps the originals, and switching back restores attachments still in context.
 
 The window and input types are saved at the first prompt and on each switch. Restarting with a larger catalog entry does not expand them. `max_output_tokens` remains adjustable. If the saved selection is unavailable, replay still works but generation fails rather than silently switching models.
@@ -109,7 +109,7 @@ The window and input types are saved at the first prompt and on each switch. Res
 
 Missing files are skipped. Files must be regular UTF-8 files totaling at most 64 KiB. Project symlinks must resolve inside the working directory. Resume, rewind and fork reuse the snapshot, even if a fork changes directories.
 
-Guidance appears only in the model's copy of step 1's user message, before the prompt. It is not a system instruction or part of ACP replay. `compact_after: 0` drops it with the first prompt; include any still-relevant rules in the handoff.
+Guidance appears before the user's prompt in step 1 of model input and `$AGENT_SESSION`. It is not a system instruction or part of ACP replay. `compact_after: 0` drops it from active model input with the first prompt; include any still-relevant rules in the handoff.
 
 ## Bash
 
@@ -175,7 +175,7 @@ To compact, print a handoff and name the last completed active step to **keep**.
 
 The next request contains step 1 and the handoff from step 3 (combined output and any media). Step 2 remains in ACP replay and Bash history. Use `2` to keep it in context as well, or `0` to replace all active history, including the user request. Invalid boundaries are rejected before Bash runs.
 
-- **Success** requires exit 0, complete output within the inline budget and at least 10% estimated context headroom. The check is local. Success skips remaining calls in the batch.
+- **Success** requires exit 0 and complete output within the inline budget. Success skips remaining calls in the batch.
 - **Failure** preserves history and reports the reason without previewing output or media. A rejected handoff counts as a failed tool call even if Bash exited `0`; `exitCode` still reports the actual process exit. If there was output, the tool tries to save a private raw log with the same 32 MiB cap. Inspect or edit the log, or `cat` a complete log with a larger inline budget to retry.
 
 ## Development

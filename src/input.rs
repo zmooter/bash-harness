@@ -1,14 +1,16 @@
-//! Stable model input and compaction. Estimate the same items that requests send.
+//! Stable model input and compaction.
 use crate::{
     config::{Config, Settings},
     id,
-    ledger::{Handoff, Ledger, Record, input_tokens},
-    media::{Attachments, input_text},
+    ledger::{Handoff, Ledger, Record, ResponseItem},
+    media::{input_text, model_parts},
     shell::{DEFAULT_INLINE_BYTES, DEFAULT_TIMEOUT, OUTPUT_LIMIT, Output},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{borrow::Cow, fs};
+use std::fs;
+
+const SWITCH_NOTICE: &str = "[Model or reasoning effort changed. Earlier reasoning was omitted, unsupported earlier attachments appear as placeholders, and earlier last_ctx meters reflect previous settings.]";
 
 const ENV_INSTRUCTIONS: &str = r#"Environment:
 - "$AGENT_SESSION": Read-only JSONL history of prior steps (including compacted ones), one step per line.
@@ -74,43 +76,39 @@ pub fn instructions(config: &Config) -> String {
         )
     };
     format!(
-        "You are running as {} in bash-harness on {os} with no sandbox.\n\n{ENV_INSTRUCTIONS}{media}\n\n{STEP_INSTRUCTIONS}",
-        config.model
+        "You are running as {} (effort: {}) in bash-harness on {os} with no sandbox.\n\n{ENV_INSTRUCTIONS}{media}\n\n{STEP_INSTRUCTIONS}",
+        config.model, config.effort
     )
 }
 
-// Requests and headroom estimates use exactly the same projection. Borrow
-// opaque provider items so estimates never clone encrypted reasoning.
-fn model_input<'a>(
+fn model_input(
+    settings: &Settings,
     log: &Ledger,
     index: usize,
-    record: &'a Record,
-    attachments: Attachments<'_>,
-) -> Result<Vec<Cow<'a, Value>>> {
+    record: &Record,
+) -> Result<Vec<Value>> {
     let mut items = Vec::new();
     match record {
         Record::Prompt { prompt, step, .. } => {
-            let mut content = attachments.model_parts(log.config(), &prompt.parts)?;
+            let mut content = model_parts(settings, log.config(), &prompt.parts)?;
             let guidance = &log.meta().step_one_guidance;
             if *step == 1 && !guidance.is_empty() {
                 content.insert(0, input_text(guidance));
             }
-            items.push(Cow::Owned(message(content)));
+            items.push(message(content));
         }
         Record::Response {
             items: response, ..
         } => {
-            let current = log.in_current_config(index);
-            items.extend(
-                response
-                    .iter()
-                    .filter(|data| current || data.item["type"] != "reasoning")
-                    .map(|data| Cow::Borrowed(&data.item)),
-            );
+            if log.in_current_config(index) {
+                items.extend(response.iter().map(|data| data.item.clone()));
+            } else {
+                items.extend(response.iter().filter_map(previous_input));
+            }
         }
         Record::Result { result, .. } => {
             let mut item = json!({"type":"function_call_output", "call_id":result.call_id});
-            let mut content = attachments.model_parts(log.config(), &result.output.media)?;
+            let mut content = model_parts(settings, log.config(), &result.output.media)?;
             let mut text = result.text();
             item["output"] = if content.iter().all(|part| part["type"] == "input_text") {
                 for part in content {
@@ -122,18 +120,45 @@ fn model_input<'a>(
                 content.insert(0, input_text(&text));
                 Value::Array(content)
             };
-            items.push(Cow::Owned(item));
+            items.push(item);
         }
         Record::Compact { handoff, .. } => {
             let out = handoff.source(&log.records[..index])?;
-            items.push(Cow::Owned(seed(log.config(), handoff, out, attachments)?));
+            items.push(seed(settings, log.config(), handoff, out)?);
         }
         _ => unreachable!("only active records have model input"),
     }
     if let Some(footer) = record.footer() {
-        items.push(Cow::Owned(footer_message(footer)));
+        items.push(footer_message(footer));
     }
     Ok(items)
+}
+
+// Provider output IDs can require the original reasoning item. Replay older
+// responses as fresh inputs, keeping only call_id to link calls and results.
+fn previous_input(data: &ResponseItem) -> Option<Value> {
+    let item = &data.item;
+    match item["type"].as_str() {
+        Some("reasoning") => None,
+        Some("message") => {
+            let text = data.message_text().collect::<Vec<_>>().join("\n");
+            let mut msg = json!({"type":"message", "role":"assistant", "content":text});
+            if let Some(phase) = item["phase"].as_str() {
+                msg["phase"] = json!(phase);
+            }
+            Some(msg)
+        }
+        Some("function_call") => {
+            let mut call =
+                json!({"type":"function_call", "call_id":item["call_id"], "name":item["name"]});
+            call["arguments"] = match &item["arguments"] {
+                Value::String(_) => item["arguments"].clone(),
+                args => Value::String(args.to_string()),
+            };
+            Some(call)
+        }
+        _ => unreachable!("validated Responses output"),
+    }
 }
 
 fn message(content: Vec<Value>) -> Value {
@@ -146,13 +171,8 @@ fn footer_message(footer: &str) -> Value {
     message(vec![input_text(footer)])
 }
 
-fn seed(
-    config: &Config,
-    handoff: &Handoff,
-    out: &Output,
-    attachments: Attachments<'_>,
-) -> Result<Value> {
-    let mut content = attachments.model_parts(config, &out.media)?;
+fn seed(settings: &Settings, config: &Config, handoff: &Handoff, out: &Output) -> Result<Value> {
+    let mut content = model_parts(settings, config, &out.media)?;
     content.insert(0, input_text(&handoff.summary(out)));
     Ok(message(content))
 }
@@ -198,10 +218,16 @@ pub fn request(
     let meta = log.meta();
     let config = log.config();
     let mut input = Vec::with_capacity(log.active.len());
-    let active = log.active.iter().map(|&i| (i, &log.records[i]));
-    for (index, record) in active.chain(pending.map(|r| (log.records.len(), r))) {
-        let items = model_input(log, index, record, Attachments::Inline(settings))?;
-        input.extend(items.into_iter().map(Cow::into_owned));
+    let split = log.active.partition_point(|&i| !log.in_current_config(i));
+    for &index in &log.active[..split] {
+        input.extend(model_input(settings, log, index, &log.records[index])?);
+    }
+    if split > 0 {
+        input.push(footer_message(SWITCH_NOTICE));
+    }
+    let post = log.active[split..].iter().map(|&i| (i, &log.records[i]));
+    for (index, record) in post.chain(pending.map(|r| (log.records.len(), r))) {
+        input.extend(model_input(settings, log, index, record)?);
     }
     let mut body = json!({
         "model": config.model, "stream": true, "store": false,
@@ -223,43 +249,6 @@ pub fn request(
     request.build().context("Responses request failed")
 }
 
-// Only used to validate compaction. Count visible text, not JSON escaping,
-// call IDs, encrypted reasoning, or base64 attachments.
-fn estimate(item: &Value) -> usize {
-    fn bytes(value: &Value) -> usize {
-        match value {
-            Value::String(text) => text.len(),
-            Value::Array(parts) => parts.iter().map(bytes).sum(),
-            Value::Object(fields) => [
-                "content",
-                "output",
-                "summary",
-                "text",
-                "refusal",
-                "name",
-                "arguments",
-            ]
-            .iter()
-            .filter_map(|key| fields.get(*key))
-            .map(bytes)
-            .sum(),
-            _ => 0,
-        }
-    }
-    let attachments = ["content", "output"]
-        .into_iter()
-        .filter_map(|field| item[field].as_array())
-        .flatten()
-        .filter(|part| {
-            matches!(
-                part["type"].as_str(),
-                Some("input_image" | "input_audio" | "input_video")
-            )
-        })
-        .count();
-    bytes(item).div_ceil(4) + 8 + 2048 * attachments
-}
-
 pub fn compact_boundary(log: &Ledger, step: u64) -> Result<()> {
     if step == 0 {
         return Ok(());
@@ -279,72 +268,19 @@ pub fn compact_boundary(log: &Ledger, step: u64) -> Result<()> {
     Ok(())
 }
 
-fn prefix_usage(log: &Ledger, after: u64) -> Result<usize> {
-    // The first discarded item can measure the retained prefix exactly. Otherwise
-    // walk back to the nearest matching measurement, estimating the uncovered tail.
-    let keep = log.through(after).len();
-    let mut tail = 0usize;
-    for (pos, &i) in log.active.iter().take(keep + 1).enumerate().rev() {
-        let record = &log.records[i];
-        if pos < keep {
-            for item in model_input(log, i, record, Attachments::Estimate)? {
-                tail = tail.saturating_add(estimate(&item));
-            }
-        }
-        if log.in_current_config(i)
-            && let Record::Response { usage, .. } = record
-            && let Some(tokens) = input_tokens(usage)
-        {
-            return Ok(tokens.saturating_add(tail));
-        }
-    }
-    let tool_bytes: usize = log
-        .meta()
-        .tools
-        .iter()
-        .map(|tool| tool.to_string().len())
-        .sum();
-    Ok(tail.saturating_add((log.instructions().len() + tool_bytes).div_ceil(4)))
-}
-
-pub fn handoff(
-    log: &Ledger,
-    compact_after: u64,
-    terminal_id: &str,
-    out: &Output,
-) -> Result<Handoff> {
-    let handoff = Handoff {
+pub fn handoff(log: &Ledger, compact_after: u64, terminal_id: &str) -> Handoff {
+    Handoff {
         compact_after,
         compaction_id: id(),
         terminal_id: terminal_id.into(),
         heading: format!("Handoff from step {}:\n", log.step),
         footer: step_footer(log.config(), log.step, log.last_input_tokens()),
-    };
-    let prefix = prefix_usage(log, compact_after)?;
-    let summary = seed(log.config(), &handoff, out, Attachments::Estimate)?;
-    let used = prefix
-        .saturating_add(estimate(&summary))
-        .saturating_add(estimate(&footer_message(&handoff.footer)));
-    let window = log.config().context_window;
-    ensure!(
-        used <= window - window.div_ceil(10),
-        "prefix and handoff too large; use an earlier cut or shorter summary"
-    );
-    Ok(handoff)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn compaction_estimates_visible_bytes_and_media_not_wire_encoding() {
-        let item = json!({"type":"reasoning", "id":"x".repeat(5000),
-            "encrypted_content":"y".repeat(10000), "summary":[{"text":"\n\n\n\n"}]});
-        assert_eq!(estimate(&item), 8 + 1);
-        let media = json!({"output":[{"type":"input_image"}]});
-        assert_eq!(estimate(&media), 8 + 2048);
-    }
 
     #[test]
     fn parses_os_release_pretty_name() {

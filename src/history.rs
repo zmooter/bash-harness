@@ -33,6 +33,10 @@ impl Transcript {
         if self.file.stream_position()? != self.file.metadata()?.len() {
             *self = Self::new()?;
         }
+        let guidance = match records.first() {
+            Some(Record::Meta(meta)) => meta.step_one_guidance.as_str(),
+            _ => "",
+        };
         let mut writer = BufWriter::new(&self.file);
         // A prompt or response starts a step. Every record before the next
         // one belongs to it or, like queue and title records, is ignored.
@@ -45,7 +49,7 @@ impl Transcript {
                 if *step == current {
                     break;
                 }
-                serde_json::to_writer(&mut writer, &render(*step, *turn, group, root)?)?;
+                serde_json::to_writer(&mut writer, &render(*step, *turn, group, guidance, root)?)?;
                 writer.write_all(b"\n")?;
             }
             self.next += group.len();
@@ -70,7 +74,7 @@ fn attachments(target: &mut Value, parts: &[Part], root: &Path) {
     }
 }
 
-fn render(step: u64, turn: u64, records: &[Record], root: &Path) -> Result<Value> {
+fn render(step: u64, turn: u64, records: &[Record], guidance: &str, root: &Path) -> Result<Value> {
     let mut line = json!({"step":step, "turn":turn, "role":"assistant"});
     let mut calls = Vec::new();
     let mut text = Vec::new();
@@ -102,14 +106,8 @@ fn render(step: u64, turn: u64, records: &[Record], root: &Path) -> Result<Value
                         calls.push(
                             json!({"command":data.arguments()["command"],"status":"unknown"}),
                         );
-                    } else if item["type"] == "message"
-                        && let Some(parts) = item["content"].as_array()
-                    {
-                        text.extend(
-                            parts.iter().filter_map(|p| {
-                                p["text"].as_str().or_else(|| p["refusal"].as_str())
-                            }),
-                        );
+                    } else if item["type"] == "message" {
+                        text.extend(data.message_text());
                     }
                 }
             }
@@ -148,7 +146,9 @@ fn render(step: u64, turn: u64, records: &[Record], root: &Path) -> Result<Value
     if !complete {
         line["interrupted"] = json!(true);
     }
-    if !text.is_empty() {
+    if step == 1 && !guidance.is_empty() {
+        line["text"] = Value::String(format!("{guidance}{}", text.join("\n")));
+    } else if !text.is_empty() {
         line["text"] = Value::String(text.join("\n"));
     }
     if !calls.is_empty() {

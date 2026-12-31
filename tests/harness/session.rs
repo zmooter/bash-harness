@@ -277,7 +277,8 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
     assert_eq!(h.rpc("session/prompt", image), queued);
     // The queued text prompt also depends on the image in the active prefix.
     let (_stream, body) = read_post(&h.provider);
-    assert_eq!(body["input"][4]["content"][1]["type"], "input_image");
+    assert!(meter(&body["input"][4]).contains("Model or reasoning effort changed"));
+    assert_eq!(body["input"][5]["content"][1]["type"], "input_image");
     fs::rename(&media, &missing).unwrap();
     h.cancel();
     assert_eq!(h.until("state", "idle")["stopReason"], "cancelled");
@@ -286,7 +287,7 @@ fn unavailable_queued_media_pauses_the_fifo_until_resume() {
     assert!(!h.updates.iter().any(|u| u["messageId"] == last));
     fs::rename(&missing, &media).unwrap();
     h.rpc("session/resume", json!({}));
-    assert_eq!(h.end()["input"][6]["content"][0]["text"], "last");
+    assert_eq!(h.end()["input"][7]["content"][0]["text"], "last");
     assert_eq!(h.prompt("last"), last);
 }
 

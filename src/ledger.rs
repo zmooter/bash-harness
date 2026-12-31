@@ -62,6 +62,14 @@ impl ResponseItem {
         self.item["type"] == "function_call"
     }
 
+    pub fn message_text(&self) -> impl Iterator<Item = &str> {
+        self.item["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part["text"].as_str().or_else(|| part["refusal"].as_str()))
+    }
+
     pub fn arguments(&self) -> Value {
         arguments(&self.item)
     }
@@ -603,13 +611,7 @@ impl Ledger {
 
     pub fn configure(&mut self, config: Config) -> Result<()> {
         ensure!(self.open_turn().is_none(), "session busy");
-        let (current, instructions) = self.selection();
-        let instructions =
-            if config.model == current.model && config.modalities == current.modalities {
-                instructions.to_owned()
-            } else {
-                input::instructions(&config)
-            };
+        let instructions = input::instructions(&config);
         self.append(Record::Config {
             config,
             instructions,

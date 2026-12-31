@@ -238,55 +238,42 @@ pub fn input_text(text: &str) -> Value {
     json!({"type":"input_text", "text":text})
 }
 
-// Requests and estimates share labels, omissions and ordering. An estimate
-// needs each attachment's type but never its bytes.
-#[derive(Clone, Copy)]
-pub enum Attachments<'a> {
-    Inline(&'a Settings),
-    Estimate,
-}
-
-impl Attachments<'_> {
-    pub fn model_parts(self, config: &Config, parts: &[Part]) -> Result<Vec<Value>> {
-        let mut content = Vec::new();
-        for part in parts {
-            match part {
-                Part::Text(text) => content.push(input_text(text)),
-                Part::Media { label, name } => {
-                    let format @ (_, kind, _) = stored_format(name)?;
-                    if accepts(config, kind) {
-                        content.push(input_text(label));
-                        content.push(self.input(name, format)?);
-                    } else {
-                        // The label keeps the path usable from Bash; never read the file.
-                        let text = format!("{label} (media omitted: unsupported by current model)");
-                        content.push(input_text(&text));
-                    }
+pub fn model_parts(settings: &Settings, config: &Config, parts: &[Part]) -> Result<Vec<Value>> {
+    let mut content = Vec::new();
+    for part in parts {
+        match part {
+            Part::Text(text) => content.push(input_text(text)),
+            Part::Media { label, name } => {
+                let format @ (_, kind, _) = stored_format(name)?;
+                if accepts(config, kind) {
+                    content.push(input_text(label));
+                    content.push(inline_input(settings, name, format)?);
+                } else {
+                    // The label keeps the path usable from Bash; never read the file.
+                    let text = format!("{label} (media omitted: unsupported by current model)");
+                    content.push(input_text(&text));
                 }
             }
         }
-        Ok(content)
     }
+    Ok(content)
+}
 
-    fn input(self, name: &str, (ext, kind, mime): Format) -> Result<Value> {
-        let mut input = json!({"type":format!("input_{kind}")});
-        let Self::Inline(settings) = self else {
-            return Ok(input);
-        };
-        let bytes = load(settings, name)?;
-        if kind == "audio" {
-            input["input_audio"]["data"] = B64.encode(bytes).into();
-            input["input_audio"]["format"] = ext.into();
-        } else {
-            let mut url = format!("data:{mime};base64,");
-            B64.encode_string(bytes, &mut url);
-            input[format!("{kind}_url")] = url.into();
-            if kind == "image" {
-                input["detail"] = "auto".into();
-            }
+fn inline_input(settings: &Settings, name: &str, (ext, kind, mime): Format) -> Result<Value> {
+    let mut input = json!({"type":format!("input_{kind}")});
+    let bytes = load(settings, name)?;
+    if kind == "audio" {
+        input["input_audio"]["data"] = B64.encode(bytes).into();
+        input["input_audio"]["format"] = ext.into();
+    } else {
+        let mut url = format!("data:{mime};base64,");
+        B64.encode_string(bytes, &mut url);
+        input[format!("{kind}_url")] = url.into();
+        if kind == "image" {
+            input["detail"] = "auto".into();
         }
-        Ok(input)
     }
+    Ok(input)
 }
 
 pub fn replay(settings: &Settings, parts: &[Part]) -> Result<Vec<Value>> {
